@@ -1,3 +1,12 @@
+local loadedTables = {}
+local function loadTables(env)
+    if loadedTables[env] then return loadedTables[env] end
+    local chunk = assert(loadfile("mods/modelus/common/media/lua/shared/modelus-core/Tables.lua"))
+    setfenv(chunk, env)
+    loadedTables[env] = chunk()
+    return loadedTables[env]
+end
+
 local root = os.getenv("MODELUS_VANILLA_LUA_DIR")
 if not root or root == "" then print("SKIP Nearby Loot native-source suite: MODELUS_VANILLA_LUA_DIR is not set"); return 0 end
 local assertions = 0
@@ -289,8 +298,11 @@ clientMode = false
 local featureValid = true
 local featureAction, featureMovesBefore
 local featureQueue = { queue = {} }
-local featureEnv = setmetatable({
-    require = function() end,
+local featureEnv
+featureEnv = setmetatable({
+    require = function(path)
+        if path == "modelus-core/Tables" then return loadTables(featureEnv) end
+    end,
     ModelusNearbyLootModel = {
         validateRow = function(_, row) return featureValid and row.item:getContainer() == row.source end,
     },
@@ -309,10 +321,15 @@ local featureEnv = setmetatable({
     },
     getSpecificPlayer = function(index) return index == 0 and actor end,
     ModelusAutoTidyRuntime = { transactions = {} },
-    pcall = pcall, type = type, pairs = pairs, ipairs = ipairs, next = next,
+    pcall = pcall, type = type, pairs = pairs, ipairs = ipairs,
     tostring = tostring, setmetatable = setmetatable, table = table,
     select = select, error = error,
-}, { __index = environment })
+}, { __index = function(_, key)
+    if key == "next" or key == "xpcall" then return nil end
+    return environment[key]
+end })
+expect(featureEnv.next == nil and featureEnv.xpcall == nil,
+    "feature transfer sandbox hides unavailable APIs")
 local transferChunk = assert(loadfile("mods/modelus/common/media/lua/client/nearby-loot/NearbyLootTransfer.lua"))
 setfenv(transferChunk, featureEnv)
 local transferModule = transferChunk()
@@ -428,8 +445,11 @@ setfenv(buttonChunk, buttonEnvironment)
 buttonChunk()
 local buttonCleanupCalls, buttonActivationCalls = 0, 0
 local buttonDrag = { bodyItem }
-local buttonEnv = setmetatable({
-    require = function() end,
+local buttonEnv
+buttonEnv = setmetatable({
+    require = function(path)
+        if path == "modelus-core/Tables" then return loadTables(buttonEnv) end
+    end,
     ISButton = buttonEnvironment.ISButton,
     ISMouseDrag = {},
     ModelusNearbyLootPane = {},
@@ -438,7 +458,12 @@ local buttonEnv = setmetatable({
     getMouseX = function() return 0 end, getMouseY = function() return 0 end,
     pairs = pairs, ipairs = ipairs, type = type, pcall = pcall,
     setmetatable = setmetatable, table = table, select = select, tostring = tostring,
-}, { __index = _G })
+}, { __index = function(_, key)
+    if key == "next" or key == "xpcall" then return nil end
+    return _G[key]
+end })
+expect(buttonEnv.next == nil and buttonEnv.xpcall == nil,
+    "native page integration sandbox hides unavailable APIs")
 local pageChunk = assert(loadfile("mods/modelus/common/media/lua/client/nearby-loot/NearbyLootInventoryPage.lua"))
 setfenv(pageChunk, buttonEnv)
 local buttonIntegration = pageChunk()
@@ -522,7 +547,9 @@ local nativeRows = { featureRow, bodyFeatureRow }
 local nativeAdapterEnvironment
 local activeNativeDropPage
 nativeAdapterEnvironment = setmetatable({
-    require = function() end,
+    require = function(path)
+        if path == "modelus-core/Tables" then return loadTables(nativeAdapterEnvironment) end
+    end,
     ModelusNearbyLootModel = {
         collectRows = function() return { available = true, rows = nativeRows } end,
         validateRow = function(_, row) return row.item:getContainer() == row.source end,
@@ -608,10 +635,15 @@ nativeAdapterEnvironment = setmetatable({
     end },
     instanceof = nativePaneEnvironment.instanceof,
     ItemType = {}, ItemTag = {}, getText = function(key) return key end,
-    table = table, pairs = pairs, ipairs = ipairs, next = next,
+    table = table, pairs = pairs, ipairs = ipairs,
     type = type, pcall = pcall, select = select, setmetatable = setmetatable,
     tostring = tostring, error = error, math = math,
-}, { __index = _G })
+}, { __index = function(_, key)
+    if key == "next" or key == "xpcall" then return nil end
+    return _G[key]
+end })
+expect(nativeAdapterEnvironment.next == nil and nativeAdapterEnvironment.xpcall == nil,
+    "native adapter sandbox hides unavailable APIs")
 local nativePageChunk = assert(loadfile(root .. "/client/ISUI/ISInventoryPage.lua"))
 nativeAdapterEnvironment.table = setmetatable({
     wipe = function(value) for key in pairs(value) do value[key] = nil end end,

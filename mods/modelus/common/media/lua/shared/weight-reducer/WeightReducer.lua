@@ -1,4 +1,4 @@
-local _LOG_PREFIX = "[Modelus][WeightReducer]"
+local Diagnostics = require "modelus-core/Diagnostics"
 
 WeightReducer = {}
 WeightReducer.MULTIPLIER = 0.01
@@ -13,7 +13,7 @@ WeightReducer._changedCount = 0
 WeightReducer._initialScanPending = true
 
 local function report(level, message)
-    print(_LOG_PREFIX .. " [" .. level .. "] " .. message)
+    Diagnostics.log("WeightReducer", level, message)
 end
 
 local generatedOk = pcall(require, "weight-reducer/WeightReducerCatalog.generated")

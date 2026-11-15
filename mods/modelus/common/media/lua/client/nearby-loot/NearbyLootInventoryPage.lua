@@ -14,6 +14,8 @@ local function pack(...)
     return { n = select("#", ...), ... }
 end
 
+local Tables = require "modelus-core/Tables"
+
 local function playerPage(page)
     return page and page.player == 0 and not page.onCharacter and page.inventoryPane ~= nil
 end
@@ -97,8 +99,8 @@ function Integration.rejectDrag(page)
         sourceCleaned = ok
     end
     for helper in pairs(helpers) do
-        local staleItems = type(helper.items) == "table" and next(helper.items) ~= nil
-        local stalePreview = type(helper.itemNotOK) == "table" and next(helper.itemNotOK) ~= nil
+        local staleItems = type(helper.items) == "table" and Tables.hasEntries(helper.items)
+        local stalePreview = type(helper.itemNotOK) == "table" and Tables.hasEntries(helper.itemNotOK)
         if (not sourceCleaned or staleItems or stalePreview) and type(helper.reset) == "function" then
             pcall(helper.reset, helper)
         end

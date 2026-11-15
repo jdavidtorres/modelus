@@ -65,10 +65,12 @@ local environment = {
         } end
         error("unexpected require " .. tostring(name))
     end,
-    table = table, select = select, pairs = pairs, type = type, error = error, pcall = pcall, xpcall = xpcall,
+    table = table, select = select, pairs = pairs, type = type, error = error, pcall = pcall,
     tostring = tostring, ipairs = ipairs, print = function() end,
     instanceof = function(value, className) return className == "Food" and value and value.class == "Food" end,
 }
+expect(environment.xpcall == nil and environment.next == nil and type(environment.pcall) == "function",
+    "Auto Tidy sandbox omits unsupported protected-call and iterator globals")
 local source = assert(loadfile("mods/modelus/common/media/lua/client/auto-tidy/AutoTidyRuntime.lua"))
 setfenv(source, environment)
 runtime = source()
@@ -97,6 +99,89 @@ expect(runtime.transactions[player].tracked[action].settled, "authoritative comp
 queue.queue = {}
 runtime.update(player)
 expect(runtime.transactions[player] == nil, "settled idle transaction finalizes")
+
+local multiTransaction
+local multiResult = { runtime.withOperation(player, "multi-return", nil, nil, function()
+    multiTransaction = runtime.context
+    expect(runtime.context == multiTransaction, "operation context is active during callback")
+    return "first", nil, "third"
+end) }
+expect(multiResult[1] == "first" and multiResult[2] == nil and multiResult[3] == "third"
+    and select("#", runtime.withOperation(player, "arity", nil, nil, function() return "a", nil, "c" end)) == 3,
+    "protected operations preserve interior nil return arity")
+expect(runtime.context == nil, "operation context restores after successful callback")
+runtime.update(player)
+expect(runtime.transactions[player] == nil, "operation with no native work finalizes on update")
+
+local nestedError = "distinctive nested callback failure"
+local nestedRestored
+runtime.withOperation(player, "outer", nil, nil, function()
+    local outer = runtime.context
+    local ok, err = pcall(runtime.withOperation, player, "inner", nil, nil, function()
+        error(nestedError, 0)
+    end)
+    nestedRestored = not ok and err == nestedError and runtime.context == outer
+end)
+expect(nestedRestored and runtime.context == nil,
+    "nested callback errors propagate exactly while restoring outer and prior contexts")
+runtime.update(player)
+
+local operationFailure = "uncaught operation failure"
+local failedOperation
+local operationOk, operationError = pcall(runtime.withOperation, player, "failing", nil, nil, function()
+    failedOperation = runtime.context
+    error(operationFailure, 0)
+end)
+expect(not operationOk and operationError == operationFailure
+    and failedOperation.state == "aborted" and failedOperation.abortReason == "native-operation-error"
+    and runtime.transactions[player] == nil and runtime.context == nil,
+    "uncaught operation failures abort/delete the transaction and restore context")
+
+local trackedResults, trackedContext, trackedTransaction
+local trackedSuccess = {
+    character = player, accept = true,
+    start = function() trackedContext = runtime.context; return "first", nil, "third" end,
+    complete = function() return "first", nil, "third" end,
+}
+runtime.withOperation(player, "tracked-success", nil, nil, function()
+    trackedTransaction = runtime.context
+    queueApi.add(trackedSuccess)
+end)
+trackedResults = { trackedSuccess:start() }
+expect(trackedContext == trackedTransaction and trackedResults[1] == "first"
+    and trackedResults[2] == nil and trackedResults[3] == "third"
+    and select("#", trackedSuccess:start()) == 3,
+    "tracked native callbacks preserve context identity and interior-nil returns")
+local completionResults = { trackedSuccess:complete() }
+expect(completionResults[1] == "first" and completionResults[2] == nil
+    and completionResults[3] == "third" and select("#", trackedSuccess:complete()) == 3,
+    "tracked successful completion preserves interior-nil return arity")
+expect(trackedTransaction.tracked[trackedSuccess].settled,
+    "successful tracked completion settles the action")
+queue.queue = {}
+runtime.update(player)
+
+local actionFailure = "tracked action failure"
+local trackedFailure = {
+    character = player, accept = true,
+    start = function() end,
+    complete = function() error(actionFailure, 0) end,
+}
+local failedActionTransaction
+runtime.withOperation(player, "tracked-failure", nil, nil, function()
+    failedActionTransaction = runtime.context
+    queueApi.add(trackedFailure)
+end)
+local actionOk, actionError = pcall(trackedFailure.complete, trackedFailure)
+expect(not actionOk and actionError == actionFailure
+    and failedActionTransaction.state == "aborted"
+    and failedActionTransaction.abortReason == "native-action-error"
+    and not failedActionTransaction.tracked[trackedFailure].settled
+    and runtime.context == nil,
+    "tracked native callback errors abort without settlement and propagate exactly")
+queue.queue = {}
+runtime.update(player)
+expect(runtime.transactions[player] == nil, "aborted tracked action transaction is discarded by update")
 
 local external = { character = player, accept = true, start = function() end }
 runtime.withOperation(player, "test", nil, nil, function()

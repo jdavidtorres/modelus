@@ -7,6 +7,15 @@ local function pack(...)
     return { n = select("#", ...), ... }
 end
 
+local loadedTables = {}
+local function loadTables(env)
+    if loadedTables[env] then return loadedTables[env] end
+    local chunk = assert(loadfile("mods/modelus/common/media/lua/shared/modelus-core/Tables.lua"))
+    setfenv(chunk, env)
+    loadedTables[env] = chunk()
+    return loadedTables[env]
+end
+
 local player = {}
 function player:getPlayerNum() return 0 end
 function player:isDead() return false end
@@ -42,7 +51,8 @@ local queue = {
         return nil, action
     end,
 }
-local env = setmetatable({
+local env
+env = setmetatable({
     ModelusNearbyLootModel = {
         validateRow = function(actor, row, snapshot)
             return valid and actor == player and (snapshot == nil or snapshot == "snapshot")
@@ -64,20 +74,31 @@ local env = setmetatable({
     ISEquipHeavyItem = { Type = "ISEquipHeavyItem" },
     ISTimedActionQueue = queue,
     getSpecificPlayer = function(index) if index == 0 then return player end end,
-    require = function() end, setmetatable = setmetatable, type = type, pcall = pcall,
-    table = table, select = select, ipairs = ipairs, pairs = pairs, next = next,
+    require = function(path)
+        if path == "modelus-core/Tables" then return loadTables(env) end
+    end, setmetatable = setmetatable, type = type, pcall = pcall,
+    table = table, select = select, ipairs = ipairs, pairs = pairs,
     error = error, tostring = tostring,
 }, { __index = function(_, key)
-    if key == "xpcall" then return nil end
+    if key == "next" or key == "xpcall" then return nil end
     return _G[key]
 end })
 local chunk = assert(loadfile("mods/modelus/common/media/lua/client/nearby-loot/NearbyLootTransfer.lua"))
 setfenv(chunk, env)
 local transfer = chunk()
+expect(env.next == nil and env.xpcall == nil and type(env.pairs) == "function"
+    and type(env.pcall) == "function", "portable transfer sandbox hides unavailable APIs")
 local rowA = { item = itemA, itemId = 1, source = sourceA, root = sourceA, kind = "corpse" }
 local rowB = { item = itemB, itemId = 2, source = sourceB, root = sourceB, kind = "furniture" }
 local payload = { itemA, itemB }
 local batch = transfer.capture(player, payload, { [itemA] = rowA, [itemB] = rowB })
+expect(transfer.capture(player, {}, {}) == nil
+    and transfer.capture(player, { itemA }, {}) == nil
+    and transfer.capture(player, { itemA }, { [itemA] = { item = itemB } }) == nil,
+    "empty, unmatched and mismatched captures fail closed")
+local duplicateBatch = transfer.capture(player, { itemA, itemA }, { [itemA] = rowA })
+expect(duplicateBatch and duplicateBatch.records[itemA].source == sourceA,
+    "duplicate selected identities produce one record retaining the original source")
 expect(batch and batch.records[itemA].source == sourceA and batch.records[itemB].source == sourceB,
     "drag snapshot retains each original item's real source")
 rowA.source = {}
@@ -399,18 +420,22 @@ env2 = setmetatable({
     walkToContainer = function() forbiddenCalls.walk = forbiddenCalls.walk + 1 end,
     getMouseX = function() return 20 end, getMouseY = function() return 20 end,
     ISLootWindowContainerControls = {},
-    require = function() end, pairs = pairs, type = type, pcall = pcall,
+    require = function(path)
+        if path == "modelus-core/Tables" then return loadTables(env2) end
+    end, pairs = pairs, type = type, pcall = pcall,
     setmetatable = setmetatable, select = select, table = table, ipairs = ipairs,
     getText = function(key) return key end,
     tostring = tostring, print = function() end,
 }, { __index = function(_, key)
-    if key == "xpcall" then return nil end
+    if key == "next" or key == "xpcall" then return nil end
     return _G[key]
 end })
 local integrationChunk = assert(loadfile(
     "mods/modelus/common/media/lua/client/nearby-loot/NearbyLootInventoryPage.lua"))
 setfenv(integrationChunk, env2)
 local integration = integrationChunk()
+expect(env2.next == nil and env2.xpcall == nil and type(env2.pairs) == "function"
+    and type(env2.pcall) == "function", "portable integration sandbox hides unavailable APIs")
 local nativeActivate = integration.activate
 integration.activate = function(...)
     forbiddenCalls.activate = forbiddenCalls.activate + 1
@@ -425,6 +450,30 @@ expect(cleanupCalls == 0 and nativeCleanupCalls == 1 and helperResets == 1
     "no-op cleanup calls the saved native source cleanup once and resets its helper")
 expect(not integration.rejectDrag(cleanupPage) and nativeCleanupCalls == 1 and helperResets == 1,
     "duplicate release cannot run native source cleanup or reset the shared helper twice")
+local function rejectWithCaches(items, preview, expectReset, label)
+    local payload = {}
+    local resets, cleanup = 0, 0
+    local helper = {
+        items = items, itemNotOK = preview,
+        reset = function(self)
+            resets = resets + 1
+            self.items, self.itemNotOK = {}, {}
+        end,
+    }
+    local focus = { dragging = payload, draggedItems = helper, onMouseUp = function() end }
+    env2.ISMouseDrag.dragging, env2.ISMouseDrag.draggingFocus = payload, focus
+    integration.nativePaneMouseUp = function() cleanup = cleanup + 1 end
+    expect(integration.rejectDrag(cleanupPage), label .. " consumes drag")
+    expect(cleanup == 1 and resets == (expectReset and 1 or 0),
+        label .. " cleans stale caches only when required")
+    expect(not integration.rejectDrag(cleanupPage) and cleanup == 1 and resets == (expectReset and 1 or 0),
+        label .. " repeated rejection is idempotent")
+end
+rejectWithCaches({ [itemA] = true }, {}, true, "items-only stale cache")
+rejectWithCaches({}, { [itemA] = false }, true, "preview-only stale cache")
+rejectWithCaches({}, {}, false, "already-cleaned caches")
+rejectWithCaches("not-a-table", false, false, "non-table cache values")
+integration.nativePaneMouseUp = nil
 
 transfer.finishDrag = function(payload)
     pageCalls.finish = pageCalls.finish + 1

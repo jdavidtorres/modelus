@@ -4,6 +4,12 @@ local function expect(value, message)
     assert(value, message)
 end
 
+local function loadDiagnostics(env)
+    local chunk = assert(loadfile("mods/modelus/common/media/lua/shared/modelus-core/Diagnostics.lua"))
+    setfenv(chunk, env)
+    return chunk()
+end
+
 local events = {}
 events.OnPlayerUpdate = { Add = function(callback) events.OnPlayerUpdate.callback = callback end }
 events.OnGameStart = { Add = function(callback) events.OnGameStart.callback = callback end }
@@ -262,8 +268,16 @@ environment = {
         if className == "DrainableComboItem" then return item and item.isDrainable == true end
         return false
     end,
-    print = function() end,
+    logs = {},
+    otherFeature = { state = "unchanged" },
+    print = function(message) environment.logs[#environment.logs + 1] = message end,
     require = function(name)
+        if name == "modelus-core/Diagnostics" then
+            if not environment.ModelusCoreDiagnostics then
+                environment.ModelusCoreDiagnostics = loadDiagnostics(environment)
+            end
+            return environment.ModelusCoreDiagnostics
+        end
         if name == "auto-tailoring/TailoringPolicy" then
             local policyEnvironment = { math = math, type = type }
             setmetatable(policyEnvironment, { __index = _G })
@@ -273,7 +287,7 @@ environment = {
             environment.ModelusTailoringPolicy = policy
             return policy
         end
-        return true
+        return nil
     end,
     table = table,
     math = math,
@@ -321,6 +335,8 @@ end
 local moduleChunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-tailoring/AutoTailoring.lua"))
 setfenv(moduleChunk, environment)
 local auto = moduleChunk()
+local retainedRepairAction
+local otherFeatureSentinel = environment.otherFeature
 
 local reserveMaterials = {
     materials = { ["Base.RippedSheets"] = {
@@ -388,6 +404,9 @@ expect(#candidates == 1 and candidates[1].secondFabric == cottonTwo,
     "matching-material patch upgrade reserves two distinct strips")
 auto.ticks = auto.POLL_INTERVAL - 1
 auto.onPlayerUpdate(player)
+for _, action in ipairs(queue.queue) do
+    if action.modelusJob then retainedRepairAction = action end
+end
 runQueue()
 expect(upgradeClothing.patch ~= nil and not upgradeClothing.hole,
     "restoring patch upgrade queues the reserved follow-up padding")
@@ -467,5 +486,58 @@ end
 queue.queue = {}
 queueBusy = false
 expect(auto.pending == nil, "cancelling queued work clears the pending guard")
+
+local function assertUpdateFailure(marker, printFailure)
+    auto.onGameStart()
+    auto.pending = { sentinel = marker }
+    local previousGetPlayerNum = player.getPlayerNum
+    player.getPlayerNum = function() error(marker, 0) end
+    local before = #environment.logs
+    local previousPrint = environment.print
+    if printFailure then
+        environment.print = function() error("sink failure") end
+    end
+    local ok = pcall(auto.onPlayerUpdate, player)
+    auto.onPlayerUpdate(player)
+    player.getPlayerNum = previousGetPlayerNum
+    environment.print = previousPrint
+    expect(ok and auto.suspended and auto.pending == nil
+        and environment.otherFeature == otherFeatureSentinel
+        and otherFeatureSentinel.state == "unchanged",
+        "update exception suspends and clears pending despite diagnostic failure")
+    if printFailure then
+        expect(#environment.logs == before, "throwing print sink does not escape or append a diagnostic")
+    else
+        expect(#environment.logs == before + 1
+            and environment.logs[#environment.logs] == "[Modelus][AutoTailoring] [ERROR] "
+                .. (type(marker) == "string" and marker or "<unprintable>"),
+            "update failure logs one feature-attributed error")
+        expect(#environment.logs == before + 1, "suspension reports only once")
+    end
+end
+
+assertUpdateFailure("unique update failure")
+assertUpdateFailure(setmetatable({}, {__tostring = function() error("unprintable") end}))
+expect(environment.logs[#environment.logs] == "[Modelus][AutoTailoring] [ERROR] <unprintable>",
+    "unprintable update error uses logger fallback")
+assertUpdateFailure("throwing sink failure", true)
+
+expect(retainedRepairAction ~= nil, "successful repair fixture retained a derived action")
+auto.onGameStart()
+auto.pending = retainedRepairAction.modelusPending
+local originalRepairStop = ISRepairClothing.stop
+ISRepairClothing.stop = function() error("unique action stop failure", 0) end
+local beforeActionFailure = #environment.logs
+local actionOk, actionResult = pcall(function() return retainedRepairAction:stop() end)
+ISRepairClothing.stop = originalRepairStop
+expect(actionOk and actionResult == nil and auto.suspended and auto.pending == nil,
+    "derived repair stop contains native error, preserves nil fallback, and clears pending")
+expect(environment.otherFeature == otherFeatureSentinel
+    and otherFeatureSentinel.state == "unchanged",
+    "derived action failure does not alter unrelated feature sentinel")
+expect(#environment.logs == beforeActionFailure + 1
+    and environment.logs[#environment.logs] == "[Modelus][AutoTailoring] [ERROR] unique action stop failure",
+    "derived action failure is feature-attributed")
+auto.onGameStart()
 
 return assertions

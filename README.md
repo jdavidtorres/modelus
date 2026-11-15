@@ -6,6 +6,7 @@ Modelus is a Project Zomboid mod whose active behavior is implemented in Lua. It
 
 ```text
 mods/modelus/common/media/lua/   Mod behavior, UI, and game integration
+mods/modelus/common/media/lua/shared/modelus-core/  Internal shared Lua utilities
 mods/modelus/common/mod.info     Mod metadata and version source of truth
 tests/lua/                       Lua 5.1 policy, runtime, and catalog tests
 java/                            Retained historical Java sources; not shipped or required
@@ -38,6 +39,23 @@ pwsh ./deploy.ps1 -ValidateOnly
 ```
 
 ## Tests
+
+### Internal Lua core
+
+The internal `modelus-core` modules are loaded explicitly by the migrated pilots:
+
+```lua
+local Tables = require "modelus-core/Tables"
+local Diagnostics = require "modelus-core/Diagnostics"
+
+if Tables.hasEntries(records) then
+    Diagnostics.log("NearbyLoot", "INFO", "Records are available")
+end
+```
+
+`Tables.hasEntries(values)` returns true when a table has any key, including sparse keys and false-valued entries; non-table inputs are programmer errors. `Diagnostics.log(component, level, message)` accepts a nonempty alphanumeric/underscore/hyphen component and `INFO`, `WARN`, or `ERROR`, emits one sanitized line of at most 1024 bytes, and returns true only when the print sink completes. Invalid labels or sink/conversion failures return false. Use `Core` only for core-owned reports; feature failures retain feature attribution. Diagnostics are contextual output, not root-cause classification, and do not guarantee stack traces. Recovery, suspension, and deduplication remain feature-owned. This is an internal library, not an independently installable mod; only Nearby transfers, Weight Reducer, and Auto Tailoring are migrated in this slice. No global catch-all is installed.
+
+The core suite exercises the production modules in restricted Lua environments; it does not certify all Kahlua bindings. Run the documented single-player B42 checks in-game before claiming runtime compatibility.
 
 Run the Lua suite from the repository root. It uses native `setfenv` on Lua 5.1 and includes a test-runner compatibility shim for newer Lua versions:
 

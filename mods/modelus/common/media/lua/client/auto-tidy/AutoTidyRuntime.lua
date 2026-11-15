@@ -19,7 +19,7 @@ local function withContext(transaction, callback, ...)
     local previous = Runtime.context
     Runtime.context = transaction
     local args = pack(...)
-    local result = pack(xpcall(function() return callback(unpackValues(args, 1, args.n)) end, function(err) return err end))
+    local result = pack(pcall(function() return callback(unpackValues(args, 1, args.n)) end))
     Runtime.context = previous
     if not result[1] then error(result[2], 0) end
     return unpackValues(result, 2, result.n)
@@ -137,9 +137,9 @@ local function trackedAction(action, transaction)
             action[name] = function(self, ...)
                 local before = Origins.snapshotEquipment(transaction.player)
                 local args = pack(...)
-                local called = pack(xpcall(function()
+                local called = pack(pcall(function()
                     return withContext(transaction, original, self, unpackValues(args, 1, args.n))
-                end, function(err) return err end))
+                end))
                 if not called[1] then
                     Runtime.abort(transaction.player, "native-action-error")
                     error(called[2], 0)
@@ -305,9 +305,9 @@ function Runtime.withOperation(player, kind, subject, openingRecipe, callback, .
     if not transaction then return callback(...) end
     Runtime.transactions[player] = transaction
     local args = pack(...)
-    local result = pack(xpcall(function()
+    local result = pack(pcall(function()
         return withContext(transaction, callback, unpackValues(args, 1, args.n))
-    end, function(err) return err end))
+    end))
     if not result[1] then
         Runtime.abort(player, "native-operation-error")
         Runtime.transactions[player] = nil

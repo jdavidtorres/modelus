@@ -30,6 +30,8 @@ local syntaxFiles = {
     "mods/modelus/common/media/lua/client/auto-eat/AutoEatCans.lua",
     "mods/modelus/common/media/lua/client/auto-eat/AutoEat.lua",
     "mods/modelus/common/media/lua/shared/weight-reducer/WeightReducer.lua",
+    "mods/modelus/common/media/lua/shared/modelus-core/Tables.lua",
+    "mods/modelus/common/media/lua/shared/modelus-core/Diagnostics.lua",
     "mods/modelus/common/media/lua/shared/weight-reducer/WeightReducerCatalog.generated.lua",
     "mods/modelus/common/media/lua/client/weight-reducer/WeightReducerFuel.lua",
     "mods/modelus/common/media/lua/shared/ammo-converter/AmmoConverterCatalog.generated.lua",
@@ -51,6 +53,7 @@ local syntaxFiles = {
     "mods/modelus/common/media/lua/client/nearby-loot/NearbyLoot.lua",
     "mods/modelus/common/media/lua/client/clothing-comfort/ClothingComfort.lua",
     "tests/lua/clothing_comfort_runtime_test.lua",
+    "tests/lua/modelus_core_test.lua",
     "mods/modelus/common/media/lua/client/ModelusMainScreen.lua",
     "mods/modelus/common/media/lua/shared/ModelusBootstrap.lua",
     "tests/lua/auto_consolidate_policy_test.lua",
@@ -95,6 +98,7 @@ for _, path in ipairs(syntaxFiles) do
 end
 
 local suites = {
+    "tests/lua/modelus_core_test.lua",
     "tests/lua/auto_consolidate_policy_test.lua",
     "tests/lua/dual_back_policy_test.lua",
     "tests/lua/dual_back_locations_test.lua",

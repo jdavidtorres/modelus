@@ -8,6 +8,7 @@ require "Definitions/ClothingRecipesDefinitions"
 ModelusAutoTailoring = ModelusAutoTailoring or {}
 local Auto = ModelusAutoTailoring
 local Policy = require "auto-tailoring/TailoringPolicy"
+local Diagnostics = require "modelus-core/Diagnostics"
 
 Auto.POLL_INTERVAL = 180
 Auto.ticks = 0
@@ -254,7 +255,7 @@ local function fail(message)
     if Auto.suspended then return end
     Auto.suspended = true
     Auto.pending = nil
-    print("[Modelus] auto-tailoring suspended after error: " .. tostring(message))
+    Diagnostics.log("AutoTailoring", "ERROR", message)
 end
 
 local function protectedAction(fallback, callback)

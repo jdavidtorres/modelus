@@ -1,4 +1,12 @@
 local assertions = 0
+local diagnosticsByEnvironment = {}
+local function loadDiagnostics(env)
+    if diagnosticsByEnvironment[env] then return diagnosticsByEnvironment[env] end
+    local chunk = assert(loadfile("mods/modelus/common/media/lua/shared/modelus-core/Diagnostics.lua"))
+    setfenv(chunk, env)
+    diagnosticsByEnvironment[env] = chunk()
+    return diagnosticsByEnvironment[env]
+end
 local function expect(value, message)
     assertions = assertions + 1
     assert(value, message)
@@ -43,10 +51,18 @@ local scriptItem = { weight = 10, doParamCalls = 0, setterCalls = 0 }
 function scriptItem:getActualWeight() return self.weight end
 function scriptItem:DoParam() self.doParamCalls = self.doParamCalls + 1 end
 function scriptItem:setActualWeight(value) self.setterCalls = self.setterCalls + 1; self.weight = value end
-local environment = {
+local environmentDiagnostics
+local environment
+environment = {
     WeightReducer = {}, WeightReducerCatalog_Generated = catalogEnv.WeightReducerCatalog_Generated,
     WeightReducerFuel = fuelSupport,
-    require = function(path) if path == "weight-reducer/WeightReducerFuel" then return true end end,
+    require = function(path)
+        if path == "modelus-core/Diagnostics" then
+            if not environmentDiagnostics then environmentDiagnostics = loadDiagnostics(environment) end
+            return environmentDiagnostics
+        end
+        if path == "weight-reducer/WeightReducerFuel" then return true end
+    end,
     Events = events, getPlayer = function() return activePlayer end, print = function(message) logs[#logs + 1] = message end,
     ScriptManager = {instance = {getItem = function() return scriptItem end}},
     getDebug = function() return false end, instanceof = function(item, className) if item.classCheckError then error("class check unavailable") end return item.classes[className] == true end,
@@ -61,6 +77,8 @@ local reducer = environment.WeightReducer
 expect(reducer.MULTIPLIER == 0.01 and #reducer.ITEMS == 272, "expanded catalog and multiplier are loaded")
 expect(reducer._lookup["Base.Log"] == true, "Base.Log is in catalog lookup")
 expect(registrations.OnGameStart == 1 and registrations.OnPlayerUpdate == 1 and registrations.OnPlayerDeath == 1, "startup, update and death events registered")
+expect(logs[1] == "[Modelus][WeightReducer] [INFO] Loaded catalog entries: 272",
+    "startup diagnostic uses shared exact format")
 expect(not registrations.OnContainerUpdate and not registrations.OnSave, "unsupported events are not registered")
 
 local function list(items)
@@ -130,13 +148,17 @@ local root = list({})
 local sheet = makeItem("Base.Sheet", 1, 1, {itemType = "Sheet"})
 local changedBeforeFuelGate = reducer._changedCount
 environment.require = function(path)
+    if path == "modelus-core/Diagnostics" then return environmentDiagnostics end
     if path == "weight-reducer/WeightReducerFuel" then error("fuel integration unavailable") end
 end
 environment.WeightReducerFuel = nil
 expect(not reducer.applyItem(sheet) and sheet.actual == 1 and sheet.weight == 1
     and reducer._tracked[sheet] == nil and reducer._changedCount == changedBeforeFuelGate,
     "missing Camping integration fails closed before Sheet mutation and success count")
-environment.require = function(path) if path == "weight-reducer/WeightReducerFuel" then return true end end
+environment.require = function(path)
+    if path == "modelus-core/Diagnostics" then return environmentDiagnostics end
+    if path == "weight-reducer/WeightReducerFuel" then return true end
+end
 environment.WeightReducerFuel = fuelSupport
 expect(reducer.applyItem(sheet) and sheet.actual == 0.01 and sheet.weight == 0.01,
     "fuel-dependent Sheet reduces after support becomes available")
@@ -333,8 +355,9 @@ end
 local deserialized = makeItem("Base.Log", 9, 9)
 local loadedInventory = list({deserialized}); deserialized.container = loadedInventory
 local loadedPlayer = player(loadedInventory)
-local loadEnv = setmetatable({WeightReducer = {}, WeightReducerCatalog_Generated = catalogEnv.WeightReducerCatalog_Generated,
-    require = function() end, Events = loadEvents, getPlayer = function() return loadedPlayer end,
+local loadEnv
+loadEnv = setmetatable({WeightReducer = {}, WeightReducerCatalog_Generated = catalogEnv.WeightReducerCatalog_Generated,
+    require = function(path) if path == "modelus-core/Diagnostics" then return loadDiagnostics(loadEnv) end end, Events = loadEvents, getPlayer = function() return loadedPlayer end,
     print = function() end, instanceof = environment.instanceof}, {__index = environment})
 local loadChunk = assert(loadfile("mods/modelus/common/media/lua/shared/weight-reducer/WeightReducer.lua"))
 setfenv(loadChunk, loadEnv); loadChunk(); loadEvents.OnGameStart.callback()
@@ -391,6 +414,12 @@ expect(badClass.actual == 9, "unknown native class fails closed")
 
 local failing = makeItem("Base.Log", 9, 9, {failSetter = true})
 expect(not reducer.applyItem(failing) and failing.actual == 9 and failing.weight == 9, "setter failure rolls back and does not claim success")
+local failRestore = makeItem("Base.Log", 9, 9, {failSetter = true})
+reducer._tracked[failRestore] = {actual = 4, weight = 4, container = nil, outerContainer = nil, verified = true}
+local retained = reducer._tracked[failRestore]
+expect(not reducer.restoreItem(failRestore) and reducer._tracked[failRestore] == retained
+    and logs[#logs]:match("^%[Modelus%]%[WeightReducer%] %[ERROR%] Could not restore Base.Log; snapshot retained$"),
+    "restore failure logs through core and retains snapshot")
 local partial = makeItem("Base.Log", 9, 9, {failWeightCalls = 1})
 expect(not reducer.applyItem(partial) and partial.actual == 9 and partial.weight == 9, "partial setter failure rolls both values back")
 local changedBeforeTolerance = reducer._changedCount
@@ -433,7 +462,8 @@ reducer.reconcile(player(departureInv))
 expect(departure.actual == 9 and departure.weight == 9, "restore uses exact original snapshot")
 
 local emptyLogs = {}
-local emptyEnv = setmetatable({WeightReducerCatalog_Generated = {ITEMS = {}, _lookup = {}}, require = function() end,
+local emptyEnv
+emptyEnv = setmetatable({WeightReducerCatalog_Generated = {ITEMS = {}, _lookup = {}}, require = function(path) if path == "modelus-core/Diagnostics" then return loadDiagnostics(emptyEnv) end end,
     Events = events, print = function(message) emptyLogs[#emptyLogs + 1] = message end, ipairs = ipairs, pairs = pairs,
     type = type, tostring = tostring, tonumber = tonumber, string = string, table = table, math = math,
     pcall = pcall, unpack = unpack}, {__index = _G})
@@ -441,14 +471,25 @@ local emptyChunk = assert(loadfile("mods/modelus/common/media/lua/shared/weight-
 setfenv(emptyChunk, emptyEnv); emptyChunk()
 expect(#emptyEnv.WeightReducer.ITEMS == 0 and #logs > 0, "empty catalog reports disabled reduction")
 local missingLogs = {}
-local missingEnv = setmetatable({require = function() error("missing catalog") end, Events = events, print = function(message) missingLogs[#missingLogs + 1] = message end,
+local missingCatalogCalls = 0
+local missingEnv
+missingEnv = setmetatable({require = function(path)
+        if path == "modelus-core/Diagnostics" then return loadDiagnostics(missingEnv) end
+        missingCatalogCalls = missingCatalogCalls + 1
+        error("missing catalog")
+    end, Events = events, print = function(message) missingLogs[#missingLogs + 1] = message end,
     ipairs = ipairs, pairs = pairs, type = type, tostring = tostring, tonumber = tonumber, string = string, table = table,
     math = math, pcall = pcall}, {__index = _G})
 local missingChunk = assert(loadfile("mods/modelus/common/media/lua/shared/weight-reducer/WeightReducer.lua"))
 setfenv(missingChunk, missingEnv); missingChunk()
-expect(#missingEnv.WeightReducer.ITEMS == 0, "missing catalog disables reduction")
-local badMultiplierEnv = setmetatable({WeightReducerCatalog_Generated = {ITEMS = {"Base.Log"}, _lookup = { ["Base.Log"] = true }, MULTIPLIER = 10},
-    require = function() end, Events = events, print = function(message) logs[#logs + 1] = message end, ipairs = ipairs, pairs = pairs,
+expect(#missingEnv.WeightReducer.ITEMS == 0 and diagnosticsByEnvironment[missingEnv] ~= nil
+    and missingCatalogCalls == 2,
+    "real Diagnostics loads before the fixture's deliberate missing-catalog fallback")
+local badMultiplierEnv
+badMultiplierEnv = setmetatable({WeightReducerCatalog_Generated = {ITEMS = {"Base.Log"}, _lookup = { ["Base.Log"] = true }, MULTIPLIER = 10},
+    require = function(path)
+        if path == "modelus-core/Diagnostics" then return loadDiagnostics(badMultiplierEnv) end
+    end, Events = events, print = function(message) logs[#logs + 1] = message end, ipairs = ipairs, pairs = pairs,
     type = type, tostring = tostring, tonumber = tonumber, string = string, table = table, math = math, pcall = pcall}, {__index = _G})
 local badMultiplierChunk = assert(loadfile("mods/modelus/common/media/lua/shared/weight-reducer/WeightReducer.lua"))
 setfenv(badMultiplierChunk, badMultiplierEnv); badMultiplierChunk()
@@ -468,10 +509,30 @@ end
 local onlyFailedInventory = list({failing})
 failing.container = onlyFailedInventory
 local failedPlayer = player(onlyFailedInventory)
-local failedEnv = setmetatable({WeightReducer = {}, WeightReducerCatalog_Generated = catalogEnv.WeightReducerCatalog_Generated,
-    require = function() end, Events = failedEvents, getPlayer = function() return failedPlayer end,
+local failedEnv
+failedEnv = setmetatable({WeightReducer = {}, WeightReducerCatalog_Generated = catalogEnv.WeightReducerCatalog_Generated,
+    require = function(path) if path == "modelus-core/Diagnostics" then return loadDiagnostics(failedEnv) end end, Events = failedEvents, getPlayer = function() return failedPlayer end,
     print = function(message) failedLogs[#failedLogs + 1] = message end}, {__index = environment})
 local failedChunk = assert(loadfile("mods/modelus/common/media/lua/shared/weight-reducer/WeightReducer.lua"))
 setfenv(failedChunk, failedEnv); failedChunk(); failedEvents.OnGameStart.callback()
 expect(not hasSuccessClaim(failedLogs), "all-failed setter scan does not claim successful reduction")
+local sinkTest = makeItem("Base.Log", 5, 5)
+local originalPrint = environment.print
+expect(reducer.applyItem(sinkTest) and sinkTest.actual == 0.05 and reducer._tracked[sinkTest] ~= nil,
+    "sink-failure fixture starts with an applied, tracked item")
+local diagnosticAttempts = 0
+environment.print = function()
+    diagnosticAttempts = diagnosticAttempts + 1
+    error("diagnostic sink unavailable")
+end
+sinkTest.failSetter = true
+local restoreCallOk, restoreResult = pcall(reducer.restoreItem, sinkTest)
+expect(restoreCallOk and restoreResult == false and reducer._tracked[sinkTest] ~= nil
+    and diagnosticAttempts == 1,
+    "real restore diagnostic invokes throwing sink once, is contained, and retains snapshot")
+sinkTest.failSetter = false
+expect(reducer.restoreItem(sinkTest) and sinkTest.actual == 5 and sinkTest.weight == 5
+    and reducer._tracked[sinkTest] == nil and diagnosticAttempts == 1,
+    "restoration succeeds after sink failure without another diagnostic")
+environment.print = originalPrint
 return assertions

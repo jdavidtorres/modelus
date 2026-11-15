@@ -17,6 +17,8 @@ local function pack(...)
     return { n = select("#", ...), ... }
 end
 
+local Tables = require "modelus-core/Tables"
+
 local function currentBatch()
     return scopes[#scopes]
 end
@@ -94,13 +96,13 @@ function Transfer.capture(player, items, rowsByItem)
             records[item] = copyRow(row)
         end
     end
-    if next(records) == nil then return nil end
+    if not Tables.hasEntries(records) then return nil end
     return makeBatch(player, records)
 end
 
 local function preflight(batch)
     local state = type(batch) == "table" and batchStates[batch]
-    if not state or next(state.rawRecords) == nil
+    if not state or not Tables.hasEntries(state.rawRecords)
             or not isPrimaryActor(batch.player) or hasTidyTransaction(batch.player) then return false end
     local sources = ModelusAutoLootSources
     if type(sources) ~= "table" or type(sources.collectSnapshot) ~= "function" then return false end
