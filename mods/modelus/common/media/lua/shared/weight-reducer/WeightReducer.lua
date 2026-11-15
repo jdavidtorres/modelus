@@ -1,219 +1,267 @@
--- WeightReducer.lua
--- Reduces the weight of selected materials, tools, weapons, gardening gear,
--- and ammunition to 10% of vanilla values (90% reduction).
--- Trigger: OnGameStart for script items + OnPlayerUpdate for live inventory
---          normalization.
--- Scope: shared (client + server) for MP consistency.
---
--- CATALOG SOURCE: WeightReducerCatalog.generated.lua is maintained in Lua.
---
--- The Lua catalog is validated by tests/lua/catalog_guard_test.lua.
-
 local _LOG_PREFIX = "[Modelus][WeightReducer]"
 
-local function logDebug(msg)
-    if getDebug and getDebug() then
-        print(_LOG_PREFIX .. " " .. msg)
-    end
-end
-
 WeightReducer = {}
-
--- 0.1 = 10% of original weight (90% reduction).
-WeightReducer.MULTIPLIER = 0.1
-WeightReducer._applied = false
+WeightReducer.MULTIPLIER = 0.01
 WeightReducer._updateTick = 0
-WeightReducer.UPDATE_INTERVAL_TICKS = 120
+WeightReducer.UPDATE_INTERVAL_TICKS = 30
 WeightReducer.ITEMS = {}
 WeightReducer._lookup = {}
+WeightReducer._tracked = {}
+WeightReducer._reportedExclusions = {}
+WeightReducer._reconciling = false
+WeightReducer._changedCount = 0
+WeightReducer._initialScanPending = true
 
--- ── Catalog initialization ───────────────────────────────────────────────────
--- Load the Lua-maintained catalog.
--- BURNABLES NOTE:
--- Firewood, FirewoodBundle, Charcoal, CharcoalCrafted, Coke and similar fuel
--- items are intentionally excluded from the catalog. Their effective burn duration
--- is tied to weight via FireFuelRatio; reducing weight without compensating that
--- ratio would silently shorten fire duration. Burnables remain at vanilla weight.
+local function report(level, message)
+    print(_LOG_PREFIX .. " [" .. level .. "] " .. message)
+end
 
 local generatedOk = pcall(require, "weight-reducer/WeightReducerCatalog.generated")
-if not generatedOk then
-    generatedOk = pcall(require, "WeightReducerCatalog.generated")
-end
-if generatedOk and WeightReducerCatalog_Generated
-        and WeightReducerCatalog_Generated.ITEMS
-        and #WeightReducerCatalog_Generated.ITEMS > 0 then
+if not generatedOk then generatedOk = pcall(require, "WeightReducerCatalog.generated") end
+if generatedOk and WeightReducerCatalog_Generated and WeightReducerCatalog_Generated.ITEMS then
     WeightReducer.ITEMS = WeightReducerCatalog_Generated.ITEMS
     WeightReducer._lookup = WeightReducerCatalog_Generated._lookup or {}
     WeightReducer.ITEMS_BY_FAMILY = WeightReducerCatalog_Generated.ITEMS_BY_FAMILY
-    if WeightReducerCatalog_Generated.MULTIPLIER
-            and WeightReducerCatalog_Generated.MULTIPLIER > 0
-            and WeightReducerCatalog_Generated.MULTIPLIER <= 1 then
-        WeightReducer.MULTIPLIER = WeightReducerCatalog_Generated.MULTIPLIER
+    WeightReducer.FUEL_DEPENDENT_TYPES = WeightReducerCatalog_Generated.FUEL_DEPENDENT_TYPES or {}
+    local multiplier = WeightReducerCatalog_Generated.MULTIPLIER
+    if type(multiplier) == "number" and multiplier > 0 and multiplier <= 1 then
+        WeightReducer.MULTIPLIER = multiplier
+    else
+        report("ERROR", "Invalid catalog multiplier; retaining safe default 0.01")
     end
-    logDebug("Loaded generated catalog: " .. tostring(#WeightReducer.ITEMS) .. " items")
-else
-    print(_LOG_PREFIX .. " [WARN] WeightReducerCatalog.generated.lua not found; "
-        .. "weight reduction will remain disabled.")
+end
+report("INFO", "Loaded catalog entries: " .. tostring(#WeightReducer.ITEMS))
+if #WeightReducer.ITEMS == 0 then report("ERROR", "Empty or missing catalog; no reduction active") end
+
+local function safeCall(object, method, ...)
+    if not object then return false, nil end
+    local args = {...}
+    local unpackValues = unpack or table.unpack
+    return pcall(function() return object[method](object, unpackValues(args)) end)
 end
 
-if #WeightReducer.ITEMS == 0 then
-    print(_LOG_PREFIX .. " [ERROR] No catalog source available. "
-        .. "Weight reduction disabled.")
-end
-
--- ── Runtime weight application ───────────────────────────────────────────────
-
-local function shouldReduceFullType(fullType)
-    return fullType and WeightReducer._lookup[fullType] == true
-end
-
-local function formatWeight(weight)
-    return tostring(math.floor((weight * 10000) + 0.5) / 10000)
-end
-
-local function getScriptWeight(scriptItem)
-    if not scriptItem then return nil end
-
-    local ok, value = pcall(function()
-        return scriptItem:getActualWeight()
-    end)
-
-    if ok and type(value) == "number" then
-        return value
+local function readWeights(item)
+    local okActual, actual = safeCall(item, "getActualWeight")
+    local okWeight, weight = safeCall(item, "getWeight")
+    if okActual and type(actual) == "number" and okWeight and type(weight) == "number" then
+        return actual, weight
     end
-
-    return nil
 end
 
-local function setScriptWeight(scriptItem, weight)
-    if not scriptItem or not weight then return false end
+local function writeWeights(item, actual, weight)
+    local okActual = safeCall(item, "setActualWeight", actual)
+    local okWeight = safeCall(item, "setWeight", weight)
+    local a, w = readWeights(item)
+    return okActual and okWeight and a and w
+        and math.abs(a - actual) <= 0.00001 and math.abs(w - weight) <= 0.00001
+end
 
-    local weightValue = formatWeight(weight)
-    local okParam = pcall(function()
-        scriptItem:DoParam("Weight = " .. weightValue)
-    end)
+local function markDirty(container)
+    if container then safeCall(container, "setDrawDirty", true) end
+end
 
-    if okParam then
+local function itemFullType(item)
+    local ok, fullType = safeCall(item, "getFullType")
+    if ok and fullType then return tostring(fullType) end
+    return "<unknown item>"
+end
+
+local function exclusion(item, fullType, reason)
+    local key = tostring(fullType) .. ":" .. reason
+    if not WeightReducer._reportedExclusions[key] then
+        WeightReducer._reportedExclusions[key] = true
+        report("INFO", "Excluded " .. tostring(fullType) .. ": " .. reason)
+    end
+end
+
+local function isInstance(item, className)
+    if not instanceof then return false, false end
+    local ok, value = pcall(instanceof, item, className)
+    return ok, ok and value == true
+end
+
+local function ensureFuelSupport()
+    local loaded = pcall(require, "weight-reducer/WeightReducerFuel")
+    if not loaded or type(WeightReducerFuel) ~= "table" or type(WeightReducerFuel.install) ~= "function" then
+        return false
+    end
+    local ok, installed = pcall(WeightReducerFuel.install, WeightReducer)
+    return ok and installed == true
+end
+
+local function eligibility(item)
+    local okType, fullType = safeCall(item, "getFullType")
+    if not okType or not fullType or not WeightReducer._lookup[fullType] then return false end
+    local classes = {
+        {"HandWeapon", "HandWeapon"},
+        {"Food", "Food"},
+        {"DrainableComboItem", "DrainableComboItem"},
+        {"InventoryContainer", "InventoryContainer"}
+    }
+    for _, entry in ipairs(classes) do
+        local checked, matches = isInstance(item, entry[1])
+        if not checked then exclusion(item, fullType, "class check failed: " .. entry[1]); return false end
+        if matches then exclusion(item, fullType, entry[2]); return false end
+    end
+    local okCustom, custom = safeCall(item, "isCustomWeight")
+    if not okCustom or type(custom) ~= "boolean" then
+        exclusion(item, fullType, "customWeight check unavailable")
+        return false
+    end
+    if custom and not WeightReducer._tracked[item] then
+        exclusion(item, fullType, "preexisting customWeight")
+        return false
+    end
+    local okFluid, fluidContainer = safeCall(item, "getFluidContainer")
+    if not okFluid then
+        exclusion(item, fullType, "fluid-container check unavailable")
+        return false
+    end
+    if fluidContainer then
+        local okAmount, amount = safeCall(fluidContainer, "getAmount")
+        if not okAmount or type(amount) ~= "number" then
+            exclusion(item, fullType, "fluid amount check unavailable")
+            return false
+        end
+        if amount > 0 then
+            exclusion(item, fullType, "contains fluid")
+            return false
+        end
+    end
+    return true
+end
+
+function WeightReducer.applyItem(item)
+    if not item or not eligibility(item) then return false end
+    if WeightReducer._tracked[item] then return WeightReducer._tracked[item].verified == true end
+    local fullType = itemFullType(item)
+    if WeightReducer.FUEL_DEPENDENT_TYPES and WeightReducer.FUEL_DEPENDENT_TYPES[fullType]
+        and not ensureFuelSupport() then
+        exclusion(item, fullType, "fuel duration support unavailable")
+        return false
+    end
+    local actual, weight = readWeights(item)
+    if not actual then report("ERROR", "Could not read weights for " .. itemFullType(item)); return false end
+    local snapshot = { actual = actual, weight = weight, container = nil, outerContainer = nil, verified = false }
+    local okContainer, container = safeCall(item, "getContainer")
+    if okContainer then snapshot.container = container end
+    local okOuter, outer = safeCall(item, "getOutermostContainer")
+    if okOuter then snapshot.outerContainer = outer end
+    WeightReducer._tracked[item] = snapshot
+    if writeWeights(item, actual * WeightReducer.MULTIPLIER, weight * WeightReducer.MULTIPLIER) then
+        WeightReducer._changedCount = WeightReducer._changedCount + 1
+        markDirty(container)
+        if okOuter and outer ~= container then markDirty(outer) end
+        snapshot.verified = true
         return true
     end
-
-    local okSetter = pcall(function()
-        scriptItem:setActualWeight(weight)
-    end)
-
-    return okSetter == true
+    if not writeWeights(item, actual, weight) then
+        report("ERROR", "Apply failed and rollback failed for " .. itemFullType(item) .. "; snapshot retained")
+        return false
+    end
+    WeightReducer._tracked[item] = nil
+    report("ERROR", "Weight setter verification failed for " .. itemFullType(item))
+    return false
 end
 
-local function setInventoryItemWeight(item, weight)
-    if not item or not weight then return false end
-
-    local okActual = pcall(function()
-        item:setActualWeight(weight)
-    end)
-    local okWeight = pcall(function()
-        item:setWeight(weight)
-    end)
-    pcall(function()
-        item:setCustomWeight(true)
-    end)
-
-    return okActual or okWeight
+function WeightReducer.restoreItem(item)
+    local snapshot = WeightReducer._tracked[item]
+    if not snapshot then return true end
+    local okContainer, container = safeCall(item, "getContainer")
+    local okOuter, outer = safeCall(item, "getOutermostContainer")
+    if not writeWeights(item, snapshot.actual, snapshot.weight) then
+        report("ERROR", "Could not restore " .. itemFullType(item) .. "; snapshot retained")
+        return false
+    end
+    markDirty(snapshot.container)
+    if okContainer and container ~= snapshot.container then markDirty(container) end
+    markDirty(snapshot.outerContainer)
+    if okOuter and outer ~= snapshot.outerContainer then markDirty(outer) end
+    WeightReducer._tracked[item] = nil
+    return true
 end
 
-local function applyScriptWeightReduction(fullType)
-    local scriptItem = ScriptManager.instance:getItem(fullType)
-    if not scriptItem then
-        logDebug("script item not found, skipping: " .. tostring(fullType))
-        return
-    end
-
-    local originalWeight = getScriptWeight(scriptItem)
-    if not originalWeight then
-        print(_LOG_PREFIX .. " [WARN] Could not read script weight for "
-            .. tostring(fullType) .. "; skipping")
-        return
-    end
-
-    local newWeight = originalWeight * WeightReducer.MULTIPLIER
-    if not setScriptWeight(scriptItem, newWeight) then
-        print(_LOG_PREFIX .. " [WARN] Could not write script weight for "
-            .. tostring(fullType) .. "; skipping")
-        return
-    end
-    logDebug(fullType .. ": " .. tostring(originalWeight) .. " → " .. tostring(newWeight))
-end
-
--- Recursively normalize an inventory item and any nested containers.
--- IMPORTANT: We always recurse into nested inventories even when the container
--- item itself is not reducible, so reducible items inside normal bags are found.
-local function normalizeInventoryItem(item)
-    if not item then return end
-
-    local fullType = item:getFullType()
-    if shouldReduceFullType(fullType) then
-        local scriptItem = item:getScriptItem()
-        if scriptItem then
-            local targetWeight = getScriptWeight(scriptItem)
-            if targetWeight and (item:getActualWeight() ~= targetWeight or item:getWeight() ~= targetWeight) then
-                setInventoryItemWeight(item, targetWeight)
-                logDebug("inventory item normalized: " .. tostring(fullType) .. " → " .. tostring(targetWeight))
-            end
-        end
-    end
-
-    -- Always recurse into nested inventories regardless of this item's reducibility.
-    if item:IsInventoryContainer() then
-        local nested = item:getInventory()
-        if nested then
-            local nestedItems = nested:getItems()
-            for i = 1, nestedItems:size() do
-                normalizeInventoryItem(nestedItems:get(i - 1))
+local function visitInventory(inventory, playerInventory, visited)
+    if not inventory or visited[inventory] then return end
+    visited[inventory] = true
+    local ok, items = safeCall(inventory, "getItems")
+    if not ok or not items then return end
+    for i = 0, items:size() - 1 do
+        local item = items:get(i)
+        if item then
+            if eligibility(item) then WeightReducer.applyItem(item) end
+            local checkedContainer, isContainer = isInstance(item, "InventoryContainer")
+            if checkedContainer and isContainer then
+                local okNested, nested = safeCall(item, "getInventory")
+                if okNested then visitInventory(nested, playerInventory, visited) end
             end
         end
     end
 end
 
-local function normalizePlayerInventory(player)
-    if not player then return end
-
-    local items = player:getInventory():getItems()
-    for i = 1, items:size() do
-        normalizeInventoryItem(items:get(i - 1))
-    end
+function WeightReducer.reconcile(player)
+    if WeightReducer._reconciling or not player then return end
+    WeightReducer._reconciling = true
+    local ok, err = pcall(function()
+        local okInv, playerInventory = safeCall(player, "getInventory")
+        if not okInv or not playerInventory then return end
+        for item, snapshot in pairs(WeightReducer._tracked) do
+            local okContainer, outer = safeCall(item, "getOutermostContainer")
+            if not snapshot.verified then
+                WeightReducer.restoreItem(item)
+            elseif not okContainer or outer ~= playerInventory then
+                WeightReducer.restoreItem(item)
+            end
+        end
+        visitInventory(playerInventory, playerInventory, {})
+    end)
+    WeightReducer._reconciling = false
+    if not ok then report("ERROR", "Reconciliation failed: " .. tostring(err)) end
 end
 
-local function normalizeLocalPlayerInventory()
-    if not getPlayer then return end
-    normalizePlayerInventory(getPlayer())
+function WeightReducer.restoreAll()
+    for item in pairs(WeightReducer._tracked) do WeightReducer.restoreItem(item) end
 end
 
 function WeightReducer.apply()
-    if WeightReducer._applied then
-        logDebug("already applied, skipping")
-        return
-    end
-
-    WeightReducer._applied = true
-
-    for _, fullType in ipairs(WeightReducer.ITEMS) do
-        applyScriptWeightReduction(fullType)
+    local player
+    if getPlayer then local ok, result = pcall(getPlayer); if ok then player = result end end
+    if player then
+        WeightReducer.reconcile(player)
+        WeightReducer._initialScanPending = false
+        if WeightReducer._changedCount > 0 then
+            report("INFO", "Successfully changed instances: " .. tostring(WeightReducer._changedCount))
+        else
+            report("INFO", "No eligible carried instances changed during initial scan")
+        end
     end
 end
 
 local function onPlayerUpdate(player)
-    if not player or player:getPlayerNum() ~= 0 then
+    if not player then
+        if getPlayer then local ok, result = pcall(getPlayer); if ok then player = result end end
+        if not player then return end
+    end
+    local ok, playerNum = safeCall(player, "getPlayerNum")
+    if not ok or playerNum ~= 0 then return end
+    if WeightReducer._initialScanPending then
+        WeightReducer._initialScanPending = false
+        WeightReducer._updateTick = 0
+        WeightReducer.reconcile(player)
         return
     end
-
     WeightReducer._updateTick = WeightReducer._updateTick + 1
-    if WeightReducer._updateTick < WeightReducer.UPDATE_INTERVAL_TICKS then
-        return
+    if WeightReducer._updateTick >= WeightReducer.UPDATE_INTERVAL_TICKS then
+        WeightReducer._updateTick = 0
+        WeightReducer.reconcile(player)
     end
+end
 
-    WeightReducer._updateTick = 0
-    normalizePlayerInventory(player)
+local function onPlayerDeath(player)
+    local ok, playerNum = safeCall(player, "getPlayerNum")
+    if ok and playerNum == 0 then WeightReducer.restoreAll() end
 end
 
 Events.OnGameStart.Add(WeightReducer.apply)
 Events.OnPlayerUpdate.Add(onPlayerUpdate)
-Events.OnContainerUpdate.Add(normalizeLocalPlayerInventory)
+Events.OnPlayerDeath.Add(onPlayerDeath)

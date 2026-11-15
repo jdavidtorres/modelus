@@ -1,0 +1,286 @@
+if not setfenv then
+    function setfenv(chunk, environment)
+        local index = 1
+        while true do
+            local name = debug.getupvalue(chunk, index)
+            if not name then break end
+            if name == "_ENV" then debug.setupvalue(chunk, index, environment); break end
+            index = index + 1
+        end
+        return chunk
+    end
+end
+
+local assertions = 0
+local function expect(value, message)
+    assertions = assertions + 1
+    assert(value, message)
+end
+
+local function list(values)
+    return { size = function() return #values end,
+        get = function(_, index) return values[index + 1] end }
+end
+
+local function makeFood(fullType, options)
+    options = options or {}
+    local food = {
+        fullType = fullType,
+        name = options.name or fullType,
+        hunger = options.hunger == nil and -0.15 or options.hunger,
+        cooked = options.cooked == true,
+        cantEat = options.cantEat == true,
+        spice = options.spice == true,
+        rotten = options.rotten == true,
+        dangerous = options.dangerous == true,
+        isFood = options.isFood ~= false,
+        poison = options.poison == true,
+        container = options.container,
+        shelfLife = options.shelfLife,
+    }
+    function food:getFullType() return self.fullType end
+    function food:getName() return self.name end
+    function food:getHungChange() return self.hunger end
+    function food:getScriptItem() return { isCantEat = function() return self.cantEat end } end
+    function food:isSpice() return self.spice end
+    function food:isRotten() return self.rotten end
+    function food:isbDangerousUncooked() return self.dangerous end
+    function food:isCooked() return self.cooked end
+    function food:IsInventoryContainer() return self.container ~= nil end
+    function food:getInventory() return self.container end
+    return food
+end
+
+local function newScenario(options)
+    options = options or {}
+    local queued, opened, callback = {}, {}, nil
+    local environment
+    environment = {
+        AutoEat = {}, AutoEatCans = {},
+        require = function(name)
+            assert(name == "auto-eat/AutoEatCans")
+            return environment.AutoEatCans
+        end,
+        Events = { OnPlayerUpdate = { Add = function(fn) callback = fn end } },
+        instanceof = function(value, className)
+            if className == "Food" then return value.isFood == true end
+            if className == "InventoryContainer" then return value.container ~= nil end
+            return false
+        end,
+        CharacterStat = { HUNGER = "hunger" },
+        ISEatFoodAction = { new = function(_, player, item, portion)
+            local action = { player = player, item = item, portion = portion }
+            queued[#queued + 1] = action
+            return action
+        end },
+        ISTimedActionQueue = {
+            add = function() end,
+            isPlayerDoingAction = function() return options.busy == true end,
+        },
+        AutoEatCans = {
+            update = function() end,
+            queueBestCan = function(player, hunger)
+                opened[#opened + 1] = { player = player, hunger = hunger }
+                return options.canResult == true
+            end,
+        },
+        getDebug = function() return false end,
+        print = function() end,
+    }
+    setmetatable(environment, { __index = _G })
+    local chunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-eat/AutoEat.lua"))
+    setfenv(chunk, environment)
+    chunk()
+
+    local function container(items)
+        return { getItems = function() return list(items) end }
+    end
+    local roots = options.items or {}
+    local player = {
+        getPlayerNum = function() return options.playerNum or 0 end,
+        getInventory = function() return container(roots) end,
+        getStats = function() return { get = function() return options.hungerLevel or 0.9 end } end,
+        isKnownPoison = function(_, item) return item.poison end,
+        isAttacking = function() return options.attacking == true end,
+        isStrafing = function() return options.strafing == true end,
+        isRunning = function() return options.running == true end,
+    }
+    local function poll(count)
+        for _ = 1, count do callback(player) end
+    end
+    return { AutoEat = environment.AutoEat, player = player, queued = queued,
+        opened = opened, poll = poll, select = function() return environment.AutoEat.findBestFood(player) end,
+        allowed = function(food) return environment.AutoEat.isAllowedFood(food, player) end,
+        score = function(food) return environment.AutoEat.scoreFood(food) end }
+end
+
+local CHIP_TYPES = { "Base.Crisps", "Base.Crisps2", "Base.Crisps3", "Base.Crisps4" }
+
+local function test_bagged_variants_are_allowed()
+    for _, fullType in ipairs(CHIP_TYPES) do
+        local chip = makeFood(fullType, { name = "Chips" })
+        local scenario = newScenario({ items = { chip } })
+        expect(scenario.allowed(chip), fullType .. " is eligible")
+        expect(scenario.select() == chip, fullType .. " is selected")
+    end
+end
+
+local function test_chips_queue_native_portions()
+    for _, fullType in ipairs(CHIP_TYPES) do
+        for _, boundary in ipairs({ { 0.30, 0.5 }, { 0.60, 1 } }) do
+            local chip = makeFood(fullType, { name = "Chips" })
+            local scenario = newScenario({ items = { chip }, hungerLevel = boundary[1] })
+            scenario.poll(180)
+            local action = scenario.queued[1]
+            expect(#scenario.queued == 1 and action.player == scenario.player and action.item == chip,
+                fullType .. " queues exact player and item at " .. boundary[1])
+            expect(action.portion == boundary[2], fullType .. " uses native portion " .. boundary[2])
+            expect(#scenario.opened == 0, fullType .. " does not open a can")
+        end
+    end
+end
+
+local function test_normal_food_always_beats_chips()
+    local normalTypes = { "Base.Hotdog", "Base.PanFriedVegetables", "Base.CannedBologneseOpen", "Base.Fries" }
+    for _, fullType in ipairs(normalTypes) do
+        for _, reverse in ipairs({ false, true }) do
+            local chip = makeFood("Base.Crisps", { name = "Prepared Meal", hunger = -100, cooked = true })
+            local normal = makeFood(fullType, { name = fullType == "Base.Fries" and "Fries" or fullType,
+                hunger = -0.2, cooked = fullType == "Base.PanFriedVegetables" })
+            local items = reverse and { normal, chip } or { chip, normal }
+            local scenario = newScenario({ items = items })
+            expect(scenario.score(chip) > scenario.score(normal), fullType .. " fixture has larger chip score")
+            expect(scenario.select() == normal, fullType .. " beats chips in either order")
+        end
+    end
+end
+
+local function test_fries_and_baked_types_keep_normal_priority()
+    local fries = makeFood("Base.Fries", { name = "Fries", cooked = false, shelfLife = { 3, 5 } })
+    local baked = makeFood("Base.TortillaChipsBaked", { cooked = false })
+    local chips = makeFood("Base.Crisps", { name = "Chips" })
+    expect(newScenario().allowed(fries), "boxed Fries allowed by exact type")
+    expect(newScenario({ items = { chips, fries } }).select() == fries, "boxed Fries normal tier beats chips")
+    expect(newScenario().allowed(baked), "already-keyword-eligible baked tortilla chips remain allowed")
+    for _, fullType in ipairs({ "Base.FrenchFries", "Base.TatoDots" }) do
+        expect(not newScenario().allowed(makeFood(fullType, { name = "Side", cooked = false })),
+            fullType .. " raw form stays rejected")
+        expect(newScenario().allowed(makeFood(fullType, { name = "Side", cooked = true })),
+            fullType .. " cooked form remains allowed")
+    end
+    for _, fullType in ipairs({ "Base.Frozen_FrenchFries", "Base.Frozen_TatoDots" }) do
+        expect(not newScenario().allowed(makeFood(fullType, { cantEat = true, name = "Fries" })),
+            fullType .. " CantEat guard remains")
+    end
+end
+
+local function test_no_general_snack_allowance()
+    for _, fullType in ipairs({ "Base.TortillaChips", "Base.Chocolate", "Base.CustomCrisps" }) do
+        expect(not newScenario().allowed(makeFood(fullType, { name = "Chips" })), fullType .. " remains excluded")
+    end
+    local renamed = makeFood("Base.Crisps", { name = "Prepared Meal" })
+    local meal = makeFood("Base.Hotdog", { name = "Hotdog" })
+    expect(newScenario({ items = { renamed, meal } }).select() == meal, "renaming a chip does not change backup tier")
+end
+
+local function test_existing_safety_guards_still_apply()
+    local options = {
+        { cantEat = true }, { hunger = 0 }, { hunger = 0.1 }, { spice = true },
+        { rotten = true }, { poison = true }, { dangerous = true }, { isFood = false },
+    }
+    for index, values in ipairs(options) do
+        local scenario = newScenario()
+        local chip = makeFood("Base.Crisps", values)
+        expect(not scenario.allowed(chip), "supported chip guard case " .. index .. " is rejected")
+    end
+    expect(newScenario().allowed(makeFood("Base.Crisps", { dangerous = true, cooked = true })),
+        "dangerous cooked food follows existing acceptance")
+    for _, fullType in ipairs({ "Base.Potato", "Base.Pasta", "Base.Salt" }) do
+        expect(not newScenario().allowed(makeFood(fullType, { name = "Plain", cooked = false })),
+            fullType .. " raw/condiment guard remains")
+    end
+end
+
+local function test_recursion_scores_and_ties()
+    local nestedChip = makeFood("Base.Crisps", { name = "Chips" })
+    local bag = makeFood("Base.Bag", { isFood = false, container = { getItems = function() return list({ nestedChip }) end } })
+    expect(newScenario({ items = { bag } }).select() == nestedChip, "nested-bag chips are discoverable")
+    for _, reverse in ipairs({ false, true }) do
+        local chip = makeFood("Base.Crisps", { name = "Chips" })
+        local meal = makeFood("Base.Hotdog", { name = "Hotdog" })
+        local items = reverse and { bag, meal } or { meal, bag }
+        expect(newScenario({ items = items }).select() == meal, "normal meal beats nested chip in either order")
+    end
+    for _, fullType in ipairs({ "Base.Hotdog", "Base.Crisps" }) do
+        for _, reverse in ipairs({ false, true }) do
+            local first = makeFood(fullType, { name = "Neutral", hunger = -0.2, cooked = fullType == "Base.Hotdog" })
+            local second = makeFood(fullType, { name = "Neutral", hunger = -0.2, cooked = fullType == "Base.Hotdog" })
+            local items = reverse and { second, first } or { first, second }
+            expect(newScenario({ items = items }).select() == items[1], fullType .. " equal-score tie keeps first")
+        end
+    end
+    local hotdog = makeFood("Base.Hotdog", { hunger = -0.2 })
+    local vegetables = makeFood("Base.PanFriedVegetables", { hunger = -0.1, cooked = true })
+    local plainChip = makeFood("Base.Crisps", { name = "Chips" })
+    local scenario = newScenario()
+    expect(math.abs(scenario.score(hotdog) - 502) < 0.000001, "Hotdog legacy score remains 502")
+    expect(math.abs(scenario.score(vegetables) - 701) < 0.000001, "cooked meal legacy score remains 701")
+    expect(math.abs(scenario.score(plainChip) - 1.5) < 0.000001, "plain chip legacy score remains 1.5")
+    expect(newScenario({ items = { hotdog, vegetables } }).select() == vegetables, "higher score wins within normal tier")
+    local chipA, chipB = makeFood("Base.Crisps", { hunger = -0.1 }), makeFood("Base.Crisps2", { hunger = -0.2 })
+    expect(newScenario({ items = { chipA, chipB } }).select() == chipB, "higher score wins within backup tier")
+end
+
+local function test_can_fallback_precedence()
+    for _, items in ipairs({ {}, { makeFood("Base.Crisps", { cantEat = true }) } }) do
+        local scenario = newScenario({ items = items, canResult = true })
+        scenario.poll(180)
+        expect(#scenario.opened == 1 and scenario.opened[1].player == scenario.player
+            and scenario.opened[1].hunger == 0.9, "no-ready-food fallback receives exact player/hunger")
+        expect(#scenario.queued == 0, "can fallback does not queue an eat action")
+    end
+    local chips = makeFood("Base.Crisps", { name = "Chips" })
+    local sealed = makeFood("Base.TinnedBeans", { cantEat = true })
+    local scenario = newScenario({ items = { chips, sealed } })
+    scenario.poll(180)
+    expect(#scenario.queued == 1 and scenario.queued[1].item == chips and #scenario.opened == 0,
+        "chips remain ready food before sealed-can opening")
+    local openCan = makeFood("Base.CannedBologneseOpen", { name = "Canned" })
+    expect(newScenario({ items = { chips, openCan } }).select() == openCan, "opened can normal tier beats chips")
+end
+
+local function test_poll_thresholds_and_guards()
+    local below = newScenario({ items = { makeFood("Base.Crisps", { name = "Chips" }) }, hungerLevel = 0.29 })
+    below.poll(180)
+    expect(#below.queued == 0 and #below.opened == 0, "below hunger threshold does nothing")
+    for _, boundary in ipairs({ { 0.30, 0.5 }, { 0.599, 0.5 }, { 0.60, 1 } }) do
+        local scenario = newScenario({ items = { makeFood("Base.Crisps", { name = "Chips" }) }, hungerLevel = boundary[1] })
+        scenario.poll(179)
+        expect(#scenario.queued == 0, "first 179 updates do not queue at " .. boundary[1])
+        scenario.poll(1)
+        expect(#scenario.queued == 1 and scenario.queued[1].portion == boundary[2],
+            "callback 180 queues correct portion at " .. boundary[1])
+    end
+    for _, flags in ipairs({ { busy = true }, { attacking = true }, { strafing = true }, { running = true }, { playerNum = 1 } }) do
+        local scenario = newScenario({ items = { makeFood("Base.Crisps", { name = "Chips" }) }, canResult = true })
+        if flags.playerNum == 1 then scenario.player.getPlayerNum = function() return 1 end end
+        -- Replace captured player behavior for each individual safety scenario.
+        if flags.busy then scenario = newScenario({ items = { makeFood("Base.Crisps", { name = "Chips" }) }, busy = true, canResult = true }) end
+        if flags.attacking then scenario = newScenario({ items = { makeFood("Base.Crisps", { name = "Chips" }) }, attacking = true, canResult = true }) end
+        if flags.strafing then scenario = newScenario({ items = { makeFood("Base.Crisps", { name = "Chips" }) }, strafing = true, canResult = true }) end
+        if flags.running then scenario = newScenario({ items = { makeFood("Base.Crisps", { name = "Chips" }) }, running = true, canResult = true }) end
+        scenario.poll(180)
+        expect(#scenario.queued == 0 and #scenario.opened == 0, "busy/moving/nonlocal player skips all actions")
+    end
+end
+
+test_bagged_variants_are_allowed()
+test_chips_queue_native_portions()
+test_normal_food_always_beats_chips()
+test_fries_and_baked_types_keep_normal_priority()
+test_no_general_snack_allowance()
+test_existing_safety_guards_still_apply()
+test_recursion_scores_and_ties()
+test_can_fallback_precedence()
+test_poll_thresholds_and_guards()
+return assertions

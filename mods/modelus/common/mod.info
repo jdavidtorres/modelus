@@ -1,8 +1,8 @@
 name=Modelus
 id=modelus
-description=Quality of life tweaks: auto-converts ammo to equipped weapon type, restores weapon condition on equip, and reduces weight of construction materials, tools, weapons, gardening gear, and ammo by 90% (to 10% of vanilla).
+description=Quality of life tweaks. Partially reduces eligible catalog-listed carried items to 1% of vanilla weight; excluded categories and weapons are not supported. Reduced instances restore their original weight when they leave the player's inventory.
 poster=poster.png
 icon=icon.png
 author=modelus
-modversion=0.10.1
+modversion=0.13.0
 versionMin=42.0.0

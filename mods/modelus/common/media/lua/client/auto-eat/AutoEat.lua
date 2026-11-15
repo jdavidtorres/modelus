@@ -1,7 +1,8 @@
 -- AutoEat.lua
 -- Automatically eats prepared meals when hungry enough.
--- Selection policy (STRICT): item must be EXPLICITLY prepared/cooked.
---   Allowed: isCooked()==true OR name/type matches a PREPARED_KEYWORDS entry.
+-- Selection policy (STRICT): item must be cooked, prepared by keyword, or an exact ready-food exception.
+--   Chips are eligible only as lower-priority backups; Base.Fries is normal ready food.
+--   Prepared items: isCooked()==true OR name/type matches a PREPARED_KEYWORDS entry.
 --   Blocked: raw ingredients, spices, condiments, rotten, known poison,
 --            dangerous-uncooked, items matching RAW_INGREDIENT_PATTERNS.
 -- Partial consumption is used when hunger is only moderate.
@@ -118,6 +119,15 @@ local function isPreparedKeyword(name, ft)
     return false
 end
 
+-- Exact ready-food exceptions: chips are backups; boxed fries are normal food.
+local EXPLICIT_READY_FOOD_PRIORITY = {
+    ["Base.Crisps"] = 0,
+    ["Base.Crisps2"] = 0,
+    ["Base.Crisps3"] = 0,
+    ["Base.Crisps4"] = 0,
+    ["Base.Fries"] = 1,
+}
+
 -- ---------------------------------------------------------------------------
 -- Selection logic
 -- ---------------------------------------------------------------------------
@@ -181,14 +191,14 @@ function AutoEat.isAllowedFood(item, player, expectedCannedOutputType)
     end
 
     -- -----------------------------------------------------------------------
-    -- PREPARED-MEAL GATE (strict positive check):
-    -- Item must be either (a) isCooked()==true, OR (b) name/type matches a
-    -- prepared-meal keyword.  Items that pass all rejection checks but are
-    -- neither cooked nor keyword-matched are blocked (e.g. a plain raw apple
-    -- not in the pattern list would still be caught here).
+    -- PREPARED-FOOD GATE (strict positive check):
+    -- Item must be either (a) isCooked()==true, (b) name/type matches a
+    -- prepared-meal keyword, or (c) has an exact ready-food exception. Other
+    -- items that pass all rejection checks but match none remain blocked.
     -- -----------------------------------------------------------------------
     local isCookedItem = okC and cooked
-    if not expectedCannedOutput and not isCookedItem and not isPreparedKeyword(name, ft) then
+    if not expectedCannedOutput and not isCookedItem and not isPreparedKeyword(name, ft)
+            and EXPLICIT_READY_FOOD_PRIORITY[ft] == nil then
         return false
     end
 
@@ -268,11 +278,16 @@ function AutoEat.findBestFood(player)
 
     local best      = nil
     local bestScore = -math.huge
+    local bestPriority = -math.huge
     for _, item in ipairs(candidates) do
         if AutoEat.isAllowedFood(item, player) then
             local score = AutoEat.scoreFood(item)
-            if score > bestScore then
+            local fullType = ""
+            pcall(function() fullType = item:getFullType() end)
+            local priority = EXPLICIT_READY_FOOD_PRIORITY[fullType] or 1
+            if priority > bestPriority or (priority == bestPriority and score > bestScore) then
                 bestScore = score
+                bestPriority = priority
                 best = item
             end
         end

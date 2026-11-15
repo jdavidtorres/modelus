@@ -13,40 +13,90 @@ end
 local weightEnv = setmetatable({}, { __index = _G })
 local weight = loadModule("mods/modelus/common/media/lua/shared/weight-reducer/WeightReducerCatalog.generated.lua", weightEnv)
     or weightEnv.WeightReducerCatalog_Generated
-expect(weight.MULTIPLIER == 0.1, "weight multiplier remains 0.1")
-local families = { WOOD = 18, METAL = 28, TOOLS = 33, GARDENING = 16, WEAPONS = 29, AMMO = 27, FOOD = 56 }
-local seen, total, familyCount = {}, 0, 0
+expect(weight.MULTIPLIER == 0.01, "weight multiplier remains 0.01")
+local baselineFamilies = {
+    WOOD = "Log LogStacks2 LogStacks3 LogStacks4 Plank Plank_Nails Plank_Broken Plank_Broken_Nails TreeBranch2 LargeBranch Twigs TwigsBundle Sapling UnusableWood Rope Twine DuctTape Woodglue",
+    METAL = "SheetMetal SmallSheetMetal MetalBar MetalPipe MetalDrum ScrapMetal UnusableMetal WeldingRods IronIngot IronBar IronBarHalf IronBarQuarter SteelBar SteelBarHalf SteelBarQuarter LeadPipe Nails NailsBox Screws ScrewsBox Wire BarbedWire ConcretePowder PlasterPowder Gravelbag Sandbag BucketConcreteFull BucketPlasterFull",
+    TOOLS = "Hammer BallPeenHammer ClubHammer Screwdriver Saw GardenSaw Wrench PipeWrench LugWrench Ratchet Crowbar HandAxe Axe WoodAxe PickAxe Sledgehammer Sledgehammer2 BlowTorch WeldingMask Tongs Scissors Needle WoodenMallet CarpentryChisel MasonsChisel MetalworkingChisel StoneChisel Epoxy TirePump WalkieTalkie1 WaterBottle CarBatteryCharger CarBattery2",
+    GARDENING = "Shovel Shovel2 GardenHoe GardenFork HandFork HandShovel EntrenchingTool Rake MasonsTrowel Scythe ScytheForged HandScythe HandScytheForged PrimitiveScythe HandScytheBlade ScytheBlade",
+    WEAPONS = "BaseballBat Nightstick HuntingKnife KitchenKnife Machete Katana SpearCrafted SpearBreadKnife SpearButterKnife SpearFork SpearHuntingKnife SpearKnife SpearLetterOpener SpearMachete SpearScissors SpearScrewdriver Broom Pistol Pistol2 Pistol3 Revolver Revolver_Long Revolver_Short Shotgun DoubleBarrelShotgun VarmintRifle HuntingRifle AssaultRifle AssaultRifle2",
+    AMMO = "Bullets9mm Bullets9mmBox Bullets9mmCarton Bullets45 Bullets45Box Bullets45Carton Bullets44 Bullets44Box Bullets44Carton Bullets38 Bullets38Box Bullets38Carton ShotgunShells ShotgunShellsBox ShotgunShellsCarton 3030Bullets 3030Box 3030Carton Bullets357 Bullets357Box Bullets357Carton 308Bullets 308Box 308Carton 556Bullets 556Box 556Carton",
+    FOOD = "CannedBellPepper CannedBroccoli CannedCabbage CannedCarrots CannedEggplant CannedLeek CannedPotato CannedRedRadish CannedTomato WaterRationCan MysteryCan DentedCan CannedBolognese CannedCarrots2 CannedChili CannedCornedBeef CannedCorn CannedFruitCocktail CannedMilk CannedMushroomSoup CannedPeaches CannedPeas CannedPineapple CannedPotato2 CannedSardines CannedTomato2 Dogfood TinnedBeans TinnedSoup TunaTin CannedFruitBeverage Macandcheese CannedRoe WaterRationCan_Box MysteryCan_Box DentedCan_Box CannedBolognese_Box CannedCarrots_Box CannedChili_Box CannedCornedBeef_Box CannedCorn_Box CannedFruitCocktail_Box CannedMilk_Box CannedMushroomSoup_Box CannedPeaches_Box CannedPeas_Box CannedPineapple_Box CannedPotato_Box CannedSardines_Box CannedTomato_Box Dogfood_Box TinnedBeans_Box TinnedSoup_Box TunaTin_Box CannedFruitBeverage_Box Macandcheese_Box",
+}
+local additionsByFamily = {
+    KITCHEN = "P38 JarLid Chopsticks Plate BakingPan BakingTray MuffinTray CocktailUmbrella Corkscrew CuttingBoardPlastic CuttingBoardWooden GrillBrush KitchenTongs OvenMitt Spatula Timer TinOpener BastingBrush Whisk Ladle CheeseGrater Strainer SkewersWooden PizzaCutter BottleOpener BottleOpener_Keychain PlasticFork PlasticKnife PlasticSpoon WoodenFork WoodenSpoon",
+    MISC = "CheeseCloth String Scotchtape Tarp TarpPiece Pillow Pillow_Crafted Sheet SheetRope Buckle Button BurlapPiece Sponge Paperclip PaperclipBox",
+    METAL = "SteelBlock IronBlock CopperSheet SmallCopperSheet CopperScrap AluminumScrap BrassScrap IronScrap SteelScrap NutsBolts Doorknob Hinge Aluminum",
+    TOOLS = "MeasuringTape KnittingNeedles Pliers RubberHose SmallSaw ViseGrips",
+}
+local fuelTypes = "Chopsticks CuttingBoardPlastic CuttingBoardWooden OvenMitt SkewersWooden WoodenFork WoodenSpoon Tarp TarpPiece Pillow Pillow_Crafted Sheet SheetRope Sponge"
+local function asSet(list)
+    local result = {}
+    for value in list:gmatch("%S+") do result["Base." .. value] = true end
+    return result
+end
+local families = { WOOD = 18, METAL = 41, TOOLS = 39, GARDENING = 16, WEAPONS = 29, AMMO = 27, FOOD = 56, KITCHEN = 31, MISC = 15 }
+local additions, baseline = {}, {}
+for family, names in pairs(additionsByFamily) do additions[family] = asSet(names) end
+for family, names in pairs(baselineFamilies) do baseline[family] = asSet(names) end
+local expectedFuel = asSet(fuelTypes)
+local seen, total, familyCount, newMembers = {}, 0, 0, {}
 for family, expectedCount in pairs(families) do
     familyCount = familyCount + 1
     local entries = weight.ITEMS_BY_FAMILY[family]
     expect(type(entries) == "table" and #entries == expectedCount, "family count: " .. family)
+    local expected = {}
+    for fullType in pairs(baseline[family] or {}) do expected[fullType] = true end
+    for fullType in pairs(additions[family] or {}) do expected[fullType] = true end
+    local present = {}
     for _, fullType in ipairs(entries) do
+        expect(expected[fullType] == true, "family membership is exact: " .. fullType)
         expect(type(fullType) == "string" and fullType:match("^[A-Za-z0-9_]+%.[A-Za-z0-9_]+$"),
             "valid full type: " .. tostring(fullType))
         expect(not seen[fullType], "catalog has no duplicate: " .. fullType)
         seen[fullType] = true
+        present[fullType] = true
         total = total + 1
+        if not (baseline[family] or {})[fullType] then newMembers[fullType] = true end
     end
+    for fullType in pairs(expected) do expect(present[fullType] == true, "expected family member: " .. fullType) end
 end
 local forbidden = { ["Base.Firewood"] = true, ["Base.FirewoodBundle"] = true,
     ["Base.Charcoal"] = true, ["Base.CharcoalCrafted"] = true, ["Base.Coke"] = true }
 for fullType in pairs(forbidden) do expect(not seen[fullType], "burnable excluded: " .. fullType) end
 local actualFamilies = 0
 for _ in pairs(weight.ITEMS_BY_FAMILY) do actualFamilies = actualFamilies + 1 end
-expect(familyCount == 7 and actualFamilies == 7 and #weight.ITEMS == 207 and total == 207,
-    "weight catalog has seven families and 207 entries")
+expect(familyCount == 9 and actualFamilies == 9 and #weight.ITEMS == 272 and total == 272,
+    "weight catalog has nine families and 272 entries")
+local addedCount = 0
+for family, additionsForFamily in pairs(additions) do
+    for fullType in pairs(additionsForFamily) do
+        addedCount = addedCount + 1
+        expect(newMembers[fullType] == true, "explicit new catalog member: " .. fullType)
+    end
+end
+expect(addedCount == 65, "exactly 65 new full types")
+for fullType in pairs(newMembers) do expect(expectedFuel[fullType] == nil or weight.FUEL_DEPENDENT_TYPES[fullType] == true,
+    "fuel-gated additions are marked: " .. fullType) end
+local fuelCount = 0
+for fullType in pairs(weight.FUEL_DEPENDENT_TYPES) do
+    fuelCount = fuelCount + 1
+    expect(expectedFuel[fullType] == true and newMembers[fullType] == true, "fuel gate is an exact new member: " .. fullType)
+end
+for fullType in pairs(expectedFuel) do expect(weight.FUEL_DEPENDENT_TYPES[fullType] == true, "expected fuel gate: " .. fullType) end
+expect(fuelCount == 14, "exactly 14 fuel-gated additions")
 local lookupCount = 0
 for fullType in pairs(weight._lookup) do
     lookupCount = lookupCount + 1
     expect(seen[fullType] == true, "lookup contains catalog type")
 end
-expect(lookupCount == 207, "weight lookup has 207 keys")
+expect(lookupCount == 272, "weight lookup has 272 keys")
 local flattened = {}
 for _, fullType in ipairs(weight.ITEMS) do
     expect(seen[fullType] == true and not flattened[fullType], "flat catalog is a unique family projection")
     flattened[fullType] = true
 end
-expect(lookupCount == 207, "flat catalog count matches family catalog")
+expect(total == 272, "flat catalog cardinality matches family catalog")
 
 local ammoEnv = setmetatable({}, { __index = _G })
 local ammo = loadModule("mods/modelus/common/media/lua/shared/ammo-converter/AmmoConverterCatalog.generated.lua", ammoEnv)

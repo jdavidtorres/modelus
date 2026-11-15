@@ -1,3 +1,10 @@
 {
-    "IGUI_HotbarAttachment_ModelusBack2": "Back 2"
+    "IGUI_HotbarAttachment_ModelusBack2": "Back 2",
+    "IGUI_ModelusNearbyLootTitle": "Nearby containers",
+    "IGUI_ModelusNearbyLootEmpty": "No nearby items",
+    "IGUI_ModelusNearbyLootUnavailable": "Nearby contents unavailable",
+    "IGUI_ModelusNearbyLootSelectorTooltip": "Nearby containers. Dropping items on this icon does not move them.",
+    "IGUI_ModelusNearbyLootSelectionChanged": "The selected items changed. Select them again.",
+    "IGUI_ModelusNearbyLootCorpse": "Corpse",
+    "IGUI_ModelusNearbyLootFurniture": "Container"
 }

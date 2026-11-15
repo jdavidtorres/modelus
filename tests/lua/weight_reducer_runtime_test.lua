@@ -3,37 +3,475 @@ local function expect(value, message)
     assertions = assertions + 1
     assert(value, message)
 end
+
 local catalogEnv = setmetatable({}, { __index = _G })
 local catalogChunk = assert(loadfile("mods/modelus/common/media/lua/shared/weight-reducer/WeightReducerCatalog.generated.lua"))
 setfenv(catalogChunk, catalogEnv)
 catalogChunk()
-local scriptItems = {}
-local fullType = "Base.Log"
-local scriptItem = { weight = 10 }
-function scriptItem:getActualWeight() return self.weight end
-function scriptItem:DoParam(value) self.weight = tonumber(value:match("([%d%.]+)")) end
-scriptItems[fullType] = scriptItem
-local events = {}
-for _, name in ipairs({ "OnGameStart", "OnPlayerUpdate", "OnContainerUpdate" }) do
-    local eventName = name
-    events[eventName] = { Add = function(callback) events[eventName].callback = callback end }
+
+local events, registrations = {}, {}
+for _, name in ipairs({"OnGameStart", "OnPlayerUpdate", "OnPlayerDeath", "OnContainerUpdate", "OnSave"}) do
+    events[name] = { Add = function(callback)
+        registrations[name] = (registrations[name] or 0) + 1
+        events[name].callback = callback
+    end }
 end
+local logs = {}
+local activePlayer
+local campingLightFireCategory, campingFuelCategory = {}, {}
+local campingLightFireType, campingFuelType = {}, {Sheet = 0.25}
+local nativeFuelMenu = { getFuelDurationForItemInHours = function(item)
+    if not item then return 0 end
+    local value = campingLightFireCategory[item:getCategory()] or campingFuelCategory[item:getCategory()]
+        or campingLightFireType[item:getType()] or campingFuelType[item:getType()]
+    local ratio = 2 / 3
+    if item:getFireFuelRatio() > 0 then ratio = item:getFireFuelRatio()
+    elseif item:IsClothing() or item:IsInventoryContainer() or item:IsLiterature() or item:IsMap() then ratio = 0.25 end
+    if value then return math.min(value, item:getActualWeight() * ratio) end
+    return item:getActualWeight() * ratio
+end }
+local fuelEnv = setmetatable({
+    ISCampingMenu = nativeFuelMenu,
+    campingLightFireCategory = campingLightFireCategory, campingFuelCategory = campingFuelCategory,
+    campingLightFireType = campingLightFireType, campingFuelType = campingFuelType,
+    require = function(path) if path ~= "Camping/ISCampingMenu" then error("unexpected require: " .. tostring(path)) end end,
+}, {__index = _G})
+local fuelChunk = assert(loadfile("mods/modelus/common/media/lua/client/weight-reducer/WeightReducerFuel.lua"))
+setfenv(fuelChunk, fuelEnv); fuelChunk()
+local fuelSupport = fuelEnv.WeightReducerFuel
+local scriptItem = { weight = 10, doParamCalls = 0, setterCalls = 0 }
+function scriptItem:getActualWeight() return self.weight end
+function scriptItem:DoParam() self.doParamCalls = self.doParamCalls + 1 end
+function scriptItem:setActualWeight(value) self.setterCalls = self.setterCalls + 1; self.weight = value end
 local environment = {
     WeightReducer = {}, WeightReducerCatalog_Generated = catalogEnv.WeightReducerCatalog_Generated,
-    require = function() end, Events = events, ScriptManager = { instance = {
-        getItem = function(_, name) return scriptItems[name] end
-    } }, print = function() end, getDebug = function() return false end,
+    WeightReducerFuel = fuelSupport,
+    require = function(path) if path == "weight-reducer/WeightReducerFuel" then return true end end,
+    Events = events, getPlayer = function() return activePlayer end, print = function(message) logs[#logs + 1] = message end,
+    ScriptManager = {instance = {getItem = function() return scriptItem end}},
+    getDebug = function() return false end, instanceof = function(item, className) if item.classCheckError then error("class check unavailable") end return item.classes[className] == true end,
     ipairs = ipairs, pairs = pairs, type = type, tostring = tostring, tonumber = tonumber,
-    string = string, table = table, math = math, pcall = pcall
+    string = string, table = table, math = math, pcall = pcall, unpack = unpack
 }
 setmetatable(environment, { __index = _G })
 local chunk = assert(loadfile("mods/modelus/common/media/lua/shared/weight-reducer/WeightReducer.lua"))
 setfenv(chunk, environment)
 chunk()
 local reducer = environment.WeightReducer
-expect(reducer.MULTIPLIER == 0.1 and #reducer.ITEMS == 207, "Lua-only weight catalog is active")
+expect(reducer.MULTIPLIER == 0.01 and #reducer.ITEMS == 272, "expanded catalog and multiplier are loaded")
+expect(reducer._lookup["Base.Log"] == true, "Base.Log is in catalog lookup")
+expect(registrations.OnGameStart == 1 and registrations.OnPlayerUpdate == 1 and registrations.OnPlayerDeath == 1, "startup, update and death events registered")
+expect(not registrations.OnContainerUpdate and not registrations.OnSave, "unsupported events are not registered")
+
+local function list(items)
+    local value = { values = items, dirty = false, getItemsCalls = 0, getItemsLimit = 100 }
+    function value:getItems()
+        self.getItemsCalls = self.getItemsCalls + 1
+        assert(self.getItemsCalls <= self.getItemsLimit, "inventory traversal exceeded fixture call ceiling")
+        return self
+    end
+    function value:size() return #self.values end
+    function value:get(index) return self.values[index + 1] end
+    function value:setDrawDirty(flag) self.dirty = self.dirty + 1 end
+    value.dirty = 0
+    return value
+end
+local function makeItem(fullType, actual, weight, options)
+    options = options or {}
+    local item = { fullType = fullType, actual = actual, weight = weight, classes = options.classes or {}, custom = options.custom or false,
+        container = nil, dataWrites = 0, customWrites = 0, modDataCalls = 0,
+        failSetter = options.failSetter, failActualCalls = options.failActualCalls or 0,
+        failWeightCalls = options.failWeightCalls or 0, actualSetterCalls = 0, weightSetterCalls = 0,
+        perturbActualFirstWrite = options.perturbActualFirstWrite,
+        perturbWeightFirstWrite = options.perturbWeightFirstWrite,
+        customCheckError = options.customCheckError, fluidCheckError = options.fluidCheckError,
+        classCheckError = options.classCheckError, category = options.category or "", itemType = options.itemType or "",
+        fireFuelRatio = options.fireFuelRatio or 0, clothing = options.clothing, literature = options.literature, map = options.map }
+    function item:getFullType() return self.fullType end
+    function item:getActualWeight() return self.actual end
+    function item:getWeight() return self.weight end
+    function item:setActualWeight(value)
+        self.actualSetterCalls = self.actualSetterCalls + 1
+        if self.failSetter or self.failActualCalls > 0 then self.failActualCalls = math.max(0, self.failActualCalls - 1); error("setter failure") end
+        if self.perturbActualFirstWrite then value = self.perturbActualFirstWrite; self.perturbActualFirstWrite = nil end
+        self.actual = value
+    end
+    function item:setWeight(value)
+        self.weightSetterCalls = self.weightSetterCalls + 1
+        if self.failSetter or self.failWeightCalls > 0 then self.failWeightCalls = math.max(0, self.failWeightCalls - 1); error("setter failure") end
+        if self.perturbWeightFirstWrite then value = self.perturbWeightFirstWrite; self.perturbWeightFirstWrite = nil end
+        self.weight = value
+    end
+    function item:isCustomWeight() if self.customCheckError then error("custom weight unknown") end return self.custom end
+    function item:setCustomWeight() self.customWrites = self.customWrites + 1 end
+    function item:getContainer() return self.container end
+    function item:getOutermostContainer() if self.hasOuter then return self.outer end return self.container end
+    function item:getFluidContainer() if self.fluidCheckError then error("fluid check unavailable") end return self.fluid end
+    function item:getCategory() return self.category end
+    function item:getType() return self.itemType end
+    function item:getFireFuelRatio() return self.fireFuelRatio end
+    function item:IsClothing() return self.clothing == true end
+    function item:IsInventoryContainer() return self.classes.InventoryContainer == true end
+    function item:IsLiterature() return self.literature == true end
+    function item:IsMap() return self.map == true end
+    function item:getModData() self.modDataCalls = self.modDataCalls + 1; return {} end
+    function item:IsInventoryContainer() return self.inventory ~= nil end
+    function item:getInventory() return self.inventory end
+    return item
+end
+local function player(inventory, num)
+    return { getInventory = function() return inventory end, getPlayerNum = function() return num or 0 end }
+end
+local function put(inv, item)
+    inv.values[#inv.values + 1] = item
+    item.container = inv
+end
+local root = list({})
+local sheet = makeItem("Base.Sheet", 1, 1, {itemType = "Sheet"})
+local changedBeforeFuelGate = reducer._changedCount
+environment.require = function(path)
+    if path == "weight-reducer/WeightReducerFuel" then error("fuel integration unavailable") end
+end
+environment.WeightReducerFuel = nil
+expect(not reducer.applyItem(sheet) and sheet.actual == 1 and sheet.weight == 1
+    and reducer._tracked[sheet] == nil and reducer._changedCount == changedBeforeFuelGate,
+    "missing Camping integration fails closed before Sheet mutation and success count")
+environment.require = function(path) if path == "weight-reducer/WeightReducerFuel" then return true end end
+environment.WeightReducerFuel = fuelSupport
+expect(reducer.applyItem(sheet) and sheet.actual == 0.01 and sheet.weight == 0.01,
+    "fuel-dependent Sheet reduces after support becomes available")
+expect(math.abs(nativeFuelMenu.getFuelDurationForItemInHours(sheet) * 60 - 15) < 0.000001,
+    "tracked Sheet keeps its original 15-minute fuel duration")
+local installedFuelWrapper = nativeFuelMenu.getFuelDurationForItemInHours
+expect(fuelSupport.install(reducer) and nativeFuelMenu.getFuelDurationForItemInHours == installedFuelWrapper,
+    "fuel support installation is idempotent")
+reducer.restoreItem(sheet)
+
+local addedTypes = ("P38 JarLid Chopsticks Plate BakingPan BakingTray MuffinTray CocktailUmbrella Corkscrew CuttingBoardPlastic CuttingBoardWooden GrillBrush KitchenTongs OvenMitt Spatula Timer TinOpener BastingBrush Whisk Ladle CheeseGrater Strainer SkewersWooden PizzaCutter BottleOpener BottleOpener_Keychain PlasticFork PlasticKnife PlasticSpoon WoodenFork WoodenSpoon SteelBlock IronBlock CopperSheet SmallCopperSheet CopperScrap AluminumScrap BrassScrap IronScrap SteelScrap NutsBolts Doorknob Hinge Aluminum MeasuringTape KnittingNeedles Pliers RubberHose SmallSaw ViseGrips CheeseCloth String Scotchtape Tarp TarpPiece Pillow Pillow_Crafted Sheet SheetRope Buckle Button BurlapPiece Sponge Paperclip PaperclipBox"):gmatch("%S+")
+local newTypeCount = 0
+for shortName in addedTypes do
+    newTypeCount = newTypeCount + 1
+    local item = makeItem("Base." .. shortName, 10, 20, {itemType = shortName})
+    local inventory = list({item}); item.container = inventory
+    local itemPlayer = player(inventory)
+    reducer.reconcile(itemPlayer)
+    expect(item.actual == 0.1 and item.weight == 0.2 and reducer._tracked[item] ~= nil,
+        "new ordinary type reduces both weights: " .. shortName)
+    local actualCalls, weightCalls = item.actualSetterCalls, item.weightSetterCalls
+    reducer.reconcile(itemPlayer)
+    expect(item.actualSetterCalls == actualCalls and item.weightSetterCalls == weightCalls,
+        "new type repeated reconcile does not call setters: " .. shortName)
+    inventory.values = {}
+    item.container = nil
+    reducer.reconcile(itemPlayer)
+    expect(item.actual == 10 and item.weight == 20 and reducer._tracked[item] == nil,
+        "new type restores on departure: " .. shortName)
+    expect(item.customWrites == 0 and item.modDataCalls == 0,
+        "new type does not write customWeight or modData: " .. shortName)
+end
+expect(newTypeCount == 65, "runtime lifecycle covers all 65 additions")
+
+local nestedRoot, nestedInventory = list({}), list({})
+local nestedBag = makeItem("Base.Bag", 1, 1, {classes = {InventoryContainer = true}})
+nestedBag.inventory = nestedInventory
+put(nestedRoot, nestedBag)
+local nestedSheet = makeItem("Base.Sheet", 1, 1, {itemType = "Sheet"})
+local nestedPlate = makeItem("Base.Plate", 2, 2)
+put(nestedInventory, nestedSheet); put(nestedInventory, nestedPlate)
+nestedSheet.outer, nestedPlate.outer = nestedRoot, nestedRoot
+nestedSheet.hasOuter, nestedPlate.hasOuter = true, true
+local externalSheet = makeItem("Base.Sheet", 1, 1, {itemType = "Sheet"})
+local externalSheetInventory = list({externalSheet}); externalSheet.container = externalSheetInventory
+reducer.reconcile(player(nestedRoot))
+expect(nestedSheet.actual == 0.01 and nestedPlate.actual == 0.02
+    and externalSheet.actual == 1 and reducer._tracked[externalSheet] == nil,
+    "nested carried Sheet and Plate reduce while an identical external Sheet stays vanilla")
+nestedRoot.values = {}
+nestedBag.container = nil
+nestedSheet.outer, nestedPlate.outer = nil, nil
+reducer.reconcile(player(nestedRoot))
+expect(nestedSheet.actual == 1 and nestedPlate.actual == 2,
+    "nested new types restore after their bag leaves carried inventory")
+put(nestedRoot, nestedBag)
+reducer.reconcile(player(nestedRoot))
+events.OnPlayerDeath.callback(player(nestedRoot))
+expect(nestedSheet.actual == 1 and nestedPlate.actual == 2,
+    "death restores newly added nested Sheet and Plate")
+
+local fuelSpecific = {
+    {"Base.SheetRope", 0.8, "SheetRope", 0.2 * 60},
+    {"Base.Chopsticks", 0.2, "Chopsticks", 5},
+}
+campingFuelType.SheetRope = nil
+campingFuelType.Chopsticks = 5 / 60
+for _, spec in ipairs(fuelSpecific) do
+    local item = makeItem(spec[1], spec[2], spec[2], {itemType = spec[3], fireFuelRatio = spec[3] == "SheetRope" and 0.25 or 0})
+    expect(reducer.applyItem(item), "fuel-dependent type applies: " .. spec[1])
+    expect(math.abs(nativeFuelMenu.getFuelDurationForItemInHours(item) * 60 - spec[4]) < 0.000001,
+        "fuel duration uses original snapshot: " .. spec[1])
+    reducer.restoreItem(item)
+end
+
+local excludedNewSpecs = {
+    {"HandWeapon", "Base.PlasticFork"}, {"Food", "Base.Plate"},
+    {"DrainableComboItem", "Base.BakingPan"}, {"InventoryContainer", "Base.BakingTray"},
+}
+for _, spec in ipairs(excludedNewSpecs) do
+    local item = makeItem(spec[2], 4, 4, {classes = {[spec[1]] = true}})
+    expect(not reducer.applyItem(item) and item.actual == 4 and item.weight == 4 and reducer._tracked[item] == nil,
+        "new type remains excluded by class: " .. spec[1])
+end
+local customNew = makeItem("Base.Plate", 4, 4, {custom = true})
+expect(not reducer.applyItem(customNew) and customNew.actual == 4 and customNew.custom
+    and customNew.customWrites == 0 and reducer._tracked[customNew] == nil,
+    "new type with preexisting customWeight is unchanged")
+local failedClassNew = makeItem("Base.Plate", 4, 4, {classCheckError = true})
+expect(not reducer.applyItem(failedClassNew) and failedClassNew.actual == 4 and reducer._tracked[failedClassNew] == nil,
+    "new type with an unavailable class check fails closed")
+local fluidNew = makeItem("Base.BakingPan", 4, 4)
+fluidNew.fluid = {getAmount = function() return 1 end}
+expect(not reducer.applyItem(fluidNew) and fluidNew.actual == 4,
+    "new cookware with nonempty fluid remains unchanged")
+local rollbackSheet = makeItem("Base.Sheet", 7, 7, {failWeightCalls = 1})
+expect(not reducer.applyItem(rollbackSheet) and rollbackSheet.actual == 7 and rollbackSheet.weight == 7
+    and reducer._tracked[rollbackSheet] == nil,
+    "Sheet setter failure rolls back both weights without tracking")
+
+local carried = makeItem("Base.Log", 9, 9)
+put(root, carried)
+local externalInventory = list({})
+local external = makeItem("Base.Log", 9, 9)
+put(externalInventory, external)
+local p = player(root)
+activePlayer = nil
 events.OnGameStart.callback()
-expect(scriptItem.weight == 1, "script weight is reduced to ten percent")
+activePlayer = p
+events.OnPlayerUpdate.callback(p)
+expect(carried.actual == 0.09 and carried.weight == 0.09, "startup applies reduction to carried instance: " .. tostring(carried.actual) .. "/" .. tostring(carried.weight) .. "; tracked=" .. tostring(reducer._tracked[carried]) .. "; logs=" .. table.concat(logs, " | "))
+expect(external.actual == 9 and external.weight == 9, "same type outside inventory remains vanilla")
+expect(carried.customWrites == 0 and carried.dataWrites == 0, "application does not write customWeight or modData")
+expect(carried.modDataCalls == 0 and scriptItem.weight == 10 and scriptItem.doParamCalls == 0 and scriptItem.setterCalls == 0, "script weights and modData remain untouched")
+reducer.reconcile(p)
+expect(carried.actual == 0.09 and external.actual == 9, "repeated reconcile is idempotent")
+local actualCallsBeforeRepeat, weightCallsBeforeRepeat = carried.actualSetterCalls, carried.weightSetterCalls
+reducer.reconcile(p)
+expect(carried.actualSetterCalls == actualCallsBeforeRepeat and carried.weightSetterCalls == weightCallsBeforeRepeat,
+    "repeated reconcile does not invoke setters on an already tracked item")
 events.OnGameStart.callback()
-expect(scriptItem.weight == 1, "repeated application does not compound reduction")
+expect(carried.actual == 0.09, "repeated game start does not compound instance reduction")
+expect(carried.actualSetterCalls == actualCallsBeforeRepeat and carried.weightSetterCalls == weightCallsBeforeRepeat,
+    "repeated game start neither restores nor reapplies a tracked instance")
+
+local nestedInventory = list({})
+local bag = makeItem("Base.Bag", 1, 1, {classes = { InventoryContainer = true}})
+bag.inventory = nestedInventory
+put(root, bag)
+local nested = makeItem("Base.Log", 9, 9)
+put(nestedInventory, nested)
+nested.outer = root
+nested.hasOuter = true
+reducer.reconcile(p)
+expect(nested.actual == 0.09, "nested carried bag content is reduced")
+local rootDirtyBeforeNestedApply, nestedDirtyBeforeNestedApply = root.dirty, nestedInventory.dirty
+local freshNested = makeItem("Base.Log", 9, 9)
+put(nestedInventory, freshNested)
+freshNested.outer = root
+freshNested.hasOuter = true
+reducer.reconcile(p)
+expect(root.dirty == rootDirtyBeforeNestedApply + 1 and nestedInventory.dirty == nestedDirtyBeforeNestedApply + 1,
+    "one nested instance application dirties both immediate and outer containers")
+put(nestedInventory, bag)
+root.getItemsCalls, nestedInventory.getItemsCalls = 0, 0
+reducer.reconcile(p)
+expect(nested.actual == 0.09, "visited-container guard handles cyclic nested inventories")
+expect(root.getItemsCalls == 1 and nestedInventory.getItemsCalls == 1,
+    "cycle traversal visits each unique inventory exactly once")
+nestedInventory.values = {nested}
+local secondBag = list({})
+local bagTwo = makeItem("Base.Bag2", 1, 1, {classes = {InventoryContainer = true}})
+bagTwo.inventory = secondBag
+put(root, bagTwo)
+for i = #nestedInventory.values, 1, -1 do
+    if nestedInventory.values[i] == nested then table.remove(nestedInventory.values, i) end
+end
+put(secondBag, nested)
+nested.outer = root
+nested.hasOuter = true
+reducer.reconcile(p)
+expect(nested.actual == 0.09 and reducer._tracked[nested] ~= nil, "move between carried nested bags stays reduced")
+root.values = {bag}
+nested.outer = secondBag
+nested.hasOuter = true
+reducer.reconcile(p)
+expect(nested.actual == 9 and secondBag.dirty > 0 and nestedInventory.dirty > 0, "whole-bag departure restores and dirties actual containers")
+root.values = {bag, bagTwo}
+nested.outer = root
+nested.hasOuter = true
+reducer.reconcile(p)
+expect(nested.actual == 0.09, "whole-bag reentry reapplies original-based reduction")
+
+root.values = {}
+nested.outer = nil
+nested.hasOuter = true
+events.OnPlayerUpdate.callback(player(root, 1))
+expect(nested.actual == 0.09 and reducer._updateTick == 0, "nonlocal player update is ignored")
+for i = 1, 29 do events.OnPlayerUpdate.callback(p) end
+expect(nested.actual == 0.09, "departure remains reduced before tick 30")
+events.OnPlayerUpdate.callback(p)
+expect(nested.actual == 9, "departure restores on exactly tick 30: " .. tostring(nested.actual) .. " tick=" .. tostring(reducer._updateTick))
+expect(nestedInventory.dirty > 0, "departure dirties the original nested item container")
+
+local vanillaRoot = list({})
+local vanilla = makeItem("Base.Log", 9, 9)
+put(vanillaRoot, vanilla)
+reducer.reconcile(player(vanillaRoot))
+expect(vanilla.actual == 0.09, "newly loaded vanilla instance is reapplied")
+local loadEvents = {}
+for _, name in ipairs({"OnGameStart", "OnPlayerUpdate", "OnPlayerDeath"}) do
+    loadEvents[name] = {Add = function(callback) loadEvents[name].callback = callback end}
+end
+local deserialized = makeItem("Base.Log", 9, 9)
+local loadedInventory = list({deserialized}); deserialized.container = loadedInventory
+local loadedPlayer = player(loadedInventory)
+local loadEnv = setmetatable({WeightReducer = {}, WeightReducerCatalog_Generated = catalogEnv.WeightReducerCatalog_Generated,
+    require = function() end, Events = loadEvents, getPlayer = function() return loadedPlayer end,
+    print = function() end, instanceof = environment.instanceof}, {__index = environment})
+local loadChunk = assert(loadfile("mods/modelus/common/media/lua/shared/weight-reducer/WeightReducer.lua"))
+setfenv(loadChunk, loadEnv); loadChunk(); loadEvents.OnGameStart.callback()
+expect(deserialized.actual == 0.09 and deserialized.weight == 0.09, "isolated load creates a fresh module and reapplies to vanilla deserialized instance")
+events.OnPlayerDeath.callback(p)
+expect(vanilla.actual == 9, "death restores tracked instances")
+
+local excludedSpecs = {
+    {"HandWeapon", "HandWeapon", "Base.Hammer"}, {"Food", "Food", "Base.Plank"},
+    {"DrainableComboItem", "DrainableComboItem", "Base.Plank"},
+    {"InventoryContainer", "InventoryContainer", "Base.Plank"}
+}
+expect(reducer._lookup["Base.Paper"] ~= true, "Base.Paper is an uncatalogued ordinary type")
+local uncatalogued = makeItem("Base.Paper", 2, 2)
+local uncataloguedInventory = list({uncatalogued}); uncatalogued.container = uncataloguedInventory
+reducer.reconcile(player(uncataloguedInventory))
+expect(uncatalogued.actual == 2 and uncatalogued.weight == 2 and reducer._tracked[uncatalogued] == nil,
+    "uncatalogued ordinary items are not modified or tracked")
+for _, spec in ipairs(excludedSpecs) do
+    local item = makeItem(spec[3], 9, 9, {classes = {[spec[2]] = true}})
+    local inv = list({item}); item.container = inv
+    reducer.reconcile(player(inv))
+    expect(item.actual == 9, "excluded category remains unchanged: " .. spec[1])
+end
+local plankWeapon = makeItem("Base.Plank", 2, 2, {classes = {HandWeapon = true}})
+local plankWeaponInventory = list({plankWeapon}); plankWeapon.container = plankWeaponInventory
+reducer.reconcile(player(plankWeaponInventory))
+expect(plankWeapon.actual == 2 and plankWeapon.weight == 2, "Base.Plank HandWeapon instance is excluded by native class")
+local anotherHammer = makeItem("Base.Hammer", 2, 2, {classes = {HandWeapon = true}})
+local hammerInv = list({anotherHammer}); anotherHammer.container = hammerInv
+reducer.reconcile(player(hammerInv))
+local custom = makeItem("Base.Log", 9, 9, {custom = true})
+local customInv = list({custom}); custom.container = customInv
+reducer.reconcile(player(customInv))
+expect(custom.actual == 9, "preexisting custom weight remains unchanged")
+expect(custom.custom == true and custom.customWrites == 0, "preexisting custom flag is not changed")
+local fluid = makeItem("Base.Log", 9, 9)
+fluid.fluid = {getAmount = function() return 1 end}
+local fluidInv = list({fluid}); fluid.container = fluidInv
+reducer.reconcile(player(fluidInv))
+expect(fluid.actual == 9, "fluid-containing instance remains unchanged")
+local unknown = makeItem("Base.Log", 9, 9, {customCheckError = true})
+local unknownInv = list({unknown}); unknown.container = unknownInv
+reducer.reconcile(player(unknownInv))
+expect(unknown.actual == 9, "unknown custom-weight state fails closed")
+local badFluid = makeItem("Base.Log", 9, 9, {fluidCheckError = true})
+local badFluidInv = list({badFluid}); badFluid.container = badFluidInv
+reducer.reconcile(player(badFluidInv))
+expect(badFluid.actual == 9, "unknown fluid state fails closed")
+local badClass = makeItem("Base.Log", 9, 9, {classCheckError = true})
+local badClassInv = list({badClass}); badClass.container = badClassInv
+reducer.reconcile(player(badClassInv))
+expect(badClass.actual == 9, "unknown native class fails closed")
+
+local failing = makeItem("Base.Log", 9, 9, {failSetter = true})
+expect(not reducer.applyItem(failing) and failing.actual == 9 and failing.weight == 9, "setter failure rolls back and does not claim success")
+local partial = makeItem("Base.Log", 9, 9, {failWeightCalls = 1})
+expect(not reducer.applyItem(partial) and partial.actual == 9 and partial.weight == 9, "partial setter failure rolls both values back")
+local changedBeforeTolerance = reducer._changedCount
+local acceptedActual = makeItem("Base.Log", 9, 9, {perturbActualFirstWrite = 0.0900001})
+expect(reducer.applyItem(acceptedActual) and acceptedActual.actual == 0.0900001 and acceptedActual.weight == 0.09,
+    "actual-weight readback within 1e-5 tolerance is accepted")
+reducer.restoreItem(acceptedActual)
+expect(acceptedActual.actual == 9 and acceptedActual.weight == 9, "accepted actual-weight perturbation restores exact snapshot")
+local rejectedActual = makeItem("Base.Log", 9, 9, {perturbActualFirstWrite = 0.09002})
+expect(not reducer.applyItem(rejectedActual) and rejectedActual.actual == 9 and rejectedActual.weight == 9
+    and reducer._tracked[rejectedActual] == nil and reducer._changedCount == changedBeforeTolerance + 1,
+    "actual-weight readback beyond tolerance rolls back without success count")
+local acceptedWeight = makeItem("Base.Log", 9, 9, {perturbWeightFirstWrite = 0.0900001})
+expect(reducer.applyItem(acceptedWeight) and acceptedWeight.actual == 0.09 and acceptedWeight.weight == 0.0900001,
+    "display-weight readback within 1e-5 tolerance is accepted")
+reducer.restoreItem(acceptedWeight)
+expect(acceptedWeight.actual == 9 and acceptedWeight.weight == 9, "accepted display-weight perturbation restores exact snapshot")
+local rejectedWeight = makeItem("Base.Log", 9, 9, {perturbWeightFirstWrite = 0.09002})
+expect(not reducer.applyItem(rejectedWeight) and rejectedWeight.actual == 9 and rejectedWeight.weight == 9
+    and reducer._tracked[rejectedWeight] == nil and reducer._changedCount == changedBeforeTolerance + 2,
+    "display-weight readback beyond tolerance rolls back without success count")
+local changedBeforePending = reducer._changedCount
+local pending = makeItem("Base.Log", 9, 9, {failWeightCalls = 2})
+expect(not reducer.applyItem(pending) and reducer._tracked[pending] ~= nil and not reducer._tracked[pending].verified,
+    "failed apply and failed rollback retain an unverified snapshot")
+expect(reducer._changedCount == changedBeforePending, "failed or pending application does not increment success count")
+local pendingInv = list({pending}); pending.container = pendingInv
+reducer.reconcile(player(pendingInv))
+expect(pending.actual == 0.09 and pending.weight == 0.09 and reducer._tracked[pending].verified,
+    "pending snapshot restores safely then reapplies after setters recover")
+expect(reducer._changedCount == changedBeforePending + 1, "only verified recovery increments success count")
+local departure = makeItem("Base.Log", 9, 9)
+local departureInv = list({departure}); departure.container = departureInv
+reducer.reconcile(player(departureInv))
+expect(departure.actual == 0.09, "eligible instance can be applied")
+departureInv.values = {}
+departure.outer = externalInventory
+departure.hasOuter = true
+reducer.reconcile(player(departureInv))
+expect(departure.actual == 9 and departure.weight == 9, "restore uses exact original snapshot")
+
+local emptyLogs = {}
+local emptyEnv = setmetatable({WeightReducerCatalog_Generated = {ITEMS = {}, _lookup = {}}, require = function() end,
+    Events = events, print = function(message) emptyLogs[#emptyLogs + 1] = message end, ipairs = ipairs, pairs = pairs,
+    type = type, tostring = tostring, tonumber = tonumber, string = string, table = table, math = math,
+    pcall = pcall, unpack = unpack}, {__index = _G})
+local emptyChunk = assert(loadfile("mods/modelus/common/media/lua/shared/weight-reducer/WeightReducer.lua"))
+setfenv(emptyChunk, emptyEnv); emptyChunk()
+expect(#emptyEnv.WeightReducer.ITEMS == 0 and #logs > 0, "empty catalog reports disabled reduction")
+local missingLogs = {}
+local missingEnv = setmetatable({require = function() error("missing catalog") end, Events = events, print = function(message) missingLogs[#missingLogs + 1] = message end,
+    ipairs = ipairs, pairs = pairs, type = type, tostring = tostring, tonumber = tonumber, string = string, table = table,
+    math = math, pcall = pcall}, {__index = _G})
+local missingChunk = assert(loadfile("mods/modelus/common/media/lua/shared/weight-reducer/WeightReducer.lua"))
+setfenv(missingChunk, missingEnv); missingChunk()
+expect(#missingEnv.WeightReducer.ITEMS == 0, "missing catalog disables reduction")
+local badMultiplierEnv = setmetatable({WeightReducerCatalog_Generated = {ITEMS = {"Base.Log"}, _lookup = { ["Base.Log"] = true }, MULTIPLIER = 10},
+    require = function() end, Events = events, print = function(message) logs[#logs + 1] = message end, ipairs = ipairs, pairs = pairs,
+    type = type, tostring = tostring, tonumber = tonumber, string = string, table = table, math = math, pcall = pcall}, {__index = _G})
+local badMultiplierChunk = assert(loadfile("mods/modelus/common/media/lua/shared/weight-reducer/WeightReducer.lua"))
+setfenv(badMultiplierChunk, badMultiplierEnv); badMultiplierChunk()
+expect(badMultiplierEnv.WeightReducer.MULTIPLIER == 0.01, "invalid catalog multiplier retains safe default 0.01")
+local exclusionLogs = 0
+for _, message in ipairs(logs) do if message:find("Excluded Base.Hammer: HandWeapon", 1, true) then exclusionLogs = exclusionLogs + 1 end end
+expect(exclusionLogs == 1, "exclusions are logged once per type and reason")
+local function hasSuccessClaim(messages)
+    for _, message in ipairs(messages) do if message:find("Successfully changed instances", 1, true) then return true end end
+    return false
+end
+expect(not hasSuccessClaim(emptyLogs) and not hasSuccessClaim(missingLogs), "empty/missing catalogs do not claim successful reduction")
+local failedLogs, failedEvents = {}, {}
+for _, name in ipairs({"OnGameStart", "OnPlayerUpdate", "OnPlayerDeath"}) do
+    failedEvents[name] = {Add = function(callback) failedEvents[name].callback = callback end}
+end
+local onlyFailedInventory = list({failing})
+failing.container = onlyFailedInventory
+local failedPlayer = player(onlyFailedInventory)
+local failedEnv = setmetatable({WeightReducer = {}, WeightReducerCatalog_Generated = catalogEnv.WeightReducerCatalog_Generated,
+    require = function() end, Events = failedEvents, getPlayer = function() return failedPlayer end,
+    print = function(message) failedLogs[#failedLogs + 1] = message end}, {__index = environment})
+local failedChunk = assert(loadfile("mods/modelus/common/media/lua/shared/weight-reducer/WeightReducer.lua"))
+setfenv(failedChunk, failedEnv); failedChunk(); failedEvents.OnGameStart.callback()
+expect(not hasSuccessClaim(failedLogs), "all-failed setter scan does not claim successful reduction")
 return assertions

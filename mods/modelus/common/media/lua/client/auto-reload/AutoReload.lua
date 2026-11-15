@@ -1,8 +1,7 @@
 -- AutoReload.lua
--- Automatically reloads the player's equipped weapon when its ammo count
--- reaches zero.  Ammo is searched recursively across all sub-containers in
--- the player's inventory.  No user interaction is required.
--- Hook: OnPlayerUpdate event (polling) + guard against re-entry via flag.
+-- Automatically reloads empty primary firearms and attempts native unjamming.
+-- Ammo lookup remains recursive across player inventory sub-containers.
+-- Hook: OnPlayerUpdate event with queue-membership tracking.
 -- Scope: client only.
 
 local _LOG_PREFIX = "[Modelus][AutoReload]"
@@ -19,8 +18,12 @@ end
 
 AutoReload = AutoReload or {}
 
--- True while a reload action queued by this module is in flight.
+-- Compatibility indicator: true only while our action remains in the game queue.
 AutoReload.reloading = false
+
+require "TimedActions/ISTimedActionQueue"
+require "TimedActions/ISReloadWeaponAction"
+require "TimedActions/ISRackFirearm"
 
 -- ---------------------------------------------------------------------------
 -- Helpers
@@ -76,70 +79,108 @@ end
 --- True when the action queue is empty and the player is not performing
 --- any action (safe to enqueue a new timed action).
 local function isQueueIdle(player)
-    if ISTimedActionQueue.isPlayerDoingAction then
-        return not ISTimedActionQueue.isPlayerDoingAction(player)
+    local queue = ISTimedActionQueue.getTimedActionQueue(player).queue
+    return #queue == 0
+        and (not ISTimedActionQueue.isPlayerDoingAction or not ISTimedActionQueue.isPlayerDoingAction(player))
+end
+
+local function isEquippedFirearm(player, weapon)
+    return player ~= nil
+        and not player:isDead()
+        and weapon ~= nil
+        and instanceof(weapon, "HandWeapon")
+        and weapon:isRanged()
+        and player:getPrimaryHandItem() == weapon
+        and weapon:isInPlayerInventory()
+end
+
+local ModelusAutoUnjamAction = ISRackFirearm:derive("ModelusAutoUnjamAction")
+
+function ModelusAutoUnjamAction:isValid()
+    return isEquippedFirearm(self.character, self.gun) and ISRackFirearm.isValid(self)
+end
+
+function ModelusAutoUnjamAction:isValidStart()
+    return self:isValid() and self.gun:isJammed() and ISReloadWeaponAction.canRack(self.gun)
+end
+
+function ModelusAutoUnjamAction:start()
+    if not self:isValidStart() or not ISTimedActionQueue.hasAction(self) then
+        self:forceStop()
+        return
     end
-    return true
+    ISRackFirearm.start(self)
+end
+
+function ModelusAutoUnjamAction:rackBullet()
+    if not self:isValid() or not ISTimedActionQueue.hasAction(self) then return end
+    ISRackFirearm.rackBullet(self)
+end
+
+local pendingAction = nil
+local trackedPlayer = nil
+local trackedWeapon = nil
+local localUpdates = 0
+local retryAt = 0
+local RETRY_UPDATES = 60
+
+local function clearPending()
+    pendingAction = nil
+    AutoReload.reloading = false
+end
+
+local function queueAction(action)
+    pendingAction = action
+    ISTimedActionQueue.add(action)
+    if ISTimedActionQueue.hasAction(action) then
+        AutoReload.reloading = true
+    else
+        clearPending()
+        retryAt = localUpdates + RETRY_UPDATES
+    end
 end
 
 -- ---------------------------------------------------------------------------
 -- Core trigger
 -- ---------------------------------------------------------------------------
 
---- Called each update tick.  Detects an equipped weapon with 0 ammo and
---- queues ISReloadWeaponAction once.  Clears the flag when the weapon is
---- no longer empty.
+--- Calls the native rack action for jammed primary firearms and preserves the existing empty reload.
 local function onPlayerUpdate(player)
-    -- Only handle the local player (splitscreen: player num 0).
-    if player:getPlayerNum() ~= 0 then return end
-
+    if not player or player:getPlayerNum() ~= 0 then return end
+    localUpdates = localUpdates + 1
     local weapon = player:getPrimaryHandItem()
+    if trackedPlayer ~= player or trackedWeapon ~= weapon then
+        clearPending()
+        retryAt = 0
+        trackedPlayer = player
+        trackedWeapon = weapon
+    end
+    if player:isDead() or not isEquippedFirearm(player, weapon) then
+        clearPending()
+        retryAt = 0
+        return
+    end
+    if pendingAction then
+        if ISTimedActionQueue.hasAction(pendingAction) then
+            AutoReload.reloading = true
+            return
+        end
+        clearPending()
+        retryAt = localUpdates + RETRY_UPDATES
+    end
+    if localUpdates < retryAt then return end
+    if not isQueueIdle(player) or player:isAttacking() then return end
 
-    -- Weapon must exist, be a firearm, and accept direct ammo (not mag-only).
-    if not weapon then
-        AutoReload.reloading = false
+    if weapon:isJammed() then
+        if not ISReloadWeaponAction.canRack(weapon) then return end
+        queueAction(ModelusAutoUnjamAction:new(player, weapon))
         return
     end
 
     local ammoType = weapon:getAmmoType()
-    if not ammoType then
-        AutoReload.reloading = false
-        return
-    end
-
-    local currentAmmo = weapon:getCurrentAmmoCount()
-
-    -- If weapon is loaded again, clear flag so next empty will trigger again.
-    if currentAmmo > 0 then
-        AutoReload.reloading = false
-        return
-    end
-
-    -- Weapon is empty — skip if we already queued a reload.
-    if AutoReload.reloading then return end
-
-    -- Skip if action queue is busy (player doing something else).
-    if ISTimedActionQueue.isPlayerDoingAction and ISTimedActionQueue.isPlayerDoingAction(player) then
-        logDebug("onPlayerUpdate: queue busy — skipping")
-        return
-    end
-
-    -- Skip if player is in combat stance actions.
-    if player:isAttacking() or player:isStrafing() then
-        logDebug("onPlayerUpdate: player attacking/strafing — skipping")
-        return
-    end
-
-    -- Search for ammo recursively across entire inventory.
-    local ammoItem = getAmmoItem(player, ammoType)
-    if not ammoItem then
-        logDebug("onPlayerUpdate: weapon empty, no ammo found anywhere — doing nothing")
-        return
-    end
-
-    logDebug("onPlayerUpdate: weapon empty, ammo found — queuing ISReloadWeaponAction")
-    AutoReload.reloading = true
-    ISTimedActionQueue.add(ISReloadWeaponAction:new(player, weapon))
+    if not ammoType or weapon:getCurrentAmmoCount() > 0 or player:isStrafing() then return end
+    if not getAmmoItem(player, ammoType) then return end
+    queueAction(ISReloadWeaponAction:new(player, weapon))
 end
 
 -- ---------------------------------------------------------------------------

@@ -1,0 +1,551 @@
+local assertions = 0
+local function expect(value, message)
+    assertions = assertions + 1
+    assert(value, message)
+end
+local function pack(...)
+    return { n = select("#", ...), ... }
+end
+
+local player = {}
+function player:getPlayerNum() return 0 end
+function player:isDead() return false end
+function player:getVehicle() return nil end
+local forbiddenCalls = { factory = 0, walk = 0, drop = 0, bulk = 0, tidyAbort = 0, activate = 0, selectContainer = 0 }
+local itemA, itemB, sourceA, sourceB, destination = {}, {}, {}, {}, {}
+local mutationCalls = { AddItem = 0, setItems = 0, remove = 0, clone = 0, worldItem = 0 }
+for _, container in ipairs({ sourceA, sourceB, destination }) do
+    function container:AddItem() mutationCalls.AddItem = mutationCalls.AddItem + 1 end
+    function container:setItems() mutationCalls.setItems = mutationCalls.setItems + 1 end
+    function container:remove() mutationCalls.remove = mutationCalls.remove + 1 end
+    container.Remove = container.remove
+end
+function itemA:clone() mutationCalls.clone = mutationCalls.clone + 1 end
+function itemB:clone() mutationCalls.clone = mutationCalls.clone + 1 end
+function itemA:setWorldItem() mutationCalls.worldItem = mutationCalls.worldItem + 1 end
+function itemB:setWorldItem() mutationCalls.worldItem = mutationCalls.worldItem + 1 end
+function itemA:getID() return 1 end
+function itemB:getID() return 2 end
+local valid = true
+local queueCalls, started, snapshots = 0, 0, 0
+local transferType = "ISInventoryTransferAction"
+local lastPreviousAction, lastAddedAction
+local queue = {
+    add = function(action)
+        queueCalls = queueCalls + 1
+        if action.start then action:start() end
+        return nil, "accepted"
+    end,
+    addAfter = function(previous, action)
+        queueCalls = queueCalls + 1
+        lastPreviousAction, lastAddedAction = previous, action
+        return nil, action
+    end,
+}
+local env = setmetatable({
+    ModelusNearbyLootModel = {
+        validateRow = function(actor, row, snapshot)
+            return valid and actor == player and (snapshot == nil or snapshot == "snapshot")
+                and row.item:getID() == row.itemId and row.source == row.root
+        end,
+    },
+    ModelusAutoLootSources = { collectSnapshot = function(actor, refresh)
+        snapshots = snapshots + 1
+        expect(actor == player and refresh == false, "preflight collects one read-only snapshot")
+        return "snapshot"
+    end },
+    ModelusAutoTidyRuntime = {
+        transactions = {},
+        abort = function() forbiddenCalls.tidyAbort = forbiddenCalls.tidyAbort + 1 end,
+    },
+    ISInventoryPane = { getActualItems = function(items) return items end },
+    ISInventoryTransferAction = { Type = transferType },
+    ISGrabCorpseItem = { Type = "ISGrabCorpseItem" },
+    ISEquipHeavyItem = { Type = "ISEquipHeavyItem" },
+    ISTimedActionQueue = queue,
+    getSpecificPlayer = function(index) if index == 0 then return player end end,
+    require = function() end, setmetatable = setmetatable, type = type, pcall = pcall,
+    table = table, select = select, ipairs = ipairs, pairs = pairs, next = next,
+    error = error, tostring = tostring,
+}, { __index = function(_, key)
+    if key == "xpcall" then return nil end
+    return _G[key]
+end })
+local chunk = assert(loadfile("mods/modelus/common/media/lua/client/nearby-loot/NearbyLootTransfer.lua"))
+setfenv(chunk, env)
+local transfer = chunk()
+local rowA = { item = itemA, itemId = 1, source = sourceA, root = sourceA, kind = "corpse" }
+local rowB = { item = itemB, itemId = 2, source = sourceB, root = sourceB, kind = "furniture" }
+local payload = { itemA, itemB }
+local batch = transfer.capture(player, payload, { [itemA] = rowA, [itemB] = rowB })
+expect(batch and batch.records[itemA].source == sourceA and batch.records[itemB].source == sourceB,
+    "drag snapshot retains each original item's real source")
+rowA.source = {}
+expect(batch.records[itemA].source == sourceA, "drag snapshot copies source data rather than retaining a mutable row")
+expect(not pcall(function() batch.records[itemA].source = sourceB end)
+    and not pcall(function() batch.records[itemB] = rowB end)
+    and not pcall(function() batch.player = itemA end),
+    "captured rows, record membership and actor identity are immutable")
+
+local action = {
+    Type = transferType, character = player, item = itemA, srcContainer = sourceA,
+    destContainer = destination,
+    isValid = function() return true end,
+    start = function(self) started = started + 1; self.started = true end,
+    transferItem = function(_, item) return item end,
+    canMergeAction = function() return true end,
+}
+rowA.source = sourceA
+local snapshotsBeforePreflight = snapshots
+local result = pack(transfer.withBatch(batch, function()
+    queue.add(action)
+    return nil, "middle", "tail"
+end))
+expect(result.n == 3 and result[1] == nil and result[2] == "middle" and result[3] == "tail",
+    "batch scope preserves nil and multiple native callback returns")
+expect(queueCalls == 1 and started == 1 and action.Type == "ModelusNearbyLootTransferAction",
+    "native action is decorated before a synchronously-started queue insertion (queue="
+        .. tostring(queueCalls) .. ", started=" .. tostring(started) .. ", type=" .. tostring(action.Type) .. ")")
+expect(snapshots == snapshotsBeforePreflight + 1,
+    "all captured rows share one fresh preflight snapshot before synchronous queue start")
+expect(action:transferItem(itemA) == itemA and action:transferItem(itemA) == false,
+    "each original can enter native movement at most once")
+local batchError = "batch scope restoration probe"
+local callbackOk, callbackError = pcall(transfer.withBatch, batch, function()
+    error(batchError, 0)
+end)
+expect(not callbackOk and callbackError == batchError,
+    "pcall-only batch scope propagates the original callback error")
+local previousMenuOrigin, menuPane = {}, {}
+transfer.menuOrigin = previousMenuOrigin
+local menuResult = pack(transfer.withMenuOrigin(menuPane, function(a, b)
+    expect(transfer.menuOrigin == menuPane, "menu origin is set inside the protected scope")
+    return nil, a, b
+end, "middle", "tail"))
+expect(menuResult.n == 3 and menuResult[1] == nil and menuResult[2] == "middle"
+    and menuResult[3] == "tail" and transfer.menuOrigin == previousMenuOrigin,
+    "pcall-only menu origin preserves nil/multiple returns and restores its prior value")
+local menuErrorOk, menuError = pcall(transfer.withMenuOrigin, menuPane, function()
+    error(batchError, 0)
+end)
+expect(not menuErrorOk and menuError == batchError and transfer.menuOrigin == previousMenuOrigin,
+    "pcall-only menu origin propagates the original error and restores scope during failure")
+transfer.menuOrigin = nil
+local afterErrorAction = {
+    Type = transferType, character = player, item = itemA, srcContainer = sourceA,
+    destContainer = destination,
+}
+queue.add(afterErrorAction)
+expect(afterErrorAction.Type == transferType and afterErrorAction.modelusNearbyBatch == nil,
+    "pcall-only batch scope is removed after an error without leaking to later native queue calls")
+local before = queueCalls
+valid = false
+expect(transfer.withBatch(batch, function() queue.add(action) end) == false and queueCalls == before,
+    "stale preflight rejects before queue insertion")
+
+valid = true
+local actor2 = {}
+local forcedStops = 0
+local wrongActorAction = {
+    Type = transferType, character = actor2, item = itemA, srcContainer = sourceA,
+    destContainer = destination, isValid = function() return true end,
+    start = function() error("mismatched actor must never start") end,
+    forceStop = function() forcedStops = forcedStops + 1 end,
+}
+transfer.withBatch(batch, function() queue.add(wrongActorAction) end)
+expect(wrongActorAction.modelusNearbyRejected and forcedStops == 1,
+    "a captured original cannot be queued for an actor other than the pinned primary player")
+
+local nativeSpecialsCompleted = 0
+local bodyAction = {
+    Type = "ISGrabCorpseItem", character = player, item = itemA,
+    isValid = function() return true end,
+    start = function() started = started + 1 end,
+    complete = function() nativeSpecialsCompleted = nativeSpecialsCompleted + 1 end,
+}
+local bodyBatch = transfer.capture(player, { itemA }, { [itemA] = rowA })
+transfer.withBatch(bodyBatch, function() queue.add(bodyAction) end)
+expect(bodyAction.modelusNearbyBatch == bodyBatch and bodyAction.srcContainer == nil
+    and bodyAction.destContainer == nil and bodyAction:complete() == nil
+    and bodyAction:complete() == nil and nativeSpecialsCompleted == 1,
+    "native body actions retain their native class shape and complete at most once")
+
+local auxiliary = { Type = "ISWearClothing", character = player, item = itemA }
+local queueBeforeTidy = queueCalls
+env.ModelusAutoTidyRuntime.transactions[player] = { active = true }
+expect(transfer.withBatch(batch, function() queue.add(action) end) == false
+    and queueCalls == queueBeforeTidy,
+    "live Auto Tidy transactions refuse a gesture before touching the native queue")
+env.ModelusAutoTidyRuntime.transactions[player] = nil
+local queueBeforeBusy = queueCalls
+queue.unrelatedPending = { Type = "UnrelatedQueuedAction" }
+expect(transfer.withBatch(batch, function() queue.add(auxiliary) end) == nil
+    and queueCalls == queueBeforeBusy + 1 and queue.unrelatedPending ~= nil,
+    "an unrelated busy native queue does not block a valid captured batch")
+
+local pane = { modelusNearbyLootState = { player = player, rowsByItem = {
+    [itemA] = { item = itemA, itemId = 1, source = sourceA, root = sourceA, kind = "corpse" },
+} } }
+local dragPayload = { itemA }
+expect(transfer.captureDrag(pane, dragPayload) ~= nil
+    and transfer.getDragBatch(dragPayload).records[itemA].source == sourceA,
+    "native drag payload identity retains its captured source batch")
+expect(transfer.finishDrag(dragPayload) ~= nil and transfer.getDragBatch(dragPayload) == nil,
+    "drag provenance is removed after native receiver cleanup")
+local uncapturedPayload = { itemB }
+local uncapturedPane = { modelusNearbyLootState = { player = player, rowsByItem = {} } }
+local frozenInvalidBatch = transfer.captureDrag(uncapturedPane, uncapturedPayload)
+uncapturedPane.modelusNearbyLootState.rowsByItem[itemB] = rowB
+expect(frozenInvalidBatch and frozenInvalidBatch.records[itemB] == nil
+    and transfer.getDragBatch(uncapturedPayload) == frozenInvalidBatch
+    and transfer.withBatch(frozenInvalidBatch, function() queue.add(action) end) == false,
+    "a drag that failed capture at mouse-down remains rejected instead of recapturing later rows")
+transfer.finishDrag(uncapturedPayload)
+
+local auxiliaryBefore = queueCalls
+local addAfterResult
+local predecessor = { Type = "previous" }
+transfer.withBatch(batch, function() addAfterResult = queue.addAfter(predecessor, auxiliary) end)
+expect(auxiliary.Type == "ISWearClothing" and auxiliary.modelusNearbyBatch == nil
+    and addAfterResult == nil and lastAddedAction == auxiliary and lastPreviousAction == predecessor
+    and queueCalls == auxiliaryBefore + 1,
+    "captured-item auxiliary actions pass through the native queue unchanged")
+
+local afterAction = {
+    Type = transferType, character = player, item = itemA, srcContainer = sourceA,
+    destContainer = destination, isValid = function() return true end,
+    transferItem = function(_, item) return item end,
+}
+local afterReturns = pack(transfer.withBatch(batch, function()
+    return queue.addAfter(predecessor, afterAction)
+end))
+expect(afterAction.Type == "ModelusNearbyLootTransferAction"
+    and afterAction.modelusNearbyBatch == batch and lastPreviousAction == predecessor
+    and lastAddedAction == afterAction and afterReturns.n == 2 and afterReturns[1] == nil
+    and afterReturns[2] == afterAction,
+    "addAfter decorates its new action, preserves its predecessor and all native return values")
+
+local sourceBOriginal = rowB.source
+rowB.source, rowB.root = sourceA, sourceA
+local sameSourceBatch = transfer.capture(player, { itemA, itemB }, { [itemA] = rowA, [itemB] = rowB })
+local mergeOne = {
+    Type = transferType, character = player, item = itemA, srcContainer = sourceA,
+    destContainer = destination, isValid = function() return true end,
+    transferItem = function(_, item) return item end, canMergeAction = function() return true end,
+}
+local mergeTwo = {
+    Type = transferType, character = player, item = itemB, srcContainer = sourceA,
+    destContainer = destination, isValid = function() return true end,
+    transferItem = function(_, item) return item end, canMergeAction = function() return true end,
+}
+transfer.withBatch(sameSourceBatch, function()
+    queue.add(mergeOne)
+    queue.add(mergeTwo)
+end)
+expect(mergeOne:canMergeAction(mergeTwo)
+    and mergeOne.modelusNearbyToken == sameSourceBatch.token,
+    "same-source native actions may merge within the same captured gesture token")
+local unguardedMerge = {
+    Type = transferType, character = player, item = itemB, srcContainer = sourceA,
+    destContainer = destination,
+}
+expect(not mergeOne:canMergeAction(unguardedMerge),
+    "a preceding guarded action cannot absorb an unguarded native action")
+local otherBatchAction = {
+    Type = transferType, character = player, item = itemB, srcContainer = sourceA,
+    destContainer = destination, isValid = function() return true end,
+    transferItem = function(_, item) return item end, canMergeAction = function() return true end,
+}
+local distinctBatch = transfer.capture(player, { itemA, itemB }, { [itemA] = rowA, [itemB] = rowB })
+transfer.withBatch(distinctBatch, function() queue.add(otherBatchAction) end)
+expect(not mergeOne:canMergeAction(otherBatchAction),
+    "native transfer actions from different captured gestures cannot merge")
+rowB.source, rowB.root = sourceBOriginal, sourceBOriginal
+local crossSourceAction = {
+    Type = transferType, character = player, item = itemB, srcContainer = sourceB,
+    destContainer = destination, isValid = function() return true end,
+    transferItem = function(_, item) return item end, canMergeAction = function() return true end,
+}
+transfer.withBatch(batch, function() queue.add(crossSourceAction) end)
+expect(not mergeOne:canMergeAction(crossSourceAction),
+    "actions from distinct physical source containers never merge")
+
+local itemC, sourceC, noopDestination = {}, {}, {}
+function itemC:getID() return 3 end
+function itemC:getContainer() return self.container end
+local rowC = { item = itemC, itemId = 3, source = sourceC, root = sourceC, kind = "corpse" }
+local noopBatch = transfer.capture(player, { itemC }, { [itemC] = rowC })
+local noopCalls = 0
+local noopAction = {
+    Type = transferType, character = player, item = itemC, srcContainer = sourceC,
+    destContainer = noopDestination,
+    isValid = function() return true end,
+    transferItem = function(_, item)
+        noopCalls = noopCalls + 1
+        if item:getContainer() == noopDestination then return nil end
+        error("native no-op fixture must not perform a second movement")
+    end,
+}
+valid = true
+transfer.withBatch(noopBatch, function() queue.add(noopAction) end)
+itemC.container = noopDestination
+valid = false
+expect(noopAction:transferItem(itemC) == nil and noopCalls == 1
+    and noopAction:transferItem(itemC) == false and noopCalls == 1,
+    "an exact captured item already in the pinned destination reaches native no-op once, without retry")
+valid = true
+
+local scopedAction = {
+    Type = transferType, character = player, item = itemA, srcContainer = sourceA,
+    destContainer = destination, isValid = function() return true end,
+    transferItem = function(_, item) return item end,
+}
+local callbackOk = pcall(transfer.withBatch, batch, function()
+    queue.add(scopedAction)
+    error("scope restoration probe")
+end)
+expect(not callbackOk and scopedAction.Type == "ModelusNearbyLootTransferAction",
+    "protected callback errors propagate after queue decoration")
+local outsideAction = {
+    Type = transferType, character = player, item = itemA, srcContainer = sourceA,
+    destContainer = destination, isValid = function() return true end,
+    transferItem = function(_, item) return item end,
+}
+queue.add(outsideAction)
+expect(outsideAction.Type == transferType and outsideAction.modelusNearbyBatch == nil,
+    "an exception cannot leak batch scope into later ordinary queue additions")
+
+local cleanupCalls, helperResets = 0, 0
+forbiddenCalls.selectContainer = 0
+local nativeCleanupCalls = 0
+local env2
+local page
+local pageCalls = { receiver = 0, put = 0, transferAll = 0, finish = 0, menuCalls = 0 }
+local rejectPayload = { itemA }
+local cleanupPage = { selectedSqDrop = true, render3DItems = { true } }
+local cleanupHelper = {
+    items = { itemA }, itemNotOK = { [itemA] = false },
+    reset = function(self)
+        helperResets = helperResets + 1
+        self.items, self.itemNotOK = {}, {}
+    end,
+}
+local cleanupFocus = {
+    dragging = rejectPayload, draggedItems = cleanupHelper, inventoryPage = cleanupPage,
+    onMouseUp = function(self)
+        cleanupCalls = cleanupCalls + 1
+        expect(env2.ISMouseDrag.dragging == nil and self.dragging == nil,
+            "rejected source cleanup runs only after live drag globals are cleared")
+        self.draggedItems:reset()
+    end,
+}
+env2 = setmetatable({
+    ModelusNearbyLootPane = {}, ModelusNearbyLootTransfer = transfer,
+    ISInventoryPage = {
+        createChildren = function() return "created" end,
+        refreshBackpacks = function() return "refreshed" end,
+        update = function() return "updated" end,
+        selectContainer = function()
+            forbiddenCalls.selectContainer = forbiddenCalls.selectContainer + 1
+        end,
+        dropItemsInContainer = function() error("aggregate square reached native physical receiver") end,
+    },
+    ISInventoryPane = {
+        onMouseUp = function(focus)
+            nativeCleanupCalls = nativeCleanupCalls + 1
+            if focus and focus.draggedItems then focus.draggedItems:reset() end
+            if focus then focus.dragging = nil end
+            if page and focus == page.inventoryPane then pageCalls.receiver = pageCalls.receiver + 1 end
+        end,
+        transferAll = function() pageCalls.transferAll = pageCalls.transferAll + 1; return "transfer-all" end,
+        transferItemsByWeight = function() forbiddenCalls.bulk = forbiddenCalls.bulk + 1 end,
+    },
+    ISInventoryTransferUtil = { newInventoryTransferAction = function()
+        forbiddenCalls.factory = forbiddenCalls.factory + 1
+    end },
+    ISInventoryPaneContextMenu = {
+        dropItem = function() forbiddenCalls.drop = forbiddenCalls.drop + 1 end,
+        onPutItems = function() pageCalls.put = pageCalls.put + 1; return "put" end,
+        createMenu = function()
+            return { options = {
+                { onSelect = env2.ISInventoryPaneContextMenu.onPutItems },
+                { onSelect = function(target, ...)
+                    pageCalls.menuTarget, pageCalls.menuCalls = target, pageCalls.menuCalls + 1
+                    return nil, ...
+                end },
+            } }
+        end,
+    },
+    ISInventoryWindowControlHandler_TransferAll = {
+        shouldBeVisible = function() return true end,
+        perform = function() error("aggregate selection reached native Transfer All handler") end,
+    },
+    ISInventoryWindowControlHandler_TransferSameType = {
+        shouldBeVisible = function() return true end,
+        perform = function() error("aggregate selection reached native same-type handler") end,
+        getItemsToTransfer = function() return { itemA }, { destination } end,
+    },
+    ISInventoryPaneDraggedItems = {
+        getDropContainer = function() return "button", destination end,
+        update = function(helper)
+            helper.itemNotOK = helper.itemNotOK or {}
+            for _, item in ipairs(helper.items) do helper.itemNotOK[item] = false end
+        end,
+    },
+    ISMouseDrag = { dragging = rejectPayload, draggingFocus = cleanupFocus },
+    getPlayerLoot = function() return page end,
+    getPlayerInventory = function() return nil end,
+    getSpecificPlayer = function() return player end,
+    walkToContainer = function() forbiddenCalls.walk = forbiddenCalls.walk + 1 end,
+    getMouseX = function() return 20 end, getMouseY = function() return 20 end,
+    ISLootWindowContainerControls = {},
+    require = function() end, pairs = pairs, type = type, pcall = pcall,
+    setmetatable = setmetatable, select = select, table = table, ipairs = ipairs,
+    getText = function(key) return key end,
+    tostring = tostring, print = function() end,
+}, { __index = function(_, key)
+    if key == "xpcall" then return nil end
+    return _G[key]
+end })
+local integrationChunk = assert(loadfile(
+    "mods/modelus/common/media/lua/client/nearby-loot/NearbyLootInventoryPage.lua"))
+setfenv(integrationChunk, env2)
+local integration = integrationChunk()
+local nativeActivate = integration.activate
+integration.activate = function(...)
+    forbiddenCalls.activate = forbiddenCalls.activate + 1
+    return nativeActivate(...)
+end
+expect(integration.install({}), "native page guards install before source drag cleanup")
+expect(integration.rejectDrag(cleanupPage), "aggregate destination consumes a live native drag")
+expect(cleanupCalls == 0 and nativeCleanupCalls == 1 and helperResets == 1
+    and cleanupPage.modelusNearbyConsumedRelease
+    and cleanupPage.selectedSqDrop == nil and next(cleanupPage.render3DItems) == nil
+    and env2.ISMouseDrag.dragging == nil and cleanupFocus.dragging == nil,
+    "no-op cleanup calls the saved native source cleanup once and resets its helper")
+expect(not integration.rejectDrag(cleanupPage) and nativeCleanupCalls == 1 and helperResets == 1,
+    "duplicate release cannot run native source cleanup or reset the shared helper twice")
+
+transfer.finishDrag = function(payload)
+    pageCalls.finish = pageCalls.finish + 1
+    return payload
+end
+local squareOver = true
+local square = {
+    pressed = true,
+    getIsVisible = function() return true end,
+    isPointOver = function() return squareOver end,
+}
+local physicalPanel = { isPointOver = function() return true end }
+page = {
+    player = 0, onCharacter = false, inventoryPane = { isMouseOver = function() return true end },
+    containerButtonPanel = physicalPanel, modelusNearbySquare = square,
+    isVisible = function() return true end,
+}
+page.modelusNearbyLootState = { active = true, player = player, floor = destination }
+env2.getPlayerLoot = function() return page end
+expect(integration.install({}), "native page guard installation is idempotent")
+local rejectedPayload = { itemA }
+local rejectedFocus = { dragging = rejectedPayload, onMouseUp = function() cleanupCalls = cleanupCalls + 1 end }
+env2.ISMouseDrag.dragging, env2.ISMouseDrag.draggingFocus = rejectedPayload, rejectedFocus
+local squareQueueBefore, squareSnapshotsBefore = queueCalls, snapshots
+local tidyTransaction = { state = "running", pendingNativeWork = true }
+env.ModelusAutoTidyRuntime.transactions[player] = tidyTransaction
+expect(integration.isAggregateDropTarget(page)
+    and env2.ISInventoryPage.dropItemsInContainer(page, square) == false
+    and pageCalls.receiver == 0 and pageCalls.finish == 1
+    and env2.ISMouseDrag.dragging == nil and queueCalls == squareQueueBefore
+    and snapshots == squareSnapshotsBefore and square.pressed == false,
+    "square reception is a zero-queue, zero-discovery no-op before the native physical receiver")
+expect(forbiddenCalls.factory == 0 and forbiddenCalls.walk == 0 and forbiddenCalls.drop == 0
+    and forbiddenCalls.bulk == 0 and forbiddenCalls.tidyAbort == 0 and forbiddenCalls.activate == 0
+    and forbiddenCalls.selectContainer == 0
+    and mutationCalls.AddItem == 0 and mutationCalls.setItems == 0 and mutationCalls.remove == 0
+    and mutationCalls.clone == 0 and mutationCalls.worldItem == 0
+    and env.ModelusAutoTidyRuntime.transactions[player] == tidyTransaction,
+    "aggregate cancellation invokes no transfer, walk, drop, bulk, Tidy-abort, or activation route")
+env.ModelusAutoTidyRuntime.transactions[player] = nil
+expect(next(cleanupHelper.items) == nil and next(cleanupHelper.itemNotOK) == nil,
+    "rejected release clears native helper payload and cached preview state")
+local previewHelper = { items = { itemA, itemB }, itemNotOK = {} }
+local previewContainer, previewReason = env2.ISInventoryPaneDraggedItems.getDropContainer(previewHelper)
+env2.ISInventoryPaneDraggedItems.update(previewHelper)
+env2.ISInventoryPaneDraggedItems.update(previewHelper)
+expect(previewContainer == nil and previewReason == "modelus-nearby-rejected"
+    and previewHelper.itemNotOK[itemA] == true and previewHelper.itemNotOK[itemB] == true,
+    "aggregate square preview rejects every payload original on initial and repeated helper updates")
+squareOver = false
+page.inventoryPane.isMouseOver = function() return false end
+local physicalTarget, physicalContainer =
+    env2.ISInventoryPaneDraggedItems.getDropContainer(previewHelper)
+env2.ISInventoryPaneDraggedItems.update(previewHelper)
+expect(physicalTarget == "button" and physicalContainer == destination
+    and previewHelper.itemNotOK[itemA] == false,
+    "a physical button target sharing the Nearby strip retains native helper permission")
+page.modelusNearbyLootState.active = true
+page.inventoryPane.isMouseOver = function() return true end
+expect(integration.isAggregateDropTarget(page),
+    "active aggregate list is distinct from an inactive or physical button target")
+page.inventoryPane.isMouseOver = function() return false end
+page.modelusNearbyLootState.active = false
+expect(not integration.isAggregateDropTarget(page),
+    "unrelated UI outside the visible square is not classified as an aggregate target")
+page.modelusNearbyLootState.active = true
+page.inventoryPane.isMouseOver = function() return true end
+squareOver = true
+page.modelusNearbyLootState.active = false
+local inactiveSquareDrag = { itemB }
+local inactiveSquareFocus = {
+    onMouseUp = function() cleanupCalls = cleanupCalls + 1 end,
+}
+env2.ISMouseDrag.dragging, env2.ISMouseDrag.draggingFocus = inactiveSquareDrag, inactiveSquareFocus
+local inactiveQueueBefore, inactiveSnapshotsBefore = queueCalls, snapshots
+expect(integration.isAggregateDropTarget(page)
+    and env2.ISInventoryPage.dropItemsInContainer(page, square) == false
+    and pageCalls.finish == 2 and env2.ISMouseDrag.dragging == nil
+    and queueCalls == inactiveQueueBefore and snapshots == inactiveSnapshotsBefore,
+    "inactive square release has zero queue/discovery side effects and skips the physical receiver")
+expect(forbiddenCalls.factory == 0 and forbiddenCalls.walk == 0 and forbiddenCalls.drop == 0
+    and forbiddenCalls.bulk == 0 and forbiddenCalls.tidyAbort == 0 and forbiddenCalls.activate == 0
+    and forbiddenCalls.selectContainer == 0
+    and mutationCalls.AddItem == 0 and mutationCalls.setItems == 0 and mutationCalls.remove == 0
+    and mutationCalls.clone == 0 and mutationCalls.worldItem == 0,
+    "inactive-square release also leaves all native movement, navigation, Tidy and mutation spies untouched")
+page.modelusNearbyLootState.active = true
+local implicitMenu = env2.ISInventoryPaneContextMenu.createMenu(player, false, { itemA })
+expect(implicitMenu.options[1].notAvailable == true,
+    "native context-menu implicit Put option is disabled by callback identity while aggregate is active")
+page.modelusNearbyLootState.rowsByItem = { [itemA] = rowA }
+transfer.menuOrigin = page.inventoryPane
+local selectionMenu = env2.ISInventoryPaneContextMenu.createMenu(player, false, { itemA })
+transfer.menuOrigin = nil
+local menuReturns = pack(selectionMenu.options[2].onSelect("menu-target", nil, "tail"))
+expect(menuReturns.n == 3 and menuReturns[1] == nil and menuReturns[2] == nil
+    and menuReturns[3] == "tail"
+    and pageCalls.menuTarget == "menu-target" and pageCalls.menuCalls == 1,
+    "aggregate-origin deferred menu callback retains its captured row, arguments and nil returns")
+expect(integration.isActive(page), "active aggregate remains selected before implicit-deposit checks")
+expect(env2.ISInventoryPaneContextMenu.onPutItems() == false
+    and env2.ISInventoryPane.transferAll({}) == false
+    and env2.ISInventoryWindowControlHandler_TransferAll.shouldBeVisible({}) == false
+    and env2.ISInventoryWindowControlHandler_TransferAll.perform({}) == false
+    and env2.ISInventoryWindowControlHandler_TransferSameType.shouldBeVisible({}) == false
+    and env2.ISInventoryWindowControlHandler_TransferSameType.perform({}) == false
+    and #env2.ISInventoryWindowControlHandler_TransferSameType.getItemsToTransfer({}) == 0
+    and pageCalls.put == 0 and pageCalls.transferAll == 0,
+    "active aggregate blocks direct Put, Transfer All and Transfer Same Type callbacks, including left handlers "
+        .. tostring(pageCalls.put) .. "/" .. tostring(pageCalls.transferAll) .. "/"
+        .. tostring(env2.ISInventoryWindowControlHandler_TransferAll.shouldBeVisible({})) .. "/"
+        .. tostring(env2.ISInventoryWindowControlHandler_TransferAll.perform({})) .. "/"
+        .. tostring(env2.ISInventoryWindowControlHandler_TransferSameType.shouldBeVisible({})) .. "/"
+        .. tostring(env2.ISInventoryWindowControlHandler_TransferSameType.perform({})) .. "/"
+        .. tostring(#env2.ISInventoryWindowControlHandler_TransferSameType.getItemsToTransfer({})))
+page.modelusNearbyLootState.active = false
+local ordinaryMenu = env2.ISInventoryPaneContextMenu.createMenu(player, false, { itemA })
+expect(ordinaryMenu.options[1].notAvailable ~= true,
+    "ordinary native context menu keeps its Put-in-container option enabled")
+expect(env2.ISInventoryPaneContextMenu.onPutItems() == "put"
+    and env2.ISInventoryPane.transferAll({}) == "transfer-all"
+    and pageCalls.put == 1 and pageCalls.transferAll == 1,
+    "inactive physical mode delegates ordinary explicit native behavior unchanged")
+return assertions
