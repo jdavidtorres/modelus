@@ -7,8 +7,25 @@ require "Definitions/ClothingRecipesDefinitions"
 
 ModelusAutoTailoring = ModelusAutoTailoring or {}
 local Auto = ModelusAutoTailoring
+local Inventory = require "modelus-core/Inventory"
 local Policy = require "auto-tailoring/TailoringPolicy"
 local Diagnostics = require "modelus-core/Diagnostics"
+local tidyOk, TidyRuntime = pcall(require, "auto-tidy/AutoTidyRuntime")
+if not tidyOk or type(TidyRuntime) ~= "table" then TidyRuntime = nil end
+local traceOk, Trace = pcall(require, "auto-tidy/AutoTidyDiagnostics")
+if not traceOk or type(Trace) ~= "table" or type(Trace.emit) ~= "function"
+        or type(Trace.id) ~= "function" or type(Trace.item) ~= "function"
+        or type(Trace.action) ~= "function" or type(Trace.begin) ~= "function"
+        or type(Trace.associate) ~= "function" or type(Trace.finish) ~= "function" then
+    Trace = { emit=function() end, id=function() return "unknown" end,
+        item=function() return "unknown" end, action=function() return "unknown" end,
+        begin=function() return "unknown" end, associate=function() end, finish=function() end }
+end
+local lastTraceGate
+local function diagnosticCount(value)
+    local ok, count = pcall(function() return #value end)
+    return ok and count or "unknown"
+end
 
 Auto.POLL_INTERVAL = 180
 Auto.ticks = 0
@@ -42,25 +59,11 @@ local function isWorn(player, clothing)
     return false
 end
 
-local function collectFromContainer(container, entries, visitedContainers, visitedItems, depth)
-    if not container or visitedContainers[container] then return end
-    visitedContainers[container] = true
-    local items = container:getItems()
-    for index = 0, items:size() - 1 do
-        local item = items:get(index)
-        if item and not visitedItems[item] then
-            visitedItems[item] = true
-            entries[#entries + 1] = { item = item, depth = depth }
-            if instanceof(item, "InventoryContainer") then
-                collectFromContainer(item:getInventory(), entries, visitedContainers, visitedItems, depth + 1)
-            end
-        end
-    end
-end
-
 local function sortedEntries(player)
     local entries = {}
-    collectFromContainer(player:getInventory(), entries, {}, {}, 0)
+    Inventory.walkDistinct(player:getInventory(), function(item, depth)
+        entries[#entries + 1] = { item = item, depth = depth }
+    end, "pre")
     table.sort(entries, function(first, second)
         if first.depth ~= second.depth then return first.depth < second.depth end
         local firstType = first.item:getFullType() or ""
@@ -255,6 +258,7 @@ local function fail(message)
     if Auto.suspended then return end
     Auto.suspended = true
     Auto.pending = nil
+    Trace.emit("tailoring.suspended", { reason=message })
     Diagnostics.log("AutoTailoring", "ERROR", message)
 end
 
@@ -399,13 +403,21 @@ local function createRepairAction(player, job, pending, fallback)
 end
 
 local function cleanup(pending)
+    Trace.emit("tailoring.cleanup", { phase=pending and pending.phase or "unknown",
+        actions=pending and #pending.actions or 0 })
     if Auto.pending == pending then Auto.pending = nil end
 end
 
 local function queueJob(player, job)
-    if Auto.pending then return false end
+    if Auto.pending then
+        Trace.emit("tailoring.gate", { reason="pending-job" })
+        return false
+    end
     local pending = { player = player, job = job, actions = {}, phase = "queued" }
     Auto.pending = pending
+    Trace.emit("tailoring.job", { phase="queued", target=job.target.clothing,
+        part=job.target.part, fabric=job.fabric, thread=job.thread, needle=job.needle,
+        secondFabric=job.secondFabric, secondThread=job.secondThread, removePatch=job.removePatch })
 
     for index = 1, #job.reservationItems do
         local item = job.reservationItems[index]
@@ -520,6 +532,8 @@ function ModelusRepairClothing:perform()
                     job.needle, job.material.fabricType) then
             local fallback = createRepairAction(self.character, job, pending, true)
             local inserted = ISTimedActionQueue.addAfter(self, fallback)
+            Trace.emit("tailoring.fallback", { phase="request", action=fallback, target=job.target.clothing,
+                accepted=inserted ~= nil })
             if inserted then
                 pending.actions[#pending.actions + 1] = fallback
                 pending.fallbackAction = fallback
@@ -547,8 +561,26 @@ local function hasPendingAction(pending)
     return false
 end
 
+local function traceGate(player, reason)
+    local playerId = "unknown"
+    if player then
+        local ok, value = pcall(Trace.id, player)
+        if ok then playerId = tostring(value) end
+    end
+    local signature = reason .. ":" .. playerId
+    if signature ~= lastTraceGate then
+        Trace.emit("tailoring.gate", { reason=reason, player=player })
+        lastTraceGate = signature
+    end
+end
+
 local function safeUpdate(player)
-    if Auto.suspended or not player or player:getPlayerNum() ~= 0 then return end
+    local gate = Auto.suspended and "suspended" or (not player and "player-unavailable")
+        or (player and player:getPlayerNum() ~= 0 and "nonlocal-player")
+    if gate then
+        traceGate(player, gate)
+        return
+    end
     if Auto.pending then
         local pending = Auto.pending
         if pending.player == player and not hasPendingAction(pending)
@@ -556,24 +588,45 @@ local function safeUpdate(player)
             cleanup(pending)
             Auto.ticks = 0
         end
+        traceGate(player, "pending-job")
+        return
+    end
+    if TidyRuntime and TidyRuntime.installed and TidyRuntime.transactions
+            and TidyRuntime.transactions[player] then
+        traceGate(player, "tidy-transaction")
         return
     end
 
     Auto.ticks = Auto.ticks + 1
     if Auto.ticks < Auto.POLL_INTERVAL then return end
     Auto.ticks = 0
-    if not playerCanAct(player) or not localActionQueueEmpty(player) then return end
+    if not playerCanAct(player) then traceGate(player, "player-unavailable"); return end
+    if not localActionQueueEmpty(player) then traceGate(player, "busy-queue"); return end
+    lastTraceGate = nil
 
     local targets = Auto.collectTargets(player)
     local resources = Auto.collectResources(player)
     local candidates = Auto.buildCandidates(player, targets, resources)
+    Trace.emit("tailoring.poll", { targets=diagnosticCount(targets),
+        materials=diagnosticCount(resources and resources.materials),
+        threads=diagnosticCount(resources and resources.threads),
+        needles=diagnosticCount(resources and resources.needles),
+        candidates=diagnosticCount(candidates) })
     local candidate = Policy.chooseNext(candidates)
     if candidate then
         candidate.player = player
         candidate.reservationItems = { candidate.fabric, candidate.thread, candidate.needle }
         if candidate.secondFabric then candidate.reservationItems[#candidate.reservationItems + 1] = candidate.secondFabric end
         if candidate.secondThread then candidate.reservationItems[#candidate.reservationItems + 1] = candidate.secondThread end
-        queueJob(player, candidate)
+        Trace.emit("tailoring.job", { phase="selected", target=candidate.target.clothing,
+            part=candidate.target.part, fabric=candidate.fabric,
+            thread=candidate.thread, needle=candidate.needle })
+        if TidyRuntime and TidyRuntime.installed then
+            TidyRuntime.withOperation(player, "tailoring", candidate.target.clothing, nil,
+                queueJob, player, candidate)
+        else
+            queueJob(player, candidate)
+        end
     end
 end
 
@@ -586,6 +639,9 @@ function Auto.onGameStart()
     Auto.ticks = 0
     Auto.pending = nil
     Auto.suspended = false
+    Trace.emit("install", { tailoring="ready", optionalRuntime=tidyOk and "loaded" or "unavailable",
+        runtimeInstalled=TidyRuntime and TidyRuntime.installed == true,
+        globalRuntime=TidyRuntime ~= nil and TidyRuntime == ModelusAutoTidyRuntime })
 end
 
 Events.OnPlayerUpdate.Add(Auto.onPlayerUpdate)

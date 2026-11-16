@@ -4,11 +4,8 @@ require "nearby-loot/NearbyLootTransfer"
 ModelusNearbyLootPane = ModelusNearbyLootPane or {}
 local Pane = ModelusNearbyLootPane
 local Transfer = ModelusNearbyLootTransfer
-local unpackValues = table.unpack or unpack
-
-local function pack(...)
-    return { n = select("#", ...), ... }
-end
+local Varargs = require "modelus-core/Varargs"
+local pack, unpackValues = Varargs.pack, Varargs.unpack
 
 local function runForOperand(pane, operand, callback, ...)
     local state = pane and pane.modelusNearbyLootState

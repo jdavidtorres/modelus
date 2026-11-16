@@ -360,8 +360,14 @@ loadEnv = setmetatable({WeightReducer = {}, WeightReducerCatalog_Generated = cat
     require = function(path) if path == "modelus-core/Diagnostics" then return loadDiagnostics(loadEnv) end end, Events = loadEvents, getPlayer = function() return loadedPlayer end,
     print = function() end, instanceof = environment.instanceof}, {__index = environment})
 local loadChunk = assert(loadfile("mods/modelus/common/media/lua/shared/weight-reducer/WeightReducer.lua"))
-setfenv(loadChunk, loadEnv); loadChunk(); loadEvents.OnGameStart.callback()
-expect(deserialized.actual == 0.09 and deserialized.weight == 0.09, "isolated load creates a fresh module and reapplies to vanilla deserialized instance")
+setfenv(loadChunk, loadEnv)
+local loadedVarargs = loadEnv.require("modelus-core/Varargs")
+expect(loadedVarargs.unpack({0.09}) == 0.09,
+    "isolated core loader provides unpack in the reducer fixture")
+loadChunk(); loadEvents.OnGameStart.callback()
+expect(deserialized.actual == 0.09 and deserialized.weight == 0.09,
+    "isolated load creates a fresh module and reapplies to vanilla deserialized instance: "
+        .. tostring(deserialized.actual) .. "/" .. tostring(deserialized.weight))
 events.OnPlayerDeath.callback(p)
 expect(vanilla.actual == 9, "death restores tracked instances")
 
@@ -482,9 +488,10 @@ missingEnv = setmetatable({require = function(path)
     math = math, pcall = pcall}, {__index = _G})
 local missingChunk = assert(loadfile("mods/modelus/common/media/lua/shared/weight-reducer/WeightReducer.lua"))
 setfenv(missingChunk, missingEnv); missingChunk()
-expect(#missingEnv.WeightReducer.ITEMS == 0 and diagnosticsByEnvironment[missingEnv] ~= nil
-    and missingCatalogCalls == 2,
-    "real Diagnostics loads before the fixture's deliberate missing-catalog fallback")
+local missingDiagnostics = missingEnv.require("modelus-core/Diagnostics")
+expect(#missingEnv.WeightReducer.ITEMS == 0 and type(missingDiagnostics.log) == "function"
+    and missingCatalogCalls == 2 and #missingLogs > 0,
+    "real same-environment Diagnostics loads before deliberate missing-catalog fallback")
 local badMultiplierEnv
 badMultiplierEnv = setmetatable({WeightReducerCatalog_Generated = {ITEMS = {"Base.Log"}, _lookup = { ["Base.Log"] = true }, MULTIPLIER = 10},
     require = function(path)

@@ -1,3 +1,4 @@
+local CoreDiagnostics = require "modelus-core/Diagnostics"
 require "nearby-loot/NearbyLootPane"
 require "nearby-loot/NearbyLootTransfer"
 require "ISUI/InventoryWindow/Handlers/TransferAll"
@@ -9,10 +10,8 @@ local Transfer = ModelusNearbyLootTransfer
 local installed = false
 local diagnosticLogged = false
 local rejectedDrags = setmetatable({}, { __mode = "k" })
-local unpackValues = table.unpack or unpack
-local function pack(...)
-    return { n = select("#", ...), ... }
-end
+local Varargs = require "modelus-core/Varargs"
+local pack, unpackValues = Varargs.pack, Varargs.unpack
 
 local Tables = require "modelus-core/Tables"
 
@@ -246,7 +245,7 @@ function Integration.install(controller)
             or type(ISInventoryPage.refreshBackpacks) ~= "function" then
         if not diagnosticLogged then
             diagnosticLogged = true
-            print("[Modelus][NearbyLoot] native inventory page integration unavailable")
+            CoreDiagnostics.writeLine("[Modelus][NearbyLoot] native inventory page integration unavailable")
         end
         return false
     end

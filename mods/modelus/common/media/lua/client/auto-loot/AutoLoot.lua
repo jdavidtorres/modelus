@@ -1,3 +1,4 @@
+local CoreDiagnostics = require "modelus-core/Diagnostics"
 require "TimedActions/ISInventoryTransferAction"
 require "ISUI/ISInventoryPaneContextMenu"
 require "item-identification/ItemIdentification"
@@ -286,12 +287,11 @@ function ModelusAutoLoot.canCollect(player, item, expectedSource, expectedRoot)
     return ModelusAutoLoot.isEligible(player, source, item, ModelusAutoLoot.loadAllowlist(player), snapshot)
 end
 
+local Lists = require "modelus-core/Lists"
+local ItemSelection = require "modelus-core/ItemSelection"
 local function addDistinct(items, item)
-    for _, existing in ipairs(items) do
-        if existing == item then return true end
-    end
-    items[#items + 1] = item
-    return #items <= 1
+    if not item then return true end
+    return not Lists.appendUnique(items, item) or #items <= 1
 end
 
 local function addContextRow(items, row)
@@ -321,7 +321,7 @@ end
 local function onFillInventoryObjectContextMenu(playerNum, context, items)
     if playerNum ~= 0 then return end
 
-    local selectedItem = ModelusItemIdentification.getSelectedItem()
+    local selectedItem = ItemSelection.getSelectedItem()
     if not contextMatchesSelected(items, selectedItem) then return end
 
     local player = getSpecificPlayer(playerNum)
@@ -472,4 +472,4 @@ end
 Events.OnFillInventoryObjectContextMenu.Add(onFillInventoryObjectContextMenu)
 Events.OnPlayerUpdate.Add(onPlayerUpdate)
 
-print("[Modelus][AutoLoot] loaded; Lua runtime active")
+CoreDiagnostics.writeLine("[Modelus][AutoLoot] loaded; Lua runtime active")

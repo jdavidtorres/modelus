@@ -5,6 +5,8 @@ require "ISUI/ISInventoryPaneContextMenu"
 ModelusAutoConsolidate = ModelusAutoConsolidate or {}
 local Auto = ModelusAutoConsolidate
 local Policy = require "auto-consolidate/ConsolidationPolicy"
+local Inventory = require "modelus-core/Inventory"
+local CoreDiagnostics = require "modelus-core/Diagnostics"
 
 Auto.POLL_INTERVAL = 180
 Auto.ticks = 0
@@ -22,38 +24,22 @@ local function isFluid(item)
     return item:isWaterSource()
 end
 
-local function collectFromContainer(container, entries, visitedContainers, visitedItems, player)
-    if not container or visitedContainers[container] then return end
-    visitedContainers[container] = true
-
-    local items = container:getItems()
-    for index = 0, items:size() - 1 do
-        local item = items:get(index)
-        if item and not visitedItems[item] then
-            visitedItems[item] = true
-            if instanceof(item, "InventoryContainer") then
-                collectFromContainer(item:getInventory(), entries, visitedContainers, visitedItems, player)
-            end
-
-            if instanceof(item, "DrainableComboItem") and not instanceof(item, "Food")
-                    and not isEquipped(player, item) then
-                local fluid = isFluid(item)
-                entries[#entries + 1] = {
-                    item = item,
-                    fullType = item:getFullType(),
-                    fraction = item:getCurrentUsesFloat(),
-                    useDelta = item:getUseDelta(),
-                    mergeable = item:canConsolidate(),
-                    fluid = fluid
-                }
-            end
-        end
-    end
-end
-
 function Auto.collectEntries(player)
     local entries = {}
-    collectFromContainer(player:getInventory(), entries, {}, {}, player)
+    Inventory.walkDistinct(player:getInventory(), function(item)
+        if instanceof(item, "DrainableComboItem") and not instanceof(item, "Food")
+                and not isEquipped(player, item) then
+            local fluid = isFluid(item)
+            entries[#entries + 1] = {
+                item = item,
+                fullType = item:getFullType(),
+                fraction = item:getCurrentUsesFloat(),
+                useDelta = item:getUseDelta(),
+                mergeable = item:canConsolidate(),
+                fluid = fluid
+            }
+        end
+    end, "post")
     return entries
 end
 
@@ -180,7 +166,7 @@ function Auto.onPlayerUpdate(player)
     if not ok then
         Auto.suspended = true
         Auto.pending = nil
-        print("[Modelus] auto-consolidate suspended after error: " .. tostring(err))
+        CoreDiagnostics.writeLine("[Modelus] auto-consolidate suspended after error: " .. tostring(err))
     end
 end
 

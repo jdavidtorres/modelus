@@ -5,15 +5,29 @@ local Runtime = ModelusAutoTidyRuntime
 local Origins = require "auto-tidy/AutoTidyOrigins"
 local Actions = require "auto-tidy/AutoTidyActions"
 local Policy = require "auto-tidy/AutoTidyPolicy"
+local Lists = require "modelus-core/Lists"
+local traceOk, Trace = pcall(require, "auto-tidy/AutoTidyDiagnostics")
+local traceMethods = { "emit", "id", "item", "action", "begin", "associate", "finish" }
+if traceOk and type(Trace) == "table" then
+    for _, method in ipairs(traceMethods) do
+        if type(Trace[method]) ~= "function" then traceOk = false; break end
+    end
+end
+if not traceOk then
+    Trace = {
+        emit=function() end, id=function() return "unknown" end,
+        item=function() return "unknown" end, action=function() return "unknown" end,
+        begin=function() return "unknown" end, associate=function() end, finish=function() end,
+        queueContains=function() return "unknown" end,
+    }
+end
 
 Runtime.transactions = Runtime.transactions or {}
 Runtime.installed = Runtime.installed or false
 Runtime.context = nil
 
-local unpackValues = table.unpack or unpack
-local function pack(...)
-    return { n = select("#", ...), ... }
-end
+local Varargs = require "modelus-core/Varargs"
+local pack, unpackValues = Varargs.pack, Varargs.unpack
 
 local function withContext(transaction, callback, ...)
     local previous = Runtime.context
@@ -27,9 +41,11 @@ end
 
 local function queueIsIdle(player)
     local queue = ISTimedActionQueue.queues[player]
-    if queue and queue.queue and #queue.queue > 0 then return false end
+    local queueLength = queue and queue.queue and #queue.queue or 0
+    if queueLength > 0 then return false, queueLength, nil end
     local actions = player:getCharacterActions()
-    return not actions or actions:isEmpty()
+    local engineEmpty = not actions or actions:isEmpty()
+    return engineEmpty, queueLength, engineEmpty
 end
 
 local function hasUnfinishedActions(transaction)
@@ -42,12 +58,21 @@ end
 function Runtime.abort(player, reason)
     local transaction = Runtime.transactions[player]
     if not transaction or transaction.state == "finished" or transaction.state == "aborted" then return end
+    local previousState = transaction.state
     if reason == "external-queue-insertion" or reason == "external-action" then transaction.superseded = true end
     if reason == "tracked-action-cancelled" or reason == "queue-reset" or reason == "queue-cleared" then
         transaction.cancelled = true
     end
     transaction.state, transaction.abortReason = "aborted", reason
     transaction.pendingNativeWork = false
+    Trace.emit("transaction.abort", { transaction=transaction, reason=reason,
+        previousState=previousState, state="aborted" })
+    for _, entry in pairs(transaction.tracked or {}) do
+        if not entry.settled then
+            Trace.emit("action.track", { transaction=transaction, action=entry.action,
+                status="unresolved-at-abort" })
+        end
+    end
 end
 
 local function makeTransaction(player, kind, subject, openingRecipe)
@@ -55,7 +80,7 @@ local function makeTransaction(player, kind, subject, openingRecipe)
     if not snapshot then return nil end
     local expectedWorn = {}
     for location, item in pairs(snapshot.worn) do expectedWorn[location] = item end
-    return {
+    local transaction = {
         player = player, kind = kind, subject = subject, openingRecipe = openingRecipe,
         state = "collecting", collectionClosed = false, equipment = snapshot,
         expectedEquipment = { primary = snapshot.primary, secondary = snapshot.secondary, worn = expectedWorn },
@@ -64,6 +89,10 @@ local function makeTransaction(player, kind, subject, openingRecipe)
         cancelled = false, superseded = false,
         enabledCheck = function() return ModelusAutoTidy and ModelusAutoTidy.isEnabled(player) end,
     }
+    Trace.begin(transaction)
+    Trace.associate(transaction, player)
+    Trace.associate(transaction, subject)
+    return transaction
 end
 
 local function updateEquipmentExpectation(transaction, before)
@@ -82,11 +111,8 @@ local function updateEquipmentExpectation(transaction, before)
 end
 
 local function listValues(list)
-    local values = {}
-    if not list then return values end
-    if type(list.size) ~= "function" or type(list.get) ~= "function" then return values end
-    for index = 0, list:size() - 1 do values[#values + 1] = list:get(index) end
-    return values
+    if not list or type(list.size) ~= "function" or type(list.get) ~= "function" then return {} end
+    return Lists.values(list)
 end
 
 local function captureOpeningReplacement(action, transaction)
@@ -129,18 +155,26 @@ local function trackedAction(action, transaction)
     local entry = { action = action, settled = false, completeSeen = false, cancelled = false }
     transaction.tracked[action], transaction.accepted[action] = entry, true
     transaction.pendingNativeWork = true
+    Trace.associate(transaction, action)
+    local internalReturn = type(Trace.isInternal) == "function" and Trace.isInternal(action) or false
+    Trace.emit("action.track", { transaction=transaction, action=action })
     local methods = {}
     for _, name in ipairs({ "start", "perform", "complete", "performRecipe", "stop", "forceCancel" }) do
         local original = action[name]
         if type(original) == "function" then
             methods[name] = original
             action[name] = function(self, ...)
+                Trace.associate(transaction, self)
+                Trace.emit("action.enter", { transaction=transaction, action=self, phase=name,
+                    state=transaction.state })
                 local before = Origins.snapshotEquipment(transaction.player)
                 local args = pack(...)
                 local called = pack(pcall(function()
                     return withContext(transaction, original, self, unpackValues(args, 1, args.n))
                 end))
                 if not called[1] then
+                    Trace.emit("action.exit", { transaction=transaction, action=self, phase=name,
+                        result="error", error=called[2] })
                     Runtime.abort(transaction.player, "native-action-error")
                     error(called[2], 0)
                 end
@@ -159,6 +193,29 @@ local function trackedAction(action, transaction)
                 elseif name == "performRecipe" then
                     captureOpeningReplacement(self, transaction)
                 end
+                local firstResultType = type(result[1])
+                local classification = result.n == 0 and "no-return"
+                    or (firstResultType == "boolean" and (result[1] and "true" or "false")
+                    or (firstResultType == "nil" and "nil" or firstResultType))
+                Trace.emit("action.exit", { transaction=transaction, action=self, phase=name,
+                    result=classification,
+                    settled=entry.settled, failed=entry.failed, cancelled=entry.cancelled })
+                if internalReturn and name == "perform" then
+                    local item = self.item
+                    local currentContainer, observed = nil, "unknown"
+                    local okContainer, value = pcall(function() return item and item:getContainer() end)
+                    if okContainer then
+                        currentContainer = value
+                        local origin = item and transaction.origins[item]
+                        if value == nil then observed = "unavailable"
+                        elseif value == transaction.player:getInventory() then observed = "root"
+                        elseif origin and value == origin.container then observed = "at-origin"
+                        else observed = "elsewhere" end
+                    end
+                    Trace.emit("restore.observed", { transaction=transaction, action=self,
+                        item=item, destination=currentContainer, phase="post-native-perform",
+                        observation=observed })
+                end
                 return unpackValues(result, 1, result.n)
             end
         end
@@ -174,11 +231,22 @@ local function observeTransfer(action, transaction)
     transaction.pendingOrigins = transaction.pendingOrigins or {}
     if transaction.transferActions[action] then return end
     transaction.transferActions[action] = true
+    Trace.associate(transaction, action)
+    Trace.associate(transaction, item)
+    Trace.associate(transaction, action.srcContainer)
+    Trace.associate(transaction, action.destContainer)
     if transaction.origins[item] then return end
     local record = transaction.pendingOrigins[item]
     if not record then
         record = Origins.captureOrigin(transaction.player, item, action.srcContainer)
-        if record then transaction.pendingOrigins[item] = record end
+        if record then
+            transaction.pendingOrigins[item] = record
+            Trace.associate(transaction, record)
+            Trace.emit("origin.pending", { transaction=transaction, item=item,
+                source=action.srcContainer, destination=action.destContainer })
+        else
+            Trace.emit("origin.reject", { transaction=transaction, item=item, reason="capture-failed" })
+        end
     end
     if not record then return end
     local originalPerform = action.perform
@@ -189,9 +257,17 @@ local function observeTransfer(action, transaction)
             if self.item == item and item:getContainer() == inventory and inventory:contains(item) then
                 transaction.origins[item] = record
                 transaction.pendingOrigins[item] = nil
+                Trace.emit("origin.commit", { transaction=transaction, item=item,
+                    source=record.container, destination=inventory })
+            else
+                Trace.emit("origin.reject", { transaction=transaction, item=item,
+                    reason="not-observed-in-root-after-perform", source=record.container })
             end
             return unpackValues(result, 1, result.n)
         end
+    else
+        Trace.emit("origin.reject", { transaction=transaction, action=action, item=item,
+            reason="transfer-perform-unavailable" })
     end
 end
 
@@ -204,6 +280,8 @@ local function rejectObservedTransfer(action, transaction)
         if otherAction.item == item then return end
     end
     transaction.pendingOrigins[item] = nil
+    Trace.emit("origin.reject", { transaction=transaction, action=action, item=item,
+        reason="transfer-queue-rejected" })
 end
 
 local function observeQueueAction(action, accepted, transaction)
@@ -214,9 +292,11 @@ local function observeQueueAction(action, accepted, transaction)
             current.superseded = true
             Runtime.abort(player, "external-queue-insertion")
         end
+        Trace.emit("queue.request", { action=action, accepted=false, reason="external" })
         return
     end
     if not action or not accepted then return end
+    Trace.emit("queue.result", { transaction=transaction, action=action, accepted=true })
     observeTransfer(action, transaction)
     trackedAction(action, transaction)
 end
@@ -248,7 +328,12 @@ local function installQueueHooks()
             observeTransfer(action, transaction)
             trackedAction(action, transaction)
         end
+        Trace.emit("queue.request", { transaction=transaction, action=action,
+            method="add" })
         local result = pack(originals.add(action, ...))
+        Trace.emit("queue.result", { transaction=transaction, action=action,
+            method="add", accepted=result[1] ~= nil, resultPresent=result.n > 0,
+            membership=Trace.queueContains(action) })
         observeQueueAction(action, result[1] ~= nil, transaction)
         if transaction and result[1] == nil then
             transaction.tracked[action], transaction.accepted[action] = nil, nil
@@ -266,7 +351,12 @@ local function installQueueHooks()
             observeTransfer(action, transaction)
             trackedAction(action, transaction)
         end
+        Trace.emit("queue.request", { transaction=transaction, action=action,
+            target=previous, method="addAfter" })
         local result = pack(originals.addAfter(previous, action, ...))
+        Trace.emit("queue.result", { transaction=transaction, action=action,
+            target=previous, method="addAfter", accepted=result[1] ~= nil, resultPresent=result.n > 0,
+            membership=Trace.queueContains(action) })
         observeQueueAction(action, result[1] ~= nil, transaction)
         if transaction and result[1] == nil then
             transaction.tracked[action], transaction.accepted[action] = nil, nil
@@ -277,11 +367,13 @@ local function installQueueHooks()
     ISTimedActionQueue.resetQueue = function(queue, ...)
         local player = queue and queue.character
         local transaction = player and Runtime.transactions[player]
+        Trace.emit("queue.request", { transaction=transaction, action=queue, method="resetQueue" })
         if transaction and hasUnfinishedActions(transaction) then Runtime.abort(player, "queue-reset") end
         return originals.resetQueue(queue, ...)
     end
     ISTimedActionQueue.clearQueue = function(queue, ...)
         local transaction = queue and Runtime.transactions[queue.character]
+        Trace.emit("queue.request", { transaction=transaction, action=queue, method="clearQueue" })
         if transaction and transaction.state ~= "ready" and transaction.state ~= "finished"
                 and hasUnfinishedActions(transaction) then
             Runtime.abort(queue.character, "queue-cleared")
@@ -293,16 +385,44 @@ end
 function Runtime.withOperation(player, kind, subject, openingRecipe, callback, ...)
     if type(callback) ~= "function" then return end
     if not player or player:getPlayerNum() ~= 0 then
+        Trace.emit("operation.bypass", { reason="nonlocal-or-missing-player", kind=kind, target=subject })
         return callback(...)
     end
     local active = Runtime.context
-    if active and active.player == player then return withContext(active, callback, ...) end
-    if not ModelusAutoTidy or not ModelusAutoTidy.isEnabled(player) or player:isDead() or player:isAsleep()
-            or Runtime.transactions[player] or not queueIsIdle(player) then
+    if active and active.player == player then
+        Trace.emit("operation.entry", { transaction=active, kind=kind, target=subject, nested=true })
+        return withContext(active, callback, ...)
+    end
+    local reason
+    if not ModelusAutoTidy or not ModelusAutoTidy.isEnabled(player) then reason = "disabled"
+    elseif player:isDead() then reason = "dead"
+    elseif player:isAsleep() then reason = "asleep"
+    elseif Runtime.transactions[player] then reason = "existing-transaction"
+    end
+    local queueLength, engineEmpty
+    if not reason then
+        local idle
+        idle, queueLength, engineEmpty = queueIsIdle(player)
+        if not idle then reason = "queue-busy" end
+    end
+    if reason then
+        local existing = Runtime.transactions[player]
+        Trace.emit("operation.entry", { kind=kind, target=subject, player=player,
+            transaction=existing, queueLength=queueLength,
+            engine=engineEmpty == nil and "unknown-not-read" or (engineEmpty and "empty" or "busy"),
+            resetStandalone=true })
+        Trace.emit("operation.bypass", { kind=kind, target=subject, player=player,
+            transaction=existing, reason=reason, queueLength=queueLength,
+            engine=engineEmpty == nil and "unknown-not-read" or (engineEmpty and "empty" or "busy") })
         return callback(...)
     end
+    Trace.emit("operation.entry", { kind=kind, target=subject, player=player,
+        queueLength=queueLength, engine=engineEmpty and "empty" or "busy", resetStandalone=true })
     local transaction = makeTransaction(player, kind, subject, openingRecipe)
-    if not transaction then return callback(...) end
+    if not transaction then
+        Trace.emit("operation.bypass", { kind=kind, target=subject, player=player, reason="snapshot-unavailable" })
+        return callback(...)
+    end
     Runtime.transactions[player] = transaction
     local args = pack(...)
     local result = pack(pcall(function()
@@ -310,12 +430,14 @@ function Runtime.withOperation(player, kind, subject, openingRecipe, callback, .
     end))
     if not result[1] then
         Runtime.abort(player, "native-operation-error")
+        Trace.finish(transaction, "callback-error")
         Runtime.transactions[player] = nil
         error(result[2], 0)
     end
     local values = { n = result.n - 1 }
     for index = 2, result.n do values[index - 1] = result[index] end
     transaction.collectionClosed, transaction.state = true, "running"
+    Trace.emit("transaction.close", { transaction=transaction, state=transaction.state })
     return unpackValues(values, 1, values.n)
 end
 
@@ -324,10 +446,12 @@ function Runtime.update(player)
     if not transaction then return end
     if not ModelusAutoTidy.isEnabled(player) or player:isDead() then
         Runtime.abort(player, "disabled-or-dead")
+        Trace.finish(transaction, transaction.abortReason)
         Runtime.transactions[player] = nil
         return
     end
     if transaction.state == "aborted" then
+        Trace.finish(transaction, transaction.abortReason)
         Runtime.transactions[player] = nil
         return
     end
@@ -341,31 +465,56 @@ function Runtime.update(player)
                 for _, action in ipairs(queue.queue) do if action == entry.action then queued = true; break end end
             end
             local engineActions = player:getCharacterActions()
-            local executing = entry.action.action and engineActions and engineActions:contains(entry.action.action)
+            local executing
+            if entry.action.action and engineActions then
+                executing = engineActions:contains(entry.action.action)
+            end
             if not queued and not executing then
+                Trace.emit("transaction.wait", { transaction=transaction, action=entry.action,
+                    reason="not-in-queue-or-engine", queue=queued,
+                    engine=executing == nil and "unknown" or (executing and "present" or "absent") })
                 Runtime.abort(player, "action-disappeared-before-authoritative-completion")
                 break
             end
             if queued and entry.action.action and type(entry.action.action.hasStalled) == "function"
                     and entry.action.action:hasStalled() then
+                Trace.emit("transaction.wait", { transaction=transaction, action=entry.action,
+                    reason="stalled", queue=queued,
+                    engine=executing == nil and "unknown" or (executing and "present" or "absent") })
                 Runtime.abort(player, "tracked-action-stalled")
                 break
             end
+            local reason = queued and executing and "queued-and-executing" or (queued and "queued" or "executing")
+            entry.waitUpdates = (entry.waitUpdates or 0) + 1
+            if entry.waitReason ~= reason or entry.waitUpdates % 600 == 0 then
+                entry.waitReason = reason
+                Trace.emit("transaction.wait", { transaction=transaction, action=entry.action,
+                    reason=reason, queue=queued,
+                    engine=executing == nil and "unknown" or (executing and "present" or "absent"),
+                    completeSeen=entry.completeSeen, state=transaction.state, updates=entry.waitUpdates })
+            end
         end
     end
-    if transaction.state == "aborted" then Runtime.transactions[player] = nil; return end
+    if transaction.state == "aborted" then
+        Trace.finish(transaction, transaction.abortReason)
+        Runtime.transactions[player] = nil
+        return
+    end
     transaction.allActionsSettled = allSettled
     transaction.pendingNativeWork = not allSettled
     if transaction.state == "running" and transaction.collectionClosed and allSettled and queueIsIdle(player) then
         transaction.state = "ready"
         if not Policy.canFinalize(transaction) then
             Runtime.abort(player, "finalization-policy-rejected")
+            Trace.finish(transaction, transaction.abortReason)
             Runtime.transactions[player] = nil
             return
         end
         local actions = Actions.buildRestoration(player, transaction)
+        Trace.emit("restore.build", { transaction=transaction, count=#actions })
         if #actions == 0 then
             transaction.state = "finished"
+            Trace.finish(transaction, "finished-empty")
             Runtime.transactions[player] = nil
             return
         end
@@ -374,10 +523,13 @@ function Runtime.update(player)
         for _, action in ipairs(actions) do
             trackedAction(action, transaction)
             local result = pack(Runtime.queueOriginals.add(action))
+            Trace.emit("restore.submit", { transaction=transaction, action=action,
+                accepted=result[1] ~= nil, membership=Trace.queueContains(action) })
             if result[1] == nil then Runtime.abort(player, "restoration-rejected"); break end
         end
     elseif transaction.state == "restoring" and allSettled and queueIsIdle(player) then
         transaction.state = "finished"
+        Trace.finish(transaction, "finished")
         Runtime.transactions[player] = nil
     end
 end
@@ -394,6 +546,8 @@ function Runtime.install()
     end
     installQueueHooks()
     Runtime.installed = true
+    Trace.emit("install", { helper=traceOk and "available" or "fallback",
+        runtime=true, queue=type(ISTimedActionQueue.add) == "function" })
     return true
 end
 

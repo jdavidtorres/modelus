@@ -12,11 +12,8 @@ local batchStates = setmetatable({}, { __mode = "k" })
 local scopes = {}
 local queueInstalled = false
 
-local unpackValues = table.unpack or unpack
-local function pack(...)
-    return { n = select("#", ...), ... }
-end
-
+local Varargs = require "modelus-core/Varargs"
+local pack, unpackValues = Varargs.pack, Varargs.unpack
 local Tables = require "modelus-core/Tables"
 
 local function currentBatch()

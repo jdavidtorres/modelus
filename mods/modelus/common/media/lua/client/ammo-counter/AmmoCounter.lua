@@ -1,15 +1,12 @@
+local CoreDiagnostics = require "modelus-core/Diagnostics"
 -- AmmoCounter.lua
 -- Client-only HUD overlay that displays ammo state near the cursor while aiming a ranged weapon.
 -- Read-only: never mutates game state, never creates, removes, or transfers items.
 -- Hook: Events.OnRenderTick
 -- Scope: client only.
 
-local _LOG_PREFIX = "[Modelus][AmmoCounter]"
-
 local function logDebug(msg)
-    if getDebug and getDebug() then
-        print(_LOG_PREFIX .. " " .. msg)
-    end
+    return CoreDiagnostics.debug("AmmoCounter", msg)
 end
 
 -- ---------------------------------------------------------------------------

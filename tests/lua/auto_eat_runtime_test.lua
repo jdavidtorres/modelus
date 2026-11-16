@@ -53,12 +53,12 @@ end
 
 local function newScenario(options)
     options = options or {}
-    local queued, opened, callback = {}, {}, nil
+    local submitted, opened, callback = {}, {}, nil
     local environment
     environment = {
         AutoEat = {}, AutoEatCans = {},
         require = function(name)
-            assert(name == "auto-eat/AutoEatCans")
+            assert(name == "auto-eat/AutoEatCans" or name == "ISUI/ISInventoryPaneContextMenu")
             return environment.AutoEatCans
         end,
         Events = { OnPlayerUpdate = { Add = function(fn) callback = fn end } },
@@ -68,11 +68,7 @@ local function newScenario(options)
             return false
         end,
         CharacterStat = { HUNGER = "hunger" },
-        ISEatFoodAction = { new = function(_, player, item, portion)
-            local action = { player = player, item = item, portion = portion }
-            queued[#queued + 1] = action
-            return action
-        end },
+        MoodleType = { FOOD_EATEN = "food-eaten" },
         ISTimedActionQueue = {
             add = function() end,
             isPlayerDoingAction = function() return options.busy == true end,
@@ -84,22 +80,45 @@ local function newScenario(options)
                 return options.canResult == true
             end,
         },
-        getDebug = function() return false end,
-        print = function() end,
+        getDebug = function() return options.debug == true end,
+        diagnosticLines = {},
+        print = function(line) environment.diagnosticLines[#environment.diagnosticLines + 1] = line end,
     }
+    if not options.callbackMissing then
+        environment.ISInventoryPaneContextMenu = { eatItem = function(item, portion, playerNum, recipe, percentage)
+            if options.callbackThrows then error("native callback failure") end
+            submitted[#submitted + 1] = { item = item, portion = portion, playerNum = playerNum,
+                recipe = recipe, percentage = percentage }
+        end }
+    end
     setmetatable(environment, { __index = _G })
     local chunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-eat/AutoEat.lua"))
     setfenv(chunk, environment)
     chunk()
 
     local function container(items)
-        return { getItems = function() return list(items) end }
+        local value = { getItems = function()
+            if options.getItemsThrows then error("inventory getItems failure") end
+            return {
+                size = function()
+                    if options.sizeThrows then error("inventory size failure") end
+                    return #items
+                end,
+                get = function(_, index)
+                    if options.getThrows and index == 0 then error("inventory get failure") end
+                    return items[index + 1]
+                end,
+            }
+        end }
+        return value
     end
     local roots = options.items or {}
+    local inventory = container(roots)
     local player = {
         getPlayerNum = function() return options.playerNum or 0 end,
-        getInventory = function() return container(roots) end,
-        getStats = function() return { get = function() return options.hungerLevel or 0.9 end } end,
+        getInventory = function() return inventory end,
+        getStats = function() return { get = function() return options.hungerLevel == nil and 0.9 or options.hungerLevel end } end,
+        getMoodles = function() return { getMoodleLevel = function() return options.fullness or 0 end } end,
         isKnownPoison = function(_, item) return item.poison end,
         isAttacking = function() return options.attacking == true end,
         isStrafing = function() return options.strafing == true end,
@@ -108,10 +127,11 @@ local function newScenario(options)
     local function poll(count)
         for _ = 1, count do callback(player) end
     end
-    return { AutoEat = environment.AutoEat, player = player, queued = queued,
+    return { AutoEat = environment.AutoEat, player = player, queued = submitted, submitted = submitted,
         opened = opened, poll = poll, select = function() return environment.AutoEat.findBestFood(player) end,
         allowed = function(food) return environment.AutoEat.isAllowedFood(food, player) end,
-        score = function(food) return environment.AutoEat.scoreFood(food) end }
+        score = function(food) return environment.AutoEat.scoreFood(food) end,
+        diagnosticLines = environment.diagnosticLines }
 end
 
 local CHIP_TYPES = { "Base.Crisps", "Base.Crisps2", "Base.Crisps3", "Base.Crisps4" }
@@ -132,11 +152,53 @@ local function test_chips_queue_native_portions()
             local scenario = newScenario({ items = { chip }, hungerLevel = boundary[1] })
             scenario.poll(180)
             local action = scenario.queued[1]
-            expect(#scenario.queued == 1 and action.player == scenario.player and action.item == chip,
-                fullType .. " queues exact player and item at " .. boundary[1])
-            expect(action.portion == boundary[2], fullType .. " uses native portion " .. boundary[2])
+            expect(#scenario.queued == 1 and action.item == chip and action.playerNum == 0,
+                fullType .. " submits exact item and player number at " .. boundary[1])
+            expect(action.portion == boundary[2] and action.recipe == nil and action.percentage == nil,
+                fullType .. " forwards native portion and trailing arguments")
             expect(#scenario.opened == 0, fullType .. " does not open a can")
         end
+    end
+end
+
+local function test_native_dispatch_refusals_and_nested_identity()
+    for _, hunger in ipairs({ 0.30, 0.599, 0.60, 1 }) do
+        local food = makeFood("Base.Crisps", { name = "Chips" })
+        local inner = { getItems = function() return list({ food }) end }
+        local bag = makeFood("Base.InnerBag", { isFood = false, container = inner })
+        local outer = { getItems = function() return list({ bag }) end }
+        local backpack = makeFood("Base.Backpack", { isFood = false, container = outer })
+        local scenario = newScenario({ items = { backpack }, hungerLevel = hunger })
+        scenario.poll(180)
+        expect(#scenario.submitted == 1 and scenario.submitted[1].item == food,
+            "nested item is forwarded unchanged at hunger " .. hunger)
+        expect(scenario.submitted[1].portion == (hunger < 0.60 and 0.5 or 1),
+            "nested item retains portion boundary at hunger " .. hunger)
+    end
+    for _, options in ipairs({ { fullness = 3 }, { callbackThrows = true }, { callbackMissing = true } }) do
+        local scenario = newScenario({ items = { makeFood("Base.Crisps", { name = "Chips" }) },
+            canResult = true, fullness = options.fullness, callbackThrows = options.callbackThrows,
+            callbackMissing = options.callbackMissing, debug = options.callbackThrows })
+        scenario.poll(180)
+        expect(#scenario.submitted == 0 and #scenario.opened == 0,
+            "fullness/callback failure refuses submission and canned opening")
+        if options.callbackThrows then
+            expect(#scenario.diagnosticLines > 0
+                and scenario.diagnosticLines[#scenario.diagnosticLines]:find(
+                    "[Modelus][AutoEat] native eat request failed:", 1, true) == 1,
+                "Auto Eat callback failure reaches the captured real Diagnostics sink")
+        end
+    end
+    local direct = newScenario({ fullness = 3 })
+    expect(not direct.AutoEat.queueEatAction(direct.player, makeFood("Base.Crisps"), 1),
+        "dispatch-level fullness guard refuses direct callers")
+end
+
+local function test_native_inventory_read_failures_are_guarded()
+    for _, failure in ipairs({"getItemsThrows", "sizeThrows", "getThrows"}) do
+        local scenario = newScenario({ items = { makeFood("Base.Hotdog") }, [failure] = true })
+        local ok, result = pcall(scenario.select)
+        expect(ok and result == nil, "Auto Eat safely skips native inventory " .. failure)
     end
 end
 
@@ -283,4 +345,6 @@ test_existing_safety_guards_still_apply()
 test_recursion_scores_and_ties()
 test_can_fallback_precedence()
 test_poll_thresholds_and_guards()
+test_native_dispatch_refusals_and_nested_identity()
+test_native_inventory_read_failures_are_guarded()
 return assertions

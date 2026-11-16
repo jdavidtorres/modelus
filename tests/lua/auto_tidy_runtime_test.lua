@@ -37,6 +37,34 @@ queueApi.queues[player] = queue
 queue.character = player
 
 local runtime
+local traceLines = {}
+local diagnosticsChunk = assert(loadfile("mods/modelus/common/media/lua/shared/modelus-core/Diagnostics.lua"))
+local diagnosticsEnv = setmetatable({ print=function(line) traceLines[#traceLines + 1] = line end }, { __index=_G })
+setfenv(diagnosticsChunk, diagnosticsEnv)
+local diagnosticLogger = diagnosticsChunk()
+local traceChunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-tidy/AutoTidyDiagnostics.lua"))
+local traceEnv = setmetatable({ require=function(name)
+    assert(name == "modelus-core/Diagnostics")
+    return diagnosticLogger
+end }, { __index=_G })
+setfenv(traceChunk, traceEnv)
+local trace = traceChunk()
+local emittedEvents = {}
+local originalTraceEmit = trace.emit
+trace.emit = function(event, fields)
+    emittedEvents[#emittedEvents + 1] = { event=event, fields=fields }
+    return originalTraceEmit(event, fields)
+end
+local snapshotAvailable = true
+local originsStub = {
+    snapshotEquipment = function()
+        if not snapshotAvailable then return nil end
+        return { primary=equipped.primary, secondary=equipped.secondary, worn={} }
+    end,
+    captureOrigin = function(_, item, source)
+        return { item=item, itemId=item:getID(), container=source }
+    end,
+}
 local environment = {
     ISTimedActionQueue = queueApi,
     ISInventoryPaneContextMenu = { getContainers = function() return {} end },
@@ -44,14 +72,8 @@ local environment = {
     ModelusAutoTidy = { isEnabled = function() return true end },
     require = function(name)
         if name == "TimedActions/ISTimedActionQueue" then return end
-        if name == "auto-tidy/AutoTidyOrigins" then
-            return {
-                snapshotEquipment = function() return { primary = equipped.primary, secondary = equipped.secondary, worn = {} } end,
-                captureOrigin = function(_, item, source)
-                    return { item = item, itemId = item:getID(), container = source }
-                end,
-            }
-        end
+        if name == "auto-tidy/AutoTidyDiagnostics" then return trace end
+        if name == "auto-tidy/AutoTidyOrigins" then return originsStub end
         if name == "auto-tidy/AutoTidyActions" then return {
             canInstall = function() return true end, buildRestoration = function() return {} end,
         } end
@@ -77,6 +99,57 @@ runtime = source()
 environment.ModelusAutoTidyRuntime = runtime
 expect(runtime.install(), "native hooks install with required API doubles")
 
+local function expectBypass(reason, bypassPlayer, configure, cleanup)
+    trace.emit("operation.entry", { kind="bypass-test", resetStandalone=true })
+    if configure then configure() end
+    local calls = 0
+    local result = runtime.withOperation(bypassPlayer, "bypass-test", nil, nil, function()
+        calls = calls + 1
+        return "native-result"
+    end)
+    expect(result == "native-result" and calls == 1,
+        "bypass " .. reason .. " invokes native callback exactly once")
+    local observed = false
+    for index = #traceLines, 1, -1 do
+        local line = traceLines[index]
+        if line:find("event=operation.bypass", 1, true) then
+            observed = line:find("reason=" .. reason, 1, true) ~= nil
+            break
+        end
+    end
+    expect(observed, "operation.bypass records exact reason " .. reason)
+    if cleanup then cleanup() end
+end
+
+expectBypass("disabled", player, function()
+    environment.ModelusAutoTidy.isEnabled = function() return false end
+end, function()
+    environment.ModelusAutoTidy.isEnabled = function() return true end
+end)
+player.isDead = function() return true end
+expectBypass("dead", player)
+player.isDead = function() return false end
+player.isAsleep = function() return true end
+expectBypass("asleep", player)
+player.isAsleep = function() return false end
+
+runtime.withOperation(player, "existing-transaction-setup", nil, nil, function() end)
+expectBypass("existing-transaction", player)
+runtime.update(player)
+expect(runtime.transactions[player] == nil,
+    "existing-transaction bypass fixture retires without native work")
+
+queue.queue = { { accept=true } }
+expectBypass("queue-busy", player)
+queue.queue = {}
+
+snapshotAvailable = false
+expectBypass("snapshot-unavailable", player)
+snapshotAvailable = true
+expectBypass("nonlocal-or-missing-player", nil)
+local nonlocalPlayer = { getPlayerNum=function() return 1 end }
+expectBypass("nonlocal-or-missing-player", nonlocalPlayer)
+
 local calls = 0
 local nestedSame
 local action = {
@@ -99,6 +172,49 @@ expect(runtime.transactions[player].tracked[action].settled, "authoritative comp
 queue.queue = {}
 runtime.update(player)
 expect(runtime.transactions[player] == nil, "settled idle transaction finalizes")
+local waitingAction = { character=player, accept=true, complete=function() return true end }
+local waitingTransaction
+runtime.withOperation(player, "wait-observation", nil, nil, function()
+    waitingTransaction = runtime.context
+    queueApi.add(waitingAction)
+end)
+runtime.update(player)
+local sawQueuedWait = false
+for _, line in ipairs(traceLines) do
+    if line:find("event=transaction.wait", 1, true)
+            and line:find("reason=queued", 1, true) then
+        sawQueuedWait = true
+    end
+end
+expect(sawQueuedWait, "unsettled queued action produces a correlated transaction.wait record")
+queue.queue = {}
+runtime.abort(player, "wait-observation-cleanup")
+runtime.update(player)
+local traceHasEntry, traceHasTerminal = false, false
+local traceHasTrack, traceHasPerformEntry, traceHasCompleteExit = false, false, false
+for _, line in ipairs(traceLines) do
+    if line:find("event=operation.entry", 1, true) then traceHasEntry = true end
+    if line:find("event=transaction.end", 1, true) then traceHasTerminal = true end
+    if line:find("event=action.track", 1, true) then traceHasTrack = true end
+    if line:find("event=action.enter", 1, true) and line:find("phase=perform", 1, true) then
+        traceHasPerformEntry = true
+    end
+    if line:find("event=action.exit", 1, true) and line:find("phase=complete", 1, true)
+            and line:find("settled=true", 1, true) then traceHasCompleteExit = true end
+end
+for _, record in ipairs(emittedEvents) do
+    local fields = record.fields or {}
+    if record.event == "action.track" then traceHasTrack = true end
+    if record.event == "action.enter" and fields.phase == "perform" then traceHasPerformEntry = true end
+    if record.event == "action.exit" and fields.phase == "complete" and fields.settled == true then
+        traceHasCompleteExit = true
+    end
+end
+expect(traceHasEntry and traceHasTerminal and traceHasTrack and traceHasCompleteExit,
+    "real helper records per-action tracking and settled complete exit: "
+        .. tostring(traceHasEntry) .. "/" .. tostring(traceHasTerminal) .. "/"
+        .. tostring(traceHasTrack) .. "/" .. tostring(traceHasPerformEntry) .. "/"
+        .. tostring(traceHasCompleteExit))
 
 local multiTransaction
 local multiResult = { runtime.withOperation(player, "multi-return", nil, nil, function()
@@ -141,6 +257,7 @@ local trackedResults, trackedContext, trackedTransaction
 local trackedSuccess = {
     character = player, accept = true,
     start = function() trackedContext = runtime.context; return "first", nil, "third" end,
+    perform = function() return "performed", nil, "tail" end,
     complete = function() return "first", nil, "third" end,
 }
 runtime.withOperation(player, "tracked-success", nil, nil, function()
@@ -152,6 +269,10 @@ expect(trackedContext == trackedTransaction and trackedResults[1] == "first"
     and trackedResults[2] == nil and trackedResults[3] == "third"
     and select("#", trackedSuccess:start()) == 3,
     "tracked native callbacks preserve context identity and interior-nil returns")
+local performedResults = { trackedSuccess:perform() }
+expect(performedResults[1] == "performed" and performedResults[2] == nil
+    and performedResults[3] == "tail",
+    "tracked perform callback preserves its original nil-interior return values")
 local completionResults = { trackedSuccess:complete() }
 expect(completionResults[1] == "first" and completionResults[2] == nil
     and completionResults[3] == "third" and select("#", trackedSuccess:complete()) == 3,
@@ -223,6 +344,20 @@ expect(replacementTransaction.origins[openedFood].item == openedFood
     and replacementTransaction.origins[openedFood].itemId == 200
     and replacementTransaction.origins[openedFood].container == openingSource,
     "replacement record updates identity while retaining original destination")
+local arrayOutput = { class = "Food", available = true, getID = function() return 201 end,
+    getContainer = function(self) return self.container end }
+local arrayTransaction = replacementTransaction
+craftAction.logic = { getRecipeData = function() return {
+    getAllConsumedItems = function() return {openingSubject} end,
+    getAllCreatedItems = function() return {arrayOutput} end,
+} end }
+runtime.context = arrayTransaction
+queueApi.add(craftAction)
+craftAction:performRecipe()
+runtime.context = nil
+queue.queue = {}
+expect(arrayTransaction.origins[arrayOutput] == nil,
+    "Auto Tidy Runtime rejects plain-array recipe lists and requires native size/get lists")
 local replacementIdentityRecord = replacementTransaction.origins[openedFood]
 runtime.abort(player, "test-cleanup")
 queue.queue = {}
@@ -315,6 +450,95 @@ expect(failedTransaction.origins[failedTransferItem] == nil,
     "origin is not committed when perform leaves the exact item outside player inventory")
 runtime.update(player)
 
+local function runTransferBoundary(tracing, moveDuringPerform)
+    trace.enabled = tracing
+    queue.queue = {}
+    local function pack(...) return { n=select("#", ...), ... } end
+    local sourceContainer = {}
+    local item = {
+        available=false, container=sourceContainer, getID=function() return 350 end,
+        getContainer=function(self) return self.container end,
+    }
+    local nativeCalls = 0
+    local action = {
+        character=player, item=item, srcContainer=sourceContainer,
+        destContainer=runtimeInventory, accept=true,
+        perform=function(self)
+            nativeCalls = nativeCalls + 1
+            if moveDuringPerform then
+                self.item.available, self.item.container = true, runtimeInventory
+            end
+            return "native-result", nil, "tail"
+        end,
+    }
+    local transaction
+    local returned = pack(runtime.withOperation(player, "transfer-parity", item, nil, function()
+        transaction = runtime.context
+        queueApi.add(action)
+        return action:perform()
+    end))
+    queue.queue = {}
+    runtime.update(player)
+    local snapshot = {
+        nativeCalls=nativeCalls,
+        returnedArity=returned.n,
+        returnedFirst=returned[1],
+        returnedInteriorNil=returned[2] == nil,
+        returnedLast=returned[3],
+        committed=transaction.origins[item] ~= nil,
+        pending=transaction.pendingOrigins[item] ~= nil,
+        itemAtRoot=item.container == runtimeInventory,
+        queueLength=#queue.queue,
+        retired=runtime.transactions[player] == nil,
+        settled=transaction.tracked[action].settled,
+    }
+    return snapshot
+end
+local tracingEnabled = runTransferBoundary(true, true)
+local tracingDisabled = runTransferBoundary(false, true)
+trace.enabled = true
+expect(tracingEnabled.nativeCalls == tracingDisabled.nativeCalls
+    and tracingEnabled.returnedArity == tracingDisabled.returnedArity
+    and tracingEnabled.returnedFirst == tracingDisabled.returnedFirst
+    and tracingEnabled.returnedInteriorNil == tracingDisabled.returnedInteriorNil
+    and tracingEnabled.returnedLast == tracingDisabled.returnedLast
+    and tracingEnabled.committed == tracingDisabled.committed
+    and tracingEnabled.pending == tracingDisabled.pending
+    and tracingEnabled.itemAtRoot == tracingDisabled.itemAtRoot
+    and tracingEnabled.queueLength == tracingDisabled.queueLength
+    and tracingEnabled.retired == tracingDisabled.retired
+    and tracingEnabled.settled == tracingDisabled.settled,
+    "tracing on/off preserves transfer native calls, nil-slot returns and terminal item/queue state")
+local delayedEnabled = runTransferBoundary(true, false)
+local delayedDisabled = runTransferBoundary(false, false)
+trace.enabled = true
+expect(delayedEnabled.nativeCalls == delayedDisabled.nativeCalls
+    and delayedEnabled.committed == delayedDisabled.committed
+    and delayedEnabled.pending == delayedDisabled.pending
+    and delayedEnabled.itemAtRoot == delayedDisabled.itemAtRoot
+    and delayedEnabled.queueLength == delayedDisabled.queueLength
+    and delayedEnabled.retired == delayedDisabled.retired
+    and delayedEnabled.settled == delayedDisabled.settled,
+    "tracing on/off preserves delayed transfer no-commit and transaction state")
+local observedTransferPerform = false
+for _, record in ipairs(emittedEvents) do
+    if record.event == "action.enter" and record.fields
+            and record.fields.phase == "perform" then
+        observedTransferPerform = true
+    end
+end
+expect(observedTransferPerform, "runtime trace emits per-action perform entry for observed transfers")
+
+for _, event in ipairs({ "install", "operation.bypass", "origin.pending", "origin.commit",
+        "restore.build", "transaction.begin", "transaction.close",
+        "transaction.wait" }) do
+    local observed = false
+    for _, line in ipairs(traceLines) do
+        if line:find("event=" .. event, 1, true) then observed = true; break end
+    end
+    expect(observed, "runtime scenarios emit required diagnostic event " .. event)
+end
+
 local menu, originalCalls, scopes = {}, {}, {}
 local names = { "onEjectMagazine", "onInsertMagazine", "onRackGun", "onLoadBulletsIntoFirearm",
     "onUnloadBulletsFromFirearm", "onLoadBulletsInMagazine", "onUnloadBulletsFromMagazine",
@@ -327,6 +551,15 @@ for _, name in ipairs(names) do
         return "first", nil, currentName
     end
 end
+local tailoringCalls = { repairClothing = 0, repairAllClothing = 0 }
+menu.repairClothing = function(...)
+    tailoringCalls.repairClothing = tailoringCalls.repairClothing + 1
+    return "single", nil, "tailoring"
+end
+menu.repairAllClothing = function(...)
+    tailoringCalls.repairAllClothing = tailoringCalls.repairAllClothing + 1
+    return "batch", nil, "tailoring"
+end
 menu.onEatItems = function() end
 local originalEatItems = menu.onEatItems
 local adapterRuntime = {
@@ -336,9 +569,12 @@ local adapterRuntime = {
     end,
 }
 local adapterEnvironment = {
-    require = function() end, ModelusAutoTidyAdapters = {}, ISInventoryPaneContextMenu = menu,
+    require = function(name)
+        if name == "auto-tidy/AutoTidyDiagnostics" then return trace end
+        return nil
+    end, ModelusAutoTidyAdapters = {}, ISInventoryPaneContextMenu = menu,
     ModelusAutoTidyRuntime = adapterRuntime, getSpecificPlayer = function(index) return index == 0 and player or nil end,
-    type = type, ipairs = ipairs, pairs = pairs, unpack = unpack, select = select,
+    type = type, ipairs = ipairs, pairs = pairs, unpack = unpack, select = select, pcall = pcall,
 }
 local adapterChunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-tidy/AutoTidyAdapters.lua"))
 setfenv(adapterChunk, adapterEnvironment)
@@ -370,6 +606,87 @@ end
 expect(scopes[8].recipe == recipe and scopes[9].recipe == recipe and scopes[10].recipe == recipe,
     "food and drink adapters retain opening recipe references")
 expect(menu.onEatItems == originalEatItems, "delegating onEatItems remains unwrapped")
+local manualClothingSource, manualFabricSource, manualThreadSource, manualNeedleSource = {}, {}, {}, {}
+local function manualItem(source)
+    return { getContainer=function() return source end }
+end
+local clothing, part = manualItem(manualClothingSource), "Torso_Upper"
+local fabric, thread, needle, parts = manualItem(manualFabricSource),
+    manualItem(manualThreadSource), manualItem(manualNeedleSource), {}
+local singleValues = packResults(menu.repairClothing(player, clothing, part, fabric, thread, needle))
+expect(singleValues.n == 3 and singleValues[1] == "single" and singleValues[2] == nil
+    and singleValues[3] == "tailoring" and tailoringCalls.repairClothing == 1,
+    "single repair adapter preserves native call count and nil-interior return values")
+expect(scopes[#scopes].kind == "tailoring" and scopes[#scopes].subject == clothing,
+    "single repair is scoped to the exact clothing reference")
+local singleArgs = scopes[#scopes]
+expect(singleArgs.player == player and singleArgs.recipe == nil,
+    "single repair forwards the player and no opening recipe")
+local manualEntry
+for _, line in ipairs(traceLines) do
+    if line:find("event=operation.entry", 1, true)
+            and line:find("kind=manual-single", 1, true)
+            and line:find("part=Torso_Upper", 1, true) then
+        manualEntry = line
+    end
+end
+expect(manualEntry
+    and manualEntry:find("clothingSource=" .. trace.id(manualClothingSource), 1, true)
+    and manualEntry:find("fabricSource=" .. trace.id(manualFabricSource), 1, true)
+    and manualEntry:find("threadSource=" .. trace.id(manualThreadSource), 1, true)
+    and manualEntry:find("needleSource=" .. trace.id(manualNeedleSource), 1, true),
+    "manual adapter traces native part name and source containers for garment and all resources")
+local batchValues = packResults(menu.repairAllClothing(player, clothing, parts, fabric, thread, needle, true))
+expect(batchValues.n == 3 and batchValues[1] == "batch" and batchValues[2] == nil
+    and batchValues[3] == "tailoring" and tailoringCalls.repairAllClothing == 1,
+    "batch repair adapter preserves native call count and return arity")
+expect(scopes[#scopes].kind == "tailoring" and scopes[#scopes].subject == clothing,
+    "batch repair is scoped to the exact clothing reference")
+local missingMenu = {}
+for key, value in pairs(menu) do missingMenu[key] = value end
+missingMenu.repairClothing = nil
+local missingEnvironment = {}
+for key, value in pairs(adapterEnvironment) do missingEnvironment[key] = value end
+missingEnvironment.ISInventoryPaneContextMenu = missingMenu
+missingEnvironment.ModelusAutoTidyAdapters = {}
+local missingChunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-tidy/AutoTidyAdapters.lua"))
+setfenv(missingChunk, missingEnvironment)
+local missingAdapters = missingChunk()
+expect(missingAdapters.canInstall() and missingAdapters.install(adapterRuntime)
+    and missingMenu.repairAllClothing ~= nil,
+    "missing optional single repair callback does not disable required adapters or available batch callback")
+local installedSingle, installedBatch = menu.repairClothing, menu.repairAllClothing
+expect(adapters.install(adapterRuntime) and menu.repairClothing == installedSingle
+    and menu.repairAllClothing == installedBatch,
+    "repeated adapter installation does not double-wrap tailoring callbacks")
+local function verifyAdapterHelperFailure(mode)
+    local testMenu = {}
+    for key, value in pairs(menu) do testMenu[key] = value end
+    local nativeCalls = 0
+    testMenu.repairClothing = function() nativeCalls = nativeCalls + 1; return "native" end
+    local testEnvironment = {}
+    for key, value in pairs(adapterEnvironment) do testEnvironment[key] = value end
+    testEnvironment.ISInventoryPaneContextMenu = testMenu
+    testEnvironment.ModelusAutoTidyAdapters = {}
+    testEnvironment.require = function(name)
+        if name == "ISUI/ISInventoryPaneContextMenu" then return end
+        if name == "auto-tidy/AutoTidyDiagnostics" then
+            if mode == "throw" then error("helper initialization failure") end
+            if mode == "non-table" then return 7 end
+            if mode == "missing-export" then return { emit=function() end } end
+            return nil
+        end
+    end
+    local chunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-tidy/AutoTidyAdapters.lua"))
+    setfenv(chunk, testEnvironment)
+    local loaded = chunk()
+    expect(loaded.install(adapterRuntime), "adapter stays available after helper " .. mode)
+    expect(testMenu.repairClothing(player, {}, {}, {}, {}, {}) == "native" and nativeCalls == 1,
+        "native repair runs once after helper " .. mode)
+end
+for _, mode in ipairs({ "absent", "throw", "non-table", "missing-export" }) do
+    verifyAdapterHelperFailure(mode)
+end
 
 local square = { x = 8, y = 9, z = 0 }
 function square:getX() return self.x end
@@ -419,6 +736,10 @@ local sameSquarePlayer = {
 }
 local originsEnvironment = {
     ModelusAutoTidyOrigins = {}, ISInventoryPaneContextMenu = { getContainers = function() return {} end },
+    require = function(name)
+        if name == "auto-tidy/AutoTidyDiagnostics" then return trace end
+        error("unexpected origin require " .. tostring(name))
+    end,
     type = type, pcall = pcall, pairs = pairs, ipairs = ipairs, math = math,
 }
 local originsChunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-tidy/AutoTidyOrigins.lua"))
@@ -459,6 +780,44 @@ floorInventory.contains = function(_, value) return value == bagItem end
 floorInventory.isRemoveItemAllowed = function() return true end
 expect(origins.canReturn(sameSquarePlayer, { item = bagItem, itemId = 901, container = external }, bagItem),
     "accessible external destination is accepted")
+local falseContainsReads = 0
+originsEnvironment.ISInventoryPaneContextMenu.getContainers = function()
+    return {
+        contains = function() return false end,
+        size = function() return 1 end,
+        get = function(_, index)
+            falseContainsReads = falseContainsReads + 1
+            return index == 0 and external or nil
+        end,
+    }
+end
+expect(not origins.canReturn(sameSquarePlayer,
+    { item = bagItem, itemId = 901, container = external }, bagItem)
+    and falseContainsReads == 0,
+    "successful native contains=false does not fall back to size/get")
+originsEnvironment.ISInventoryPaneContextMenu.getContainers = function()
+    return {
+        contains = function() error("native contains unavailable") end,
+        size = function() return 1 end,
+        get = function(_, index) return index == 0 and external or nil end,
+    }
+end
+expect(origins.canReturn(sameSquarePlayer,
+    { item = bagItem, itemId = 901, container = external }, bagItem),
+    "throwing native contains falls back to the legacy native size/get scan")
+originsEnvironment.ISInventoryPaneContextMenu.getContainers = function()
+    return {
+        contains = function() error("native contains unavailable") end,
+        size = function() return 1 end,
+        get = function() error("raw native get failure") end,
+    }
+end
+local listFailureOk = pcall(origins.canReturn, sameSquarePlayer,
+    { item = bagItem, itemId = 901, container = external }, bagItem)
+expect(not listFailureOk, "Origins propagates raw list traversal exceptions")
+originsEnvironment.ISInventoryPaneContextMenu.getContainers = function()
+    return { contains = function(_, value) return value == external or value == openingSource end }
+end
 local replacementItem = { getID = function() return 200 end,
     getContainer = function() return floorInventory end }
 floorInventory.contains = function(_, value) return value == replacementItem end
@@ -466,8 +825,22 @@ expect(origins.canReturn(sameSquarePlayer, {
     item = replacementItem, itemId = 200, container = external,
 }, replacementItem), "updated replacement identity passes exact-origin return validation")
 external.hasRoomFor = function() return false end
+floorInventory.contains = function(_, value) return value == bagItem end
 expect(not origins.canReturn(sameSquarePlayer, { item = bagItem, itemId = 901, container = external }, bagItem),
     "full destination is rejected")
+local capacityLogged = false
+for _, line in ipairs(traceLines) do
+    if line:find("event=origin.reject", 1, true) and line:find("reason=capacity", 1, true) then
+        capacityLogged = true
+    end
+end
+expect(capacityLogged, "origin rejection records the specific capacity decision")
+floorInventory.contains = function(_, value) return value == replacementItem end
+local alreadyReturned, alreadyReturnedReason = origins.canReturn(sameSquarePlayer, {
+    item = replacementItem, itemId = 200, container = floorInventory,
+}, replacementItem)
+expect(alreadyReturned and alreadyReturnedReason == "already-returned",
+    "diagnostic decision preserves already-returned result signature")
 
 local registered = { update = {}, death = {}, context = {} }
 local function eventList(key)
@@ -493,7 +866,7 @@ local featureEnvironment = {
         OnFillInventoryObjectContextMenu = eventList("context"),
     }, getSpecificPlayer = function(index) return index == 0 and selectedCharacter or nil end,
     getText = function(key) return key end, print = function() end,
-    type = type, tostring = tostring,
+    type = type, tostring = tostring, pcall = pcall,
 }
 local featureChunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-tidy/AutoTidy.lua"))
 setfenv(featureChunk, featureEnvironment)

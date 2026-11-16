@@ -2,6 +2,7 @@ require "auto-loot/AutoLootSources"
 
 ModelusNearbyLootModel = ModelusNearbyLootModel or {}
 local Model = ModelusNearbyLootModel
+local Numbers = require "modelus-core/Numbers"
 local failedSearches = setmetatable({}, { __mode = "k" })
 
 local function call(object, method, ...)
@@ -75,7 +76,7 @@ function Model.collectRows(player)
                 indices[kind] = indices[kind] + 1
                 local itemsOk, items = call(container, "getItems")
                 local sizeOk, size = call(items, "size")
-                if not itemsOk or not sizeOk or type(size) ~= "number" or size < 0 or size % 1 ~= 0 then
+                if not itemsOk or not sizeOk or not Numbers.isNonNegativeInteger(size) then
                     return { rows = {}, available = false }
                 end
                 for index = 0, size - 1 do

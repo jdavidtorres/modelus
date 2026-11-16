@@ -4,12 +4,10 @@
 -- Hook: OnPlayerUpdate event with queue-membership tracking.
 -- Scope: client only.
 
-local _LOG_PREFIX = "[Modelus][AutoReload]"
+local CoreDiagnostics = require "modelus-core/Diagnostics"
 
 local function logDebug(msg)
-    if getDebug and getDebug() then
-        print(_LOG_PREFIX .. " " .. msg)
-    end
+    return CoreDiagnostics.debug("AutoReload", msg)
 end
 
 -- ---------------------------------------------------------------------------

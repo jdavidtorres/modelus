@@ -8,6 +8,16 @@ ModelusAutoTidyActions = ModelusAutoTidyActions or {}
 local Actions = ModelusAutoTidyActions
 local Origins = require "auto-tidy/AutoTidyOrigins"
 local Policy = require "auto-tidy/AutoTidyPolicy"
+local traceOk, Trace = pcall(require, "auto-tidy/AutoTidyDiagnostics")
+local traceNames = { "emit", "id", "item", "action", "begin", "associate", "finish" }
+if traceOk and type(Trace) == "table" then
+    for _, name in ipairs(traceNames) do if type(Trace[name]) ~= "function" then traceOk = false; break end end
+end
+if not traceOk then
+    Trace = { emit=function() end, id=function() return "unknown" end,
+        item=function() return "unknown" end, action=function() return "unknown" end,
+        begin=function() return "unknown" end, associate=function() end, finish=function() end }
+end
 
 function Actions.canInstall()
     return ISEquipWeaponAction and type(ISEquipWeaponAction.new) == "function"
@@ -17,16 +27,10 @@ function Actions.canInstall()
         and ISDropWorldItemAction and type(ISDropWorldItemAction.new) == "function"
 end
 
-local function queueAction(action)
-    if action then
-        action.modelusAutoTidyInternal = true
-        ISTimedActionQueue.add(action)
-    end
-end
-
 function Actions.guardAction(action, transaction, predicate)
     if not action then return nil end
     action.modelusAutoTidyInternal = true
+    Trace.associate(transaction, action)
     local originalStart, originalValid, originalComplete, originalPerform = action.start, action.isValid, action.complete, action.perform
     local originalTransfer, originalCanMerge = action.transferItem, action.canMergeAction
     action.modelusGuardSkipped = false
@@ -34,16 +38,24 @@ function Actions.guardAction(action, transaction, predicate)
         if self.modelusGuardSkipped then return true end
         if predicate and not predicate(self, "valid") then
             self.modelusGuardSkipped = true
+            Trace.emit("restore.guard-skip", { transaction=transaction, action=self, phase="valid",
+                reason="predicate", state=transaction and transaction.state })
             return true
         end
         local valid = not originalValid or originalValid(self, ...)
-        if not valid then self.modelusGuardSkipped = true end
+        if not valid then
+            self.modelusGuardSkipped = true
+            Trace.emit("restore.guard-skip", { transaction=transaction, action=self,
+                phase="valid", reason="native-invalid", state=transaction and transaction.state })
+        end
         return true
     end
     action.start = function(self, ...)
         if self.modelusGuardSkipped then return end
         if (predicate and not predicate(self, "start")) or (originalValid and not originalValid(self)) then
             self.modelusGuardSkipped = true
+            Trace.emit("restore.guard-skip", { transaction=transaction, action=self,
+                phase="start", reason="predicate-or-native-invalid", state=transaction and transaction.state })
             return
         end
         if originalStart then return originalStart(self, ...) end
@@ -53,6 +65,8 @@ function Actions.guardAction(action, transaction, predicate)
             if self.modelusGuardSkipped or (predicate and not predicate(self, "complete"))
                     or (originalValid and not originalValid(self)) then
                 self.modelusGuardSkipped = true
+                Trace.emit("restore.guard-skip", { transaction=transaction, action=self,
+                    phase="complete", reason="predicate-or-native-invalid", state=transaction and transaction.state })
                 return true
             end
             return originalComplete(self, ...)
@@ -69,6 +83,8 @@ function Actions.guardAction(action, transaction, predicate)
             if (predicate and not predicate(self, "transferItem"))
                     or (originalValid and not originalValid(self)) then
                 self.modelusGuardSkipped = true
+                Trace.emit("restore.guard-skip", { transaction=transaction, action=self, item=item,
+                    phase="transferItem", reason="predicate-or-native-invalid", state=transaction and transaction.state })
                 return
             end
             return originalTransfer(self, item, ...)
@@ -122,7 +138,6 @@ local function addGuarded(action, player, transaction, item, record, operation)
     Actions.guardAction(action, transaction, function()
         return eligible(player, transaction, item, record, operation)
     end)
-    queueAction(action)
 end
 
 function Actions.buildRestoration(player, transaction)
@@ -131,6 +146,15 @@ function Actions.buildRestoration(player, transaction)
     local snapshot = transaction.equipment
     local expected = transaction.expectedEquipment or snapshot
     if not snapshot then return result end
+    local hasCommittedOrigin = false
+    for _ in pairs(transaction.origins or {}) do hasCommittedOrigin = true; break end
+    if not hasCommittedOrigin then
+        Trace.emit("restore.exclude", { transaction=transaction, reason="no-committed-origins" })
+    end
+    for item, record in pairs(transaction.pendingOrigins or {}) do
+        Trace.emit("restore.exclude", { transaction=transaction, item=item,
+            source=record and record.container, reason="origin-not-committed" })
+    end
 
     for location, original in pairs(snapshot.worn or {}) do
         local worn = player:getWornItems()
@@ -146,6 +170,9 @@ function Actions.buildRestoration(player, transaction)
                     and wornMatchesExpected(player, transaction, location)
             end)
             result[#result + 1] = action
+        else
+            Trace.emit("restore.exclude", { transaction=transaction, item=original, reason="worn-slot-not-restorable",
+                source=original })
         end
     end
 
@@ -198,14 +225,29 @@ function Actions.buildRestoration(player, transaction)
     end
 
     local disorganized = type(player.hasTrait) == "function" and player:hasTrait(CharacterTrait.DISORGANIZED)
+    Trace.emit("restore.build", { transaction=transaction, reason="trait-check", disorganized=disorganized })
+    if disorganized then
+        for item, record in pairs(transaction.origins or {}) do
+            Trace.emit("restore.exclude", { transaction=transaction, item=item,
+                source=record.container, reason="disorganized-trait", disorganized=true })
+        end
+    end
     if not disorganized then
         for item, record in pairs(transaction.origins or {}) do
             if record.square and item:getContainer() ~= player:getInventory()
                     and Origins.canReturn(player, record, item) then
                 Origins.restoreGeometry(item, record)
             end
-            if item ~= originalPrimary and item ~= originalSecondary and item:getContainer() == player:getInventory() then
-                if record.square then
+            if item == originalPrimary or item == originalSecondary then
+                Trace.emit("restore.exclude", { transaction=transaction, item=item,
+                    source=record.container, reason="originally-held-item" })
+            else
+                local currentContainer = item:getContainer()
+                if currentContainer ~= player:getInventory() then
+                    Trace.emit("restore.exclude", { transaction=transaction, item=item,
+                        source=record.container,
+                        reason=currentContainer == nil and "item-unavailable" or "item-moved" })
+                elseif record.square then
                     local action = ISDropWorldItemAction:new(player, item, record.square, record.x, record.y, record.z,
                         record.rotationZ, false)
                     local originalComplete = action.complete
@@ -218,9 +260,13 @@ function Actions.buildRestoration(player, transaction)
                     addGuarded(action, player, transaction, item, record, "drop")
                     result[#result + 1] = action
                 elseif record.container and record.container ~= player:getInventory() then
-                    local action = ISInventoryTransferUtil.newInventoryTransferAction(player, item, item:getContainer(), record.container)
+                    local action = ISInventoryTransferUtil.newInventoryTransferAction(
+                        player, item, item:getContainer(), record.container)
                     addGuarded(action, player, transaction, item, record, "transfer")
                     result[#result + 1] = action
+                else
+                    Trace.emit("restore.exclude", { transaction=transaction, item=item,
+                        source=record.container, reason="origin-unavailable" })
                 end
             end
         end

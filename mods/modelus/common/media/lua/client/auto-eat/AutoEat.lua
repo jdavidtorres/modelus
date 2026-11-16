@@ -9,12 +9,10 @@
 -- Hook: Events.OnPlayerUpdate (polling), throttled.
 -- Scope: client only.
 
-local _LOG_PREFIX = "[Modelus][AutoEat]"
+local CoreDiagnostics = require "modelus-core/Diagnostics"
 
 local function logDebug(msg)
-    if getDebug and getDebug() then
-        print(_LOG_PREFIX .. " " .. tostring(msg))
-    end
+    return CoreDiagnostics.debug("AutoEat", msg)
 end
 
 -- ---------------------------------------------------------------------------
@@ -24,6 +22,7 @@ end
 AutoEat = AutoEat or {}
 
 require "auto-eat/AutoEatCans"
+require "ISUI/ISInventoryPaneContextMenu"
 
 -- B42 hunger is a normalized stat in [0, 1]. Higher means hungrier.
 AutoEat.HUNGER_THRESHOLD = 0.30
@@ -237,34 +236,13 @@ end
 
 --- Recursively collect all Food instances from `container` into Lua table `out`.
 --- Mirrors the WeightReducer pattern: getItems() + IsInventoryContainer() recurse.
+local Inventory = require "modelus-core/Inventory"
 local function collectFoodItems(container, out)
-    if not container then return end
-    local items
-    local ok = pcall(function() items = container:getItems() end)
-    if not ok or not items then return end
-    local count = 0
-    pcall(function() count = items:size() end)
-    for i = 0, count - 1 do
-        local item
-        pcall(function() item = items:get(i) end)
-        if item then
-            local isFood = false
-            pcall(function() isFood = instanceof(item, "Food") end)
-            if isFood then
-                out[#out + 1] = item
-            end
-            -- Recurse into nested containers (bags inside bags, etc.).
-            local isContainer = false
-            pcall(function() isContainer = item:IsInventoryContainer() end)
-            if isContainer then
-                local nested
-                pcall(function() nested = item:getInventory() end)
-                if nested then
-                    collectFoodItems(nested, out)
-                end
-            end
-        end
-    end
+    Inventory.walkGuarded(container, function(item)
+        local isFood = false
+        pcall(function() isFood = instanceof(item, "Food") end)
+        if isFood then out[#out + 1] = item end
+    end)
 end
 
 --- Find the best prepared food in player inventory (full recursive search).
@@ -302,26 +280,29 @@ end
 --- Queue an eat action for `item`.
 --- Uses a conservative portion (50%) when hunger is below FULL_EAT_THRESHOLD.
 function AutoEat.queueEatAction(player, item, hunger)
+    local fullness
+    local okFullness = pcall(function()
+        fullness = player:getMoodles():getMoodleLevel(MoodleType.FOOD_EATEN)
+    end)
+    if not okFullness or type(fullness) ~= "number" or fullness >= 3 then
+        logDebug("refused native eat request: fullness unavailable or at limit")
+        return false
+    end
+
     local portion = 1  -- full
     if hunger < AutoEat.FULL_EAT_THRESHOLD then
         portion = 0.5  -- conservative partial eat
     end
 
-    local ok, queuedOrErr = pcall(function()
-        if ISEatFoodAction then
-            local action = ISEatFoodAction:new(player, item, portion)
-            ISTimedActionQueue.add(action)
-            logDebug("queued ISEatFoodAction portion=" .. tostring(portion) .. " for " .. tostring(item:getFullType()))
-            return true
-        else
-            logDebug("ISEatFoodAction not available")
-            return false
+    local ok, err = pcall(function()
+        local eatItem = ISInventoryPaneContextMenu and ISInventoryPaneContextMenu.eatItem
+        if type(eatItem) ~= "function" then
+            error("native eatItem callback unavailable")
         end
+        eatItem(item, portion, player:getPlayerNum(), nil, nil)
     end)
-    if not ok then
-        logDebug("queueEatAction: error: " .. tostring(queuedOrErr))
-    end
-    return ok and queuedOrErr == true
+    if not ok then logDebug("native eat request failed: " .. tostring(err)); return false end
+    return true
 end
 
 -- ---------------------------------------------------------------------------
@@ -343,6 +324,15 @@ local function onPlayerUpdate(player)
     local okH = pcall(function() hunger = player:getStats():get(CharacterStat.HUNGER) end)
     if not okH then return end
     if hunger < AutoEat.HUNGER_THRESHOLD then return end
+
+    local fullness
+    local okFullness = pcall(function()
+        fullness = player:getMoodles():getMoodleLevel(MoodleType.FOOD_EATEN)
+    end)
+    if not okFullness or type(fullness) ~= "number" or fullness >= 3 then
+        logDebug("fullness unavailable or at limit — skipping food selection")
+        return
+    end
 
     -- Only act when queue is idle.
     local okQ, busy = pcall(function()
@@ -371,7 +361,16 @@ local function onPlayerUpdate(player)
         return
     end
 
-    logDebug("hunger=" .. tostring(hunger) .. " eating " .. tostring(item:getFullType()))
+    local fullType, itemId, source, inventory
+    pcall(function()
+        fullType = item:getFullType()
+        itemId = item:getID()
+        inventory = player:getInventory()
+        source = item:getContainer() == inventory and "root" or "carried"
+    end)
+    logDebug("selected food type=" .. tostring(fullType) .. " id=" .. tostring(itemId)
+        .. " fraction=" .. tostring(hunger < AutoEat.FULL_EAT_THRESHOLD and 0.5 or 1)
+        .. " source=" .. tostring(source))
     AutoEat.queueEatAction(player, item, hunger)
 end
 

@@ -287,6 +287,10 @@ environment = {
             environment.ModelusTailoringPolicy = policy
             return policy
         end
+        if name == "auto-tidy/AutoTidyRuntime" then
+            if environment.failTidyRuntimeRequire then error("optional runtime unavailable") end
+            return environment.tidyRuntime
+        end
         return nil
     end,
     table = table,
@@ -296,6 +300,11 @@ environment = {
     assert = assert
 }
 setmetatable(environment, { __index = _G })
+environment.tidyRuntime = { installed = false, transactions = {},
+    withOperation = function(_, _, _, _, callback, ...)
+        environment.tidyRuntime.calls = (environment.tidyRuntime.calls or 0) + 1
+        return callback(...)
+    end }
 
 local function reset()
     inventory.items = { bag }
@@ -335,6 +344,7 @@ end
 local moduleChunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-tailoring/AutoTailoring.lua"))
 setfenv(moduleChunk, environment)
 local auto = moduleChunk()
+expect(auto ~= nil, "tailoring loads with an uninstalled optional Tidy runtime")
 local retainedRepairAction
 local otherFeatureSentinel = environment.otherFeature
 
@@ -418,6 +428,15 @@ auto.ticks = auto.POLL_INTERVAL - 1
 auto.onPlayerUpdate(player)
 expect(#queue.queue == 0 and auto.pending == nil,
     "a completed upgrade cannot immediately queue an equivalent replacement")
+local unavailableEnvironment = {}
+for key, value in pairs(environment) do unavailableEnvironment[key] = value end
+unavailableEnvironment.ModelusAutoTailoring = {}
+unavailableEnvironment.failTidyRuntimeRequire = true
+setmetatable(unavailableEnvironment, { __index = _G })
+local unavailableChunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-tailoring/AutoTailoring.lua"))
+setfenv(unavailableChunk, unavailableEnvironment)
+expect(unavailableChunk() ~= nil,
+    "standalone tailoring loads when optional Tidy runtime require fails")
 
 reset()
 local nearBroken, brokenPart = makeClothing({ patch = {
@@ -435,6 +454,28 @@ expect(#auto.buildCandidates(player, targets, resources) == 0,
 nearBroken.condition = 11
 expect(#auto.buildCandidates(player, targets, resources) == 1,
     "patch removal is allowed above the hole-loss bound")
+
+reset()
+local guardedClothing = makeClothing({ hole = true })
+player.worn = { guardedClothing }
+inventory:addItem(guardedClothing)
+bagInventory:addItem(fabric("Base.LeatherStrips", "Leather", 20, 10))
+bagInventory:addItem(thread(2))
+bagInventory:addItem(makeItem("Base.Needle", "Needle"))
+environment.tidyRuntime.installed = true
+environment.tidyRuntime.transactions[player] = { state = "restoring" }
+auto.ticks = auto.POLL_INTERVAL - 1
+auto.onPlayerUpdate(player)
+expect(#queue.queue == 0 and auto.pending == nil,
+    "active Auto Tidy transaction prevents a new automated tailoring job")
+environment.tidyRuntime.transactions[player] = nil
+auto.ticks = auto.POLL_INTERVAL - 1
+local callsBeforeTidyOperation = environment.tidyRuntime.calls or 0
+auto.onPlayerUpdate(player)
+expect(auto.pending ~= nil and (environment.tidyRuntime.calls or 0) == callsBeforeTidyOperation + 1,
+    "installed Auto Tidy encloses the complete automated job dispatch")
+runQueue()
+environment.tidyRuntime.installed = false
 
 reset()
 local unpatched, cleanPart = makeClothing({ hole = false })
@@ -538,6 +579,24 @@ expect(environment.otherFeature == otherFeatureSentinel
 expect(#environment.logs == beforeActionFailure + 1
     and environment.logs[#environment.logs] == "[Modelus][AutoTailoring] [ERROR] unique action stop failure",
     "derived action failure is feature-attributed")
-auto.onGameStart()
+ auto.onGameStart()
+
+reset()
+auto.suspended, auto.pending = false, nil
+local originalGetWornItems = player.getWornItems
+player.getWornItems = function()
+    return { size = function() error("raw worn-list traversal failure", 0) end }
+end
+auto.ticks = auto.POLL_INTERVAL - 1
+local beforeTraversalFailure = #environment.logs
+local traversalOk = pcall(auto.onPlayerUpdate, player)
+player.getWornItems = originalGetWornItems
+expect(player.getWornItems == originalGetWornItems,
+    "Auto Tailoring fixture restores the original worn-list getter after failure injection")
+expect(traversalOk and auto.suspended and auto.pending == nil,
+    "raw Auto Tailoring worn-list failure suspends and clears pending inside update boundary")
+expect(#environment.logs == beforeTraversalFailure + 1
+    and environment.logs[#environment.logs]:find("[Modelus][AutoTailoring] [ERROR] raw worn-list traversal failure", 1, true) == 1,
+    "raw Auto Tailoring traversal failure is logged through Diagnostics")
 
 return assertions

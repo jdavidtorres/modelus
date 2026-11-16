@@ -1,3 +1,4 @@
+local CoreDiagnostics = require "modelus-core/Diagnostics"
 -- AmmoConverter.lua
 -- Trigger: idle player polling
 -- Mantiene munición mínima para el arma equipada convirtiendo munición compatible
@@ -20,10 +21,10 @@ end
 
 local CATALOG = AmmoConverterCatalog_Generated
 if not generatedOk or not CATALOG or not CATALOG.AMMO_TYPES or not CATALOG.PACKAGING then
-    print(_LOG_PREFIX .. " [ERROR] AmmoConverterCatalog.generated.lua not found or invalid.")
+    CoreDiagnostics.writeLine(_LOG_PREFIX .. " [ERROR] AmmoConverterCatalog.generated.lua not found or invalid.")
     CATALOG = { AMMO_TYPES = {}, SCRIPT_TO_FULL_TYPE = {}, PACKAGING = {}, _lookup = {} }
 else
-    print(_LOG_PREFIX .. " generated catalog loaded: " .. tostring(#CATALOG.AMMO_TYPES) .. " ammo types")
+    CoreDiagnostics.writeLine(_LOG_PREFIX .. " generated catalog loaded: " .. tostring(#CATALOG.AMMO_TYPES) .. " ammo types")
 end
 
 local function inventoryKey(fullType)
@@ -195,7 +196,7 @@ local function buildConversionPlan(player, targetAmmo, maxToCreate)
     -- dry-run logs are verbose: only print if DEBUG_AMMO_CONVERTER global is set
     local _dbg = DEBUG_AMMO_CONVERTER == true
     if _dbg then
-        print(_LOG_PREFIX .. " dry-run START target=" .. tostring(targetAmmo) .. " targetBefore=" .. tostring(targetBefore) .. " maxToCreate=" .. tostring(maxToCreate or "all"))
+        CoreDiagnostics.writeLine(_LOG_PREFIX .. " dry-run START target=" .. tostring(targetAmmo) .. " targetBefore=" .. tostring(targetBefore) .. " maxToCreate=" .. tostring(maxToCreate or "all"))
     end
 
     for _, srcType in ipairs(CATALOG.AMMO_TYPES) do
@@ -220,7 +221,7 @@ local function buildConversionPlan(player, targetAmmo, maxToCreate)
             local totalRounds = looseCount + (boxCount * pkg.boxValue) + (cartonCount * pkg.cartonValue)
 
             if _dbg then
-                print(_LOG_PREFIX .. " dry-run source src=" .. srcType .. " target=" .. tostring(targetAmmo) .. " loose=" .. tostring(looseCount) .. "/" .. tostring(availableLoose) .. " boxes=" .. tostring(boxCount) .. "/" .. tostring(availableBoxes) .. " cartons=" .. tostring(cartonCount) .. "/" .. tostring(availableCartons) .. " totalRounds=" .. tostring(totalRounds))
+                CoreDiagnostics.writeLine(_LOG_PREFIX .. " dry-run source src=" .. srcType .. " target=" .. tostring(targetAmmo) .. " loose=" .. tostring(looseCount) .. "/" .. tostring(availableLoose) .. " boxes=" .. tostring(boxCount) .. "/" .. tostring(availableBoxes) .. " cartons=" .. tostring(cartonCount) .. "/" .. tostring(availableCartons) .. " totalRounds=" .. tostring(totalRounds))
             end
 
             if totalRounds > 0 then
@@ -228,7 +229,7 @@ local function buildConversionPlan(player, targetAmmo, maxToCreate)
                 local boxItems, boxErr = collectSource(inventory, pkg.box, boxCount)
                 local cartonItems, cartonErr = collectSource(inventory, pkg.carton, cartonCount)
                 if looseErr or boxErr or cartonErr then
-                    print(_LOG_PREFIX .. " dry-run FAIL src=" .. srcType .. " looseErr=" .. tostring(looseErr) .. " boxErr=" .. tostring(boxErr) .. " cartonErr=" .. tostring(cartonErr))
+                    CoreDiagnostics.writeLine(_LOG_PREFIX .. " dry-run FAIL src=" .. srcType .. " looseErr=" .. tostring(looseErr) .. " boxErr=" .. tostring(boxErr) .. " cartonErr=" .. tostring(cartonErr))
                     return nil
                 end
 
@@ -249,7 +250,7 @@ local function buildConversionPlan(player, targetAmmo, maxToCreate)
     end
 
     if _dbg then
-        print(_LOG_PREFIX .. " dry-run DONE target=" .. tostring(targetAmmo) .. " totalToCreate=" .. tostring(plan.totalToCreate) .. " sourceGroups=" .. tostring(#plan.sources))
+        CoreDiagnostics.writeLine(_LOG_PREFIX .. " dry-run DONE target=" .. tostring(targetAmmo) .. " totalToCreate=" .. tostring(plan.totalToCreate) .. " sourceGroups=" .. tostring(#plan.sources))
     end
     return plan
 end
@@ -287,7 +288,7 @@ function ModelusAmmoConverterAction:isValid()
 end
 
 function ModelusAmmoConverterAction:start()
-    print(_LOG_PREFIX .. " action START target=" .. tostring(self.plan.targetAmmo) .. " totalToCreate=" .. tostring(self.plan.totalToCreate))
+    CoreDiagnostics.writeLine(_LOG_PREFIX .. " action START target=" .. tostring(self.plan.targetAmmo) .. " totalToCreate=" .. tostring(self.plan.totalToCreate))
 end
 
 function ModelusAmmoConverterAction:update()
@@ -305,7 +306,7 @@ function ModelusAmmoConverterAction:perform()
         for _, item in ipairs(source.looseItems) do
             local okRemove, removeErr = removeInventoryItem(item)
             if not okRemove then
-                print(_LOG_PREFIX .. " action FAIL remove loose src=" .. source.srcType .. " err=" .. tostring(removeErr))
+                CoreDiagnostics.writeLine(_LOG_PREFIX .. " action FAIL remove loose src=" .. source.srcType .. " err=" .. tostring(removeErr))
                 ISBaseTimedAction.perform(self)
                 return
             end
@@ -313,7 +314,7 @@ function ModelusAmmoConverterAction:perform()
         for _, item in ipairs(source.boxItems) do
             local okRemove, removeErr = removeInventoryItem(item)
             if not okRemove then
-                print(_LOG_PREFIX .. " action FAIL remove box src=" .. source.srcType .. " err=" .. tostring(removeErr))
+                CoreDiagnostics.writeLine(_LOG_PREFIX .. " action FAIL remove box src=" .. source.srcType .. " err=" .. tostring(removeErr))
                 ISBaseTimedAction.perform(self)
                 return
             end
@@ -321,7 +322,7 @@ function ModelusAmmoConverterAction:perform()
         for _, item in ipairs(source.cartonItems) do
             local okRemove, removeErr = removeInventoryItem(item)
             if not okRemove then
-                print(_LOG_PREFIX .. " action FAIL remove carton src=" .. source.srcType .. " err=" .. tostring(removeErr))
+                CoreDiagnostics.writeLine(_LOG_PREFIX .. " action FAIL remove carton src=" .. source.srcType .. " err=" .. tostring(removeErr))
                 ISBaseTimedAction.perform(self)
                 return
             end
@@ -330,7 +331,7 @@ function ModelusAmmoConverterAction:perform()
 
     local okAdd, addErr = addTargetAmmo(inventory, targetAmmo, self.plan.totalToCreate)
     if not okAdd then
-        print(_LOG_PREFIX .. " action FAIL add target=" .. tostring(targetAmmo) .. " err=" .. tostring(addErr))
+        CoreDiagnostics.writeLine(_LOG_PREFIX .. " action FAIL add target=" .. tostring(targetAmmo) .. " err=" .. tostring(addErr))
         ISBaseTimedAction.perform(self)
         return
     end
@@ -338,7 +339,7 @@ function ModelusAmmoConverterAction:perform()
     local targetAfter = countInventoryType(inventory, targetAmmo)
     local expectedTargetAfter = self.plan.targetBefore + self.plan.totalToCreate
     local ok = targetAfter == expectedTargetAfter
-    print(_LOG_PREFIX .. " action " .. (ok and "OK" or "WARN") .. " target=" .. tostring(targetAmmo) .. " targetBefore=" .. tostring(self.plan.targetBefore) .. " targetAfter=" .. tostring(targetAfter) .. " expectedTargetAfter=" .. tostring(expectedTargetAfter) .. " totalCreated=" .. tostring(self.plan.totalToCreate))
+    CoreDiagnostics.writeLine(_LOG_PREFIX .. " action " .. (ok and "OK" or "WARN") .. " target=" .. tostring(targetAmmo) .. " targetBefore=" .. tostring(self.plan.targetBefore) .. " targetAfter=" .. tostring(targetAfter) .. " expectedTargetAfter=" .. tostring(expectedTargetAfter) .. " totalCreated=" .. tostring(self.plan.totalToCreate))
 
     ISBaseTimedAction.perform(self)
 end
@@ -346,23 +347,23 @@ end
 local function doConvert(player)
     local weaponAmmo = getWeaponAmmoType(player)
     if not weaponAmmo then
-        print(_LOG_PREFIX .. " No ranged weapon equipped")
+        CoreDiagnostics.writeLine(_LOG_PREFIX .. " No ranged weapon equipped")
         return
     end
 
     if not isKnownAmmoType(weaponAmmo) then
-        print(_LOG_PREFIX .. " conversion skipped unknown target=" .. tostring(weaponAmmo))
+        CoreDiagnostics.writeLine(_LOG_PREFIX .. " conversion skipped unknown target=" .. tostring(weaponAmmo))
         return
     end
 
     local plan = buildConversionPlan(player, weaponAmmo)
     if not plan then
-        print(_LOG_PREFIX .. " conversion aborted target=" .. tostring(weaponAmmo) .. " reason=plan-build-failed")
+        CoreDiagnostics.writeLine(_LOG_PREFIX .. " conversion aborted target=" .. tostring(weaponAmmo) .. " reason=plan-build-failed")
         return
     end
 
     if plan.totalToCreate <= 0 then
-        print(_LOG_PREFIX .. " conversion noop target=" .. tostring(weaponAmmo) .. " reason=no-sources")
+        CoreDiagnostics.writeLine(_LOG_PREFIX .. " conversion noop target=" .. tostring(weaponAmmo) .. " reason=no-sources")
         return
     end
 
@@ -397,20 +398,20 @@ local function onPlayerUpdate(player)
     local shortage = TARGET_MIN_ROUNDS - current
     local plan = buildConversionPlan(player, ammoType, shortage)
     if not plan then
-        print(_LOG_PREFIX .. " idle conversion aborted target=" .. tostring(ammoType) .. " reason=plan-build-failed")
+        CoreDiagnostics.writeLine(_LOG_PREFIX .. " idle conversion aborted target=" .. tostring(ammoType) .. " reason=plan-build-failed")
         return
     end
 
     if plan.totalToCreate <= 0 then
         if _lastNoSourceAmmo ~= ammoType then
-            print(_LOG_PREFIX .. " idle conversion noop target=" .. tostring(ammoType) .. " current=" .. tostring(current) .. " targetMin=" .. tostring(TARGET_MIN_ROUNDS) .. " reason=no-sources")
+            CoreDiagnostics.writeLine(_LOG_PREFIX .. " idle conversion noop target=" .. tostring(ammoType) .. " current=" .. tostring(current) .. " targetMin=" .. tostring(TARGET_MIN_ROUNDS) .. " reason=no-sources")
             _lastNoSourceAmmo = ammoType
         end
         return
     end
 
     _lastNoSourceAmmo = nil
-    print(_LOG_PREFIX .. " idle conversion queued target=" .. tostring(ammoType) .. " current=" .. tostring(current) .. " targetMin=" .. tostring(TARGET_MIN_ROUNDS) .. " totalToCreate=" .. tostring(plan.totalToCreate))
+    CoreDiagnostics.writeLine(_LOG_PREFIX .. " idle conversion queued target=" .. tostring(ammoType) .. " current=" .. tostring(current) .. " targetMin=" .. tostring(TARGET_MIN_ROUNDS) .. " totalToCreate=" .. tostring(plan.totalToCreate))
     ISTimedActionQueue.add(ModelusAmmoConverterAction:new(player, plan))
 end
 
@@ -423,4 +424,4 @@ end
 Events.OnPlayerUpdate.Add(onPlayerUpdate)
 Events.OnContainerUpdate.Add(onContainerUpdate)
 
-print(_LOG_PREFIX .. " loaded (idle targetMin=" .. tostring(TARGET_MIN_ROUNDS) .. ")")
+CoreDiagnostics.writeLine(_LOG_PREFIX .. " loaded (idle targetMin=" .. tostring(TARGET_MIN_ROUNDS) .. ")")

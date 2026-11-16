@@ -134,6 +134,7 @@ local sourceEnv = setmetatable({ require = function() end, ISInventoryPage = nat
     isClient = function() return false end, print = function() end }, { __index = _G })
 local sourceChunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-loot/AutoLootSources.lua")); setfenv(sourceChunk, sourceEnv); sourceChunk()
 local selectedItem
+local selectedRows
 local env = setmetatable({ require = function() end, ModelusAutoLootSources = sourceEnv.ModelusAutoLootSources,
     ModelusAutoLootDiagnostics = diagnosticEnv.ModelusAutoLootDiagnostics,
     ModelusAutoLootPolicy = policyEnv.ModelusAutoLootPolicy, Events = events, ISInventoryPage = nativePage,
@@ -141,7 +142,11 @@ local env = setmetatable({ require = function() end, ModelusAutoLootSources = so
     instanceof = function(value, class) return class == "Food" and value.flags.food
         or class == "InventoryContainer" and value.inventory ~= nil
         or class == "InventoryItem" and value.fullType ~= nil end,
-    ModelusItemIdentification = { getSelectedItem = function() return selectedItem end }, print = function() end,
+    getPlayerInventory = function(playerNum)
+        if playerNum ~= 0 then return nil end
+        return { isVisible = function() return true end,
+            inventoryPane = { selected = selectedRows or (selectedItem and { selectedItem } or nil) } }
+    end, print = function() end,
     ISInventoryPaneContextMenu = { getContainers = function() nativeCounters.ui = nativeCounters.ui + 1; error("UI discovery forbidden") end },
     getPlayerLoot = function() nativeCounters.ui = nativeCounters.ui + 1; error("UI discovery forbidden") end,
     getText = function(value) return value end, getSpecificPlayer = function() return player end }, { __index = _G })
@@ -164,6 +169,27 @@ events.OnFillInventoryObjectContextMenu.callback(0, {
 }, { selectedItem })
 expect(contextOption and checked == true and contextOption.label == "ContextMenu_ModelusAutoLootStop Base.Apple",
     "context menu selection state and stop label remain intact")
+local function fillContext(rows)
+    local option
+    events.OnFillInventoryObjectContextMenu.callback(0, {
+        addOption = function(_, label, _, callback)
+            option = { label = label, callback = callback }
+            return option
+        end,
+        setOptionChecked = function() end,
+    }, rows)
+    return option
+end
+selectedRows = { selectedItem, selectedItem }
+expect(fillContext({ selectedItem, selectedItem }) ~= nil,
+    "real ItemSelection and strict context matching accept duplicate references")
+selectedRows = nil
+expect(fillContext({ { malformed = true } }) == nil,
+    "Auto Loot rejects malformed context rows even though selection resolution ignores rowless rows")
+selectedRows = { selectedItem, newItem("Base.Apple") }
+expect(fillContext({ selectedItem, selectedRows[2] }) == nil,
+    "real ItemSelection rejects multiple distinct references")
+selectedRows = nil
 contextOption.callback()
 expect(not auto.isTypeAllowed(player, "Base.Apple"), "context menu callback toggles the exact saved type")
 player.modData.modelusAutoLootAllowlist = "Base.Apple"
@@ -737,7 +763,11 @@ local function isolatedRace(baselineDirectory, options)
         ISInventoryTransferAction = nativeAction, ISTimedActionQueue = queue,
         ModelusAutoLootPolicy = policyEnv.ModelusAutoLootPolicy, ModelusAutoLootSources = sourceEnv.ModelusAutoLootSources,
         ModelusAutoLootDiagnostics = diagnosticEnv.ModelusAutoLootDiagnostics,
-        ModelusItemIdentification = { getSelectedItem = function() end },
+        getPlayerInventory = function(index)
+            if index ~= 0 then return nil end
+            return { isVisible = function() return true end,
+                inventoryPane = { selected = { item } } }
+        end,
         instanceof = function(value, class)
             nativeTrace[#nativeTrace + 1] = "global.instanceof(" .. class .. ")"
             return class == "Food" and false or class == "InventoryContainer" and value.inventory ~= nil

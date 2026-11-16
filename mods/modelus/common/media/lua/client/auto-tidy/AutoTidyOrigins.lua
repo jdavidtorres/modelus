@@ -1,11 +1,32 @@
 ModelusAutoTidyOrigins = ModelusAutoTidyOrigins or {}
 
 local Origins = ModelusAutoTidyOrigins
+local Numbers = require "modelus-core/Numbers"
+local Lists = require "modelus-core/Lists"
+local traceOk, Trace = pcall(require, "auto-tidy/AutoTidyDiagnostics")
+local methods = { "emit", "id", "item", "action", "begin", "associate", "finish" }
+if traceOk and type(Trace) == "table" then
+    for _, name in ipairs(methods) do if type(Trace[name]) ~= "function" then traceOk = false; break end end
+end
+if not traceOk then
+    Trace = { emit=function() end, id=function() return "unknown" end,
+        item=function() return "unknown" end, action=function() return "unknown" end,
+        begin=function() return "unknown" end, associate=function() end, finish=function() end }
+end
 
 local function safeCall(object, method, ...)
-    if not object or type(object[method]) ~= "function" then return nil end
-    local ok, value = pcall(object[method], object, ...)
+    local exists, callback = pcall(function() return object and object[method] end)
+    if not exists then
+        Trace.emit("api.error", { target=object, method=method, error="lookup" })
+        return nil
+    end
+    if type(callback) ~= "function" then
+        Trace.emit("api.unavailable", { target=object, method=method })
+        return nil
+    end
+    local ok, value = pcall(callback, object, ...)
     if ok then return value end
+    Trace.emit("api.error", { target=object, method=method, error=value })
 end
 
 local function listContains(list, value)
@@ -15,13 +36,9 @@ local function listContains(list, value)
         if ok then return result == true end
     end
     if type(list.size) == "function" and type(list.get) == "function" then
-        for index = 0, list:size() - 1 do
-            if list:get(index) == value then return true end
-        end
+        return Lists.contains(list, value)
     elseif type(list) == "table" then
-        for _, candidate in ipairs(list) do
-            if candidate == value then return true end
-        end
+        return Lists.containsArray(list, value)
     end
     return false
 end
@@ -57,7 +74,7 @@ function Origins.captureOrigin(player, item, source)
         local rx, ry, rz = safeCall(item, "getWorldXRotation"), safeCall(item, "getWorldYRotation"), safeCall(item, "getWorldZRotation")
         local values = { x, y, z, rx, ry, rz }
         for _, value in ipairs(values) do
-            if type(value) ~= "number" or value ~= value or value == math.huge or value == -math.huge then return nil end
+            if not Numbers.isFinite(value) then return nil end
         end
         record.square, record.x, record.y, record.z = square, x, y, z
         record.rotationX, record.rotationY, record.rotationZ = rx, ry, rz
@@ -68,18 +85,26 @@ end
 local function accessibleContainer(player, destination, item)
     local seen, current = {}, destination
     while current do
-        if seen[current] then return false end
+        if seen[current] then return false, "container-cycle" end
         seen[current] = true
         local parent = safeCall(current, "getParent")
-        if parent == player then return current == safeCall(player, "getInventory") end
+        if parent == player then
+            if current == safeCall(player, "getInventory") then return true end
+            return false, "root-container-mismatch"
+        end
         local containingItem = safeCall(current, "getContainingItem")
-        if not containingItem then return listContains(ISInventoryPaneContextMenu.getContainers(player), current) end
-        if containingItem == item or safeCall(containingItem, "getInventory") ~= current then return false end
+        if not containingItem then
+            if listContains(ISInventoryPaneContextMenu.getContainers(player), current) then return true end
+            return false, "container-not-accessible"
+        end
+        if containingItem == item then return false, "inaccessible-containing-item" end
+        if safeCall(containingItem, "getInventory") ~= current then return false, "container-replaced" end
         local parentContainer = safeCall(containingItem, "getContainer")
-        if not parentContainer or safeCall(parentContainer, "contains", containingItem) ~= true then return false end
+        if not parentContainer then return false, "parent-container-missing" end
+        if safeCall(parentContainer, "contains", containingItem) ~= true then return false, "parent-item-missing" end
         current = parentContainer
     end
-    return false
+    return false, "container-chain-ended"
 end
 
 local function nearSquare(player, square)
@@ -93,38 +118,55 @@ local function nearSquare(player, square)
 end
 
 function Origins.canReturn(player, record, item)
-    if not player or not record or not item or item ~= record.item then return false end
-    if record.itemId ~= nil and safeCall(item, "getID") ~= record.itemId then return false end
+    local function reject(reason)
+        Trace.emit("origin.reject", { record=record, item=item, reason=reason })
+        return false
+    end
+    if not player or not record or not item or item ~= record.item then return reject("wrong-item-reference") end
+    if record.itemId ~= nil and safeCall(item, "getID") ~= record.itemId then return reject("wrong-item-id") end
     local current = safeCall(item, "getContainer")
     if current == record.container then
         if record.square then
             local worldItem = safeCall(item, "getWorldItem")
             local cell = safeCall(player, "getCell")
-            if not worldItem or safeCall(worldItem, "getSquare") ~= record.square or not cell
-                    or safeCall(cell, "getGridSquare", record.square:getX(), record.square:getY(), record.square:getZ()) ~= record.square
-                    or not nearSquare(player, record.square) then return false end
+            if not worldItem then return reject("world-item-unavailable") end
+            if safeCall(worldItem, "getSquare") ~= record.square then return reject("world-square-replaced") end
+            if not cell then return reject("cell-unavailable") end
+            if safeCall(cell, "getGridSquare", record.square:getX(), record.square:getY(), record.square:getZ()) ~= record.square then
+                return reject("world-square-missing")
+            end
+            if not nearSquare(player, record.square) then return reject("world-square-inaccessible") end
         end
-        return safeCall(current, "contains", item) == true, "already-returned"
+        local contained = safeCall(current, "contains", item) == true
+        if not contained then
+            Trace.emit("origin.reject", { record=record, item=item, reason="not-in-origin-container" })
+        end
+        return contained, "already-returned"
     end
     local inventory = safeCall(player, "getInventory")
-    if current ~= inventory or safeCall(inventory, "contains", item) ~= true then return false end
+    if current ~= inventory then return reject("not-in-root-inventory") end
+    if safeCall(inventory, "contains", item) ~= true then return reject("not-in-root-inventory") end
     local destination = record.container
-    if not destination then return false end
+    if not destination then return reject("origin-unavailable") end
     if record.square then
         local cell = safeCall(player, "getCell")
-        if not cell or safeCall(cell, "getGridSquare", record.square:getX(), record.square:getY(), record.square:getZ()) ~= record.square
-                or not nearSquare(player, record.square) then return false end
-        if safeCall(inventory, "isRemoveItemAllowed", item) ~= true
-                or safeCall(destination, "isItemAllowed", item) ~= true then return false end
-        if safeCall(destination, "hasRoomFor", player, item) == false
-                or safeCall(destination, "isItemAllowed", item) == false then return false end
+        if not cell then return reject("cell-unavailable") end
+        if safeCall(cell, "getGridSquare", record.square:getX(), record.square:getY(), record.square:getZ()) ~= record.square then
+            return reject("world-square-missing")
+        end
+        if not nearSquare(player, record.square) then return reject("world-square-inaccessible") end
+        if safeCall(inventory, "isRemoveItemAllowed", item) ~= true then return reject("removal-permission") end
+        if safeCall(destination, "isItemAllowed", item) ~= true then return reject("item-acceptance") end
+        if safeCall(destination, "hasRoomFor", player, item) == false then return reject("capacity") end
+        if safeCall(destination, "isItemAllowed", item) == false then return reject("item-acceptance") end
         return true
     end
-    if safeCall(destination, "isExistYet") ~= true then return false end
-    if not accessibleContainer(player, destination, item) then return false end
-    if safeCall(destination, "hasRoomFor", player, item) ~= true
-            or safeCall(destination, "isItemAllowed", item) ~= true
-            or safeCall(current, "isRemoveItemAllowed", item) ~= true then return false end
+    if safeCall(destination, "isExistYet") ~= true then return reject("origin-does-not-exist") end
+    local accessible, inaccessibleReason = accessibleContainer(player, destination, item)
+    if not accessible then return reject(inaccessibleReason or "origin-inaccessible") end
+    if safeCall(destination, "hasRoomFor", player, item) ~= true then return reject("capacity") end
+    if safeCall(destination, "isItemAllowed", item) ~= true then return reject("item-acceptance") end
+    if safeCall(current, "isRemoveItemAllowed", item) ~= true then return reject("removal-permission") end
     return true
 end
 

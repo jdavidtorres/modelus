@@ -1,3 +1,4 @@
+local CoreDiagnostics = require "modelus-core/Diagnostics"
 -- AmmoLootDrop.lua
 -- Injects loose ammo rounds into zombie loot tables so killed zombies have a
 -- small chance to drop common ammunition types.
@@ -7,11 +8,8 @@
 require 'Items/SuburbsDistributions'
 
 local _LOG_PREFIX = "[Modelus][AmmoLootDrop]"
-
 local function logDebug(msg)
-    if getDebug and getDebug() then
-        print(_LOG_PREFIX .. " " .. msg)
-    end
+    return CoreDiagnostics.debug("AmmoLootDrop", msg)
 end
 
 -- ---------------------------------------------------------------------------
@@ -53,17 +51,17 @@ function AmmoLootDrop.apply()
     end
 
     if not SuburbsDistributions["all"] then
-        print(_LOG_PREFIX .. " SuburbsDistributions[\"all\"] is nil — skipping injection")
+        CoreDiagnostics.writeLine(_LOG_PREFIX .. " SuburbsDistributions[\"all\"] is nil — skipping injection")
         return
     end
 
     if not SuburbsDistributions["all"]["inventorymale"] then
-        print(_LOG_PREFIX .. " inventorymale table missing — skipping injection")
+        CoreDiagnostics.writeLine(_LOG_PREFIX .. " inventorymale table missing — skipping injection")
         return
     end
 
     if not SuburbsDistributions["all"]["inventoryfemale"] then
-        print(_LOG_PREFIX .. " inventoryfemale table missing — skipping injection")
+        CoreDiagnostics.writeLine(_LOG_PREFIX .. " inventoryfemale table missing — skipping injection")
         return
     end
 
@@ -76,7 +74,7 @@ function AmmoLootDrop.apply()
     end
 
     if not ItemPickerJava then
-        print(_LOG_PREFIX .. " ItemPickerJava is nil — distributions injected but Parse() skipped")
+        CoreDiagnostics.writeLine(_LOG_PREFIX .. " ItemPickerJava is nil — distributions injected but Parse() skipped")
     else
         ItemPickerJava.Parse()
         logDebug("ItemPickerJava.Parse() called")

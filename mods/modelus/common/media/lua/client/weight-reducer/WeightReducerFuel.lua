@@ -1,9 +1,6 @@
 WeightReducerFuel = WeightReducerFuel or {}
-local unpackValues = unpack or table.unpack
-
-local function pack(...)
-    return { n = select("#", ...), ... }
-end
+local Varargs = require "modelus-core/Varargs"
+local pack, unpackValues = Varargs.pack, Varargs.unpack
 
 function WeightReducerFuel.install(reducer)
     if WeightReducerFuel._installed then return true end

@@ -1,3 +1,4 @@
+local CoreDiagnostics = require "modelus-core/Diagnostics"
 -- FreeHotwiring.lua
 -- Temporarily grants the Burglar trait while the player is seated as driver in
 -- a valid vehicle, so the vanilla hotwire radial option becomes available for
@@ -5,12 +6,8 @@
 -- Hook: additive patch on ISVehicleMenu.showRadialMenu + cleanup events.
 -- Scope: client only.
 
-local _LOG_PREFIX = "[Modelus][FreeHotwiring]"
-
 local function logDebug(msg)
-    if getDebug and getDebug() then
-        print(_LOG_PREFIX .. " " .. msg)
-    end
+    return CoreDiagnostics.debug("FreeHotwiring", msg)
 end
 
 FreeHotwiring = FreeHotwiring or {}

@@ -3,6 +3,7 @@ require "dual-back/DualBackPolicy"
 ModelusDualBackModels = ModelusDualBackModels or {}
 local Models = ModelusDualBackModels
 local Policy = ModelusDualBackPolicy
+local CoreDiagnostics = require "modelus-core/Diagnostics"
 
 local function copyAnchor(modelScript, sourceId, targetId)
     local source = modelScript:getAttachmentById(sourceId)
@@ -24,7 +25,7 @@ function Models.register()
     for _, bodyName in ipairs({ "Base.MaleBody", "Base.FemaleBody" }) do
         local modelScript = getScriptManager():getModelScript(bodyName)
         if not modelScript then
-            print("[Modelus] dual-back: missing model script " .. bodyName)
+            CoreDiagnostics.writeLine("[Modelus] dual-back: missing model script " .. bodyName)
             return false
         end
         scripts[#scripts + 1] = modelScript
@@ -32,7 +33,7 @@ function Models.register()
             local sources = Policy.SOURCE_ANCHORS[attachmentType]
             for _, variant in ipairs({ "normal", "bag" }) do
                 if not modelScript:getAttachmentById(sources[variant]) then
-                    print("[Modelus] dual-back: missing source attachment " .. sources[variant]
+                    CoreDiagnostics.writeLine("[Modelus] dual-back: missing source attachment " .. sources[variant]
                         .. " on " .. bodyName)
                     return false
                 end
@@ -53,7 +54,7 @@ function Models.register()
                     seenTargets[targetId] = true
                     local created, err = copyAnchor(modelScript, sources[variant], targetId)
                     if created == nil then
-                        print("[Modelus] dual-back: " .. tostring(err) .. " on " .. bodyName)
+                        CoreDiagnostics.writeLine("[Modelus] dual-back: " .. tostring(err) .. " on " .. bodyName)
                         return false
                     end
                     added = added or created

@@ -10,6 +10,7 @@ events.OnGameStart = { Add = function(callback) events.OnGameStart.callback = ca
 local queueBusy = false
 local queued = {}
 local transferred = {}
+local diagnosticLines = {}
 local mainInventory
 
 local base = {}
@@ -98,7 +99,7 @@ environment = {
         if className == "Food" then return false end
         return false
     end,
-    print = function() end,
+    print = function(line) diagnosticLines[#diagnosticLines + 1] = line end,
     require = function(name)
         if name == "auto-consolidate/ConsolidationPolicy" then
             local policyEnvironment = { math = math, tostring = tostring, type = type }
@@ -146,5 +147,23 @@ expect(action:isValid(), "started action remains valid at empty/full endpoints")
 action:stop()
 expect(auto.pending == nil and action.parentStopped, "cancel clears pending state via vanilla stop")
 expect(donor.quantity == 0 and target.quantity == 1, "cancel does not restore content")
+
+auto.suspended = false
+auto.pending = nil
+queueBusy = false
+mainInventory = { getItems = function() error("deliberate traversal failure") end }
+auto.ticks = auto.POLL_INTERVAL - 1
+auto.onPlayerUpdate(player)
+expect(auto.suspended and auto.pending == nil,
+    "Auto Consolidate suspends and clears pending state after traversal failure")
+expect(#diagnosticLines == 1
+    and diagnosticLines[1]:find("[Modelus] auto-consolidate suspended after error:", 1, true) == 1,
+    "Auto Consolidate emits its real failure line through Diagnostics")
+auto.suspended = false
+auto.pending = { player = player, donor = donor, target = target, phase = "transferring" }
+player.getInventory = function() error("deliberate pending update failure") end
+auto.onPlayerUpdate(player)
+expect(auto.suspended and auto.pending == nil,
+    "Auto Consolidate clears an existing pending operation after a caught update failure")
 
 return assertions

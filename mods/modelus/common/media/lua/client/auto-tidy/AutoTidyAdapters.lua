@@ -2,6 +2,15 @@ require "ISUI/ISInventoryPaneContextMenu"
 
 ModelusAutoTidyAdapters = ModelusAutoTidyAdapters or {}
 local Adapters = ModelusAutoTidyAdapters
+local traceOk, Trace = pcall(require, "auto-tidy/AutoTidyDiagnostics")
+if not traceOk or type(Trace) ~= "table" or type(Trace.emit) ~= "function"
+        or type(Trace.id) ~= "function" or type(Trace.item) ~= "function"
+        or type(Trace.action) ~= "function" or type(Trace.begin) ~= "function"
+        or type(Trace.associate) ~= "function" or type(Trace.finish) ~= "function" then
+    Trace = { emit=function() end, id=function() return "unknown" end,
+        item=function() return "unknown" end, action=function() return "unknown" end,
+        begin=function() return "unknown" end, associate=function() end, finish=function() end }
+end
 
 local function bind(name, wrap)
     local original = ISInventoryPaneContextMenu[name]
@@ -77,6 +86,23 @@ function Adapters.install(runtime)
         return function(weapon, part, player)
             return ModelusAutoTidyRuntime.withOperation(player, "firearm", weapon, nil,
                 original, weapon, part, player)
+        end
+    end)
+    bind("repairClothing", function(original)
+        return function(player, clothing, part, fabric, thread, needle)
+            Trace.emit("operation.entry", { kind="manual-single", player=player, target=clothing,
+                clothing=clothing, part=part, fabric=fabric, thread=thread, needle=needle })
+            return ModelusAutoTidyRuntime.withOperation(player, "tailoring", clothing, nil,
+                original, player, clothing, part, fabric, thread, needle)
+        end
+    end)
+    bind("repairAllClothing", function(original)
+        return function(player, clothing, parts, fabric, thread, needle, onlyHoles)
+            Trace.emit("operation.entry", { kind="manual-all", player=player, target=clothing,
+                clothing=clothing, parts=parts, fabric=fabric, thread=thread, needle=needle,
+                onlyHoles=onlyHoles })
+            return ModelusAutoTidyRuntime.withOperation(player, "tailoring", clothing, nil,
+                original, player, clothing, parts, fabric, thread, needle, onlyHoles)
         end
     end)
     Adapters.installed = true

@@ -1,9 +1,10 @@
 ModelusConsolidationPolicy = ModelusConsolidationPolicy or {}
 
 local Policy = ModelusConsolidationPolicy
+local Numbers = require "modelus-core/Numbers"
 
 local function isFinite(value)
-    return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+    return Numbers.isFinite(value)
 end
 
 function Policy.isPartial(quantity)

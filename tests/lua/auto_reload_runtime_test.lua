@@ -14,6 +14,7 @@ local function newScenario(options)
     local deferStart = options.deferStart == true
     local nativeRackMode = options.nativeRackMode or "success"
     local ammoLookup = {}
+    local diagnosticLines = {}
     local environment
 
     local function contains(action)
@@ -155,7 +156,8 @@ local function newScenario(options)
         instanceof = function(value, name)
             return name == "HandWeapon" and value ~= nil and value.handWeapon == true
         end,
-        getDebug = function() return false end, print = function() end,
+        getDebug = function() return options.debug == true end,
+        print = function(line) diagnosticLines[#diagnosticLines + 1] = line end,
         ipairs = ipairs, pairs = pairs, type = type, tostring = tostring, tonumber = tonumber,
         string = string, table = table, math = math, pcall = pcall, assert = assert,
         setmetatable = setmetatable, rawset = rawset, select = select
@@ -172,6 +174,7 @@ local function newScenario(options)
         reload = reload,
         native = native,
         ammoLookup = ammoLookup,
+        diagnosticLines = diagnosticLines,
         makeGun = makeGun,
         makePlayer = makePlayer,
         contains = contains,
@@ -188,6 +191,16 @@ local function newScenario(options)
     }
     return scenario
 end
+
+local debugScenario = newScenario({debug=true})
+local brokenAmmoType = {getItemKey=function() error("deliberate ammo key failure") end}
+local debugGun = debugScenario.makeGun({ammoType=brokenAmmoType})
+local debugPlayer = debugScenario.makePlayer(debugGun)
+debugScenario.tick(debugPlayer)
+expect(#debugScenario.queue.queue == 0 and #debugScenario.diagnosticLines == 1
+    and debugScenario.diagnosticLines[1]:find(
+        "[Modelus][AutoReload] getAmmoItem: could not resolve ammo key from ", 1, true) == 1,
+    "Auto Reload's enabled debug failure reaches the real Diagnostics sink with its exact prefix")
 
 local s = newScenario()
 local gun = s.makeGun({ jammed = true, ammo = 8 })

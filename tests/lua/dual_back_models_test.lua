@@ -25,11 +25,12 @@ local function attachment(id, bone, x, y, z, rx, ry, rz, scale)
 end
 
 local scripts = {}
+local diagnosticLines = {}
 local env = {
     require = function() end,
     ModelAttachment = { new = function(id) return attachment(id, nil, 0, 0, 0, 0, 0, 0) end },
     getScriptManager = function() return { getModelScript = function(_, name) return scripts[name] end } end,
-    print = function() end,
+    print = function(line) diagnosticLines[#diagnosticLines + 1] = line end,
     ipairs = ipairs, pairs = pairs, type = type, tostring = tostring
 }
 setmetatable(env, { __index = _G })
@@ -122,6 +123,9 @@ scripts["Base.FemaleBody"] = missing
 local countBefore = 0
 for _ in pairs(male.attachments) do countBefore = countBefore + 1 end
 expect(not models.register(), "missing source refuses registration")
+expect(#diagnosticLines > 0
+    and diagnosticLines[#diagnosticLines]:find("[Modelus] dual-back:", 1, true) == 1,
+    "missing attachment warning reaches the real Diagnostics sink with its existing prefix")
 local countAfter = 0
 for _ in pairs(male.attachments) do countAfter = countAfter + 1 end
 expect(countBefore == countAfter, "missing source does not partially mutate another body")

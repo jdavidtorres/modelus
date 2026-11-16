@@ -1,4 +1,5 @@
 local Diagnostics = require "modelus-core/Diagnostics"
+local Varargs = require "modelus-core/Varargs"
 
 WeightReducer = {}
 WeightReducer.MULTIPLIER = 0.01
@@ -36,8 +37,7 @@ if #WeightReducer.ITEMS == 0 then report("ERROR", "Empty or missing catalog; no 
 local function safeCall(object, method, ...)
     if not object then return false, nil end
     local args = {...}
-    local unpackValues = unpack or table.unpack
-    return pcall(function() return object[method](object, unpackValues(args)) end)
+    return pcall(function() return object[method](object, Varargs.unpack(args)) end)
 end
 
 local function readWeights(item)

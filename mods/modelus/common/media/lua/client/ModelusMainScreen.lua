@@ -1,3 +1,4 @@
+local CoreDiagnostics = require "modelus-core/Diagnostics"
 local MainScreenPatch = {}
 
 -- Save the original render method
@@ -14,7 +15,7 @@ MainScreen.render = function(self)
     local font = UIFont.Medium
 
     -- The text we want to draw
-    local versionText = "Modelus v0.14.0"
+    local versionText = "Modelus v0.15.4"
 
     -- Get dimensions
     local textHeight = textManager:getFontFromEnum(font):getLineHeight()
@@ -34,4 +35,4 @@ MainScreen.render = function(self)
     self:drawTextRight(versionText, x + textWidth, y, 0.4, 0.8, 1.0, 1.0, font)
 end
 
-print("[Modelus] MainScreen monkey patched to show Modelus version.")
+CoreDiagnostics.writeLine("[Modelus] MainScreen monkey patched to show Modelus version.")

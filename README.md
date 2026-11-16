@@ -42,18 +42,28 @@ pwsh ./deploy.ps1 -ValidateOnly
 
 ### Internal Lua core
 
-The internal `modelus-core` modules are loaded explicitly by the migrated pilots:
+The shared Lua core is an internal library, not a separate mod. Check it before implementing a common mechanism; feature policy, recovery, persistence, event lifecycle, and native action decisions remain with the owning feature.
 
 ```lua
-local Tables = require "modelus-core/Tables"
 local Diagnostics = require "modelus-core/Diagnostics"
+local Inventory = require "modelus-core/Inventory"
 
-if Tables.hasEntries(records) then
-    Diagnostics.log("NearbyLoot", "INFO", "Records are available")
-end
+Inventory.walkGuarded(container, function(item, depth)
+    -- Keep feature-specific eligibility and effects here.
+end)
 ```
 
-`Tables.hasEntries(values)` returns true when a table has any key, including sparse keys and false-valued entries; non-table inputs are programmer errors. `Diagnostics.log(component, level, message)` accepts a nonempty alphanumeric/underscore/hyphen component and `INFO`, `WARN`, or `ERROR`, emits one sanitized line of at most 1024 bytes, and returns true only when the print sink completes. Invalid labels or sink/conversion failures return false. Use `Core` only for core-owned reports; feature failures retain feature attribution. Diagnostics are contextual output, not root-cause classification, and do not guarantee stack traces. Recovery, suspension, and deduplication remain feature-owned. This is an internal library, not an independently installable mod; only Nearby transfers, Weight Reducer, and Auto Tailoring are migrated in this slice. No global catch-all is installed.
+The seven explicit modules and their current consumers are:
+
+- `modelus-core/Tables`: `Tables.hasEntries(values)` detects any table key, including sparse keys and false-valued entries; non-tables are programmer errors. Used by Nearby Loot.
+- `modelus-core/Diagnostics`: `Diagnostics.log(component, level, message)` retains validated INFO/WARN/ERROR reports, sanitization, and a 1024-byte line limit. `Diagnostics.writeLine(message, maxBytes)` emits one sanitized, bounded raw line (1024 bytes by default; explicit limits are 1–2048). `Diagnostics.debug(component, message)` prints `[Modelus][<component>] ...` only when the protected `getDebug()` gate is truthy; disabled or failing gates do not stringify the message. All migrated runtime log sinks use this module. Sink/gate failures return false and do not own feature recovery, suspension, or deduplication. Auto Loot keeps its 2048-byte report budget; the Auto Tidy recorder retains its separate schema, limits, and fallback behavior.
+- `modelus-core/Varargs`: `Varargs.pack(...)` stores exact tuple length in `n`; `Varargs.unpack(values, first, last)` preserves explicit nils and supports slices. Used by Auto Loot Sources, Auto Tidy Runtime, Nearby transfer/pane/page wrappers, Weight Reducer Fuel, and Weight Reducer. Weight Reducer's historical untagged argument table intentionally retains its existing length semantics.
+- `modelus-core/Numbers`: `Numbers.isFinite(value)` and `Numbers.isNonNegativeInteger(value)` validate without coercion. Used by Auto Drink, Clothing Comfort, Consolidation and Tailoring policies, Auto Loot Sources, Nearby Loot Model, and Auto Tidy Origins. Feature thresholds, ranges, and safety decisions remain local.
+- `modelus-core/Lists`: `Lists.values(list)` copies native `size/get` lists or Lua arrays; `Lists.containsArray`, `Lists.contains`, and `Lists.appendUnique` provide equality-based primitives. Used by Change Bandage, Auto Tidy Runtime/Origins, and Item Selection. Each consumer keeps its original capability guards, dispatch preference, and error behavior.
+- `modelus-core/ItemSelection`: `ItemSelection.getSelectedItem()` resolves exactly one distinct selected reference from the player-zero inventory UI; `ItemSelection.getEquippedItem()` returns the primary-hand item only. Auto Loot uses it, while the old Item Identification path/global remains a compatibility adapter.
+- `modelus-core/Inventory`: `walkGuarded(container, onItem)` performs native-order, per-read-protected method-based traversal without deduplication; `walkDistinct(container, onItem, order)` deduplicates identities and supports `"pre"` or `"post"` visitation. Auto Eat/Drink use guarded traversal; Auto Consolidate uses post-order and Auto Tailoring pre-order. Their candidate filters, resource rules, and recovery behavior remain feature-owned.
+
+All modules live under `mods/modelus/common/media/lua/shared/modelus-core/` and return local tables; they add no event registrations, saved state, global service locator, or global API polyfills. The restricted-host tests and optional installed-source fixtures exercise Lua contracts with doubles; they do not certify Kahlua bindings or replace an authorized in-game single-player validation. Deployment and live acceptance remain separate approval gates.
 
 The core suite exercises the production modules in restricted Lua environments; it does not certify all Kahlua bindings. Run the documented single-player B42 checks in-game before claiming runtime compatibility.
 
@@ -79,6 +89,14 @@ To require the vanilla integration suite rather than allowing it to skip:
 ```bash
 MODELUS_VANILLA_LUA_DIR="/path/to/ProjectZomboid/media/lua" lua tests/lua/run.lua
 ```
+
+## Change bandage
+
+On an injured, stitched, or splinted part that is already bandaged, choose **Change bandage** from its health context menu and select a native-eligible material type. Materials are discovered from the game's reachable inventory and loot containers, including one nested-container level; native item names and icons are retained. The selected type is prepared, the existing dressing is removed, and the replacement is applied through native timed actions. Native handling determines the old dressing output.
+
+Dirty or infected materials are not silently filtered when the game permits them. A healed bandaged part does not offer the action. This is not an atomic swap: interruption after removal can leave the wound uncovered.
+
+Run the installed-source checks with `MODELUS_VANILLA_LUA_DIR` set as above. They execute installed native Lua bodies with engine doubles; they are not live-game observations. Live mouse/joypad menus, carried/loot sources, replacement effects, and interruption behavior still require in-game verification.
 
 ## Auto Loot
 
@@ -110,8 +128,22 @@ Auto Reload reloads an empty primary-hand firearm when reserve ammunition is ava
 
 ## Auto Tidy
 
-Auto Tidy is enabled by default per character and can be toggled from an inventory context menu. It scopes restoration to supported inventory-context firearm operations (magazine and ammunition handling, racking, and weapon-part attach/detach) and eating, opening food for eating, and drinking. It restores affected hand and worn equipment, and returns surviving borrowed items only when the original container or floor location remains accessible. Native return actions remain enabled and take precedence. The Disorganized trait suppresses borrowed-item returns; interruption, death, cancellation, later player or Modelus queue activity, and unavailable origins cancel restoration rather than guessing. Transactions are transient and do not resume after loading.
+Auto Tidy is enabled by default per character and can be toggled from an inventory context menu. It scopes restoration to supported inventory-context firearm operations (magazine and ammunition handling, racking, and weapon-part attach/detach), eating, opening food for eating, drinking, native single/all clothing repair, and Modelus AutoTailoring jobs. After authoritative completion and queue idleness, it returns surviving borrowed items—including thread, needles, and unconsumed reserved resources—to their exact captured original container or floor location when it remains accessible. Consumed items are not recreated or substituted. Native repair effects remain authoritative. The Disorganized trait suppresses borrowed-item returns; interruption, death, cancellation, later player or Modelus queue activity, and unavailable origins cancel restoration rather than guessing. Transactions are transient and do not resume after loading.
 
-The wrapped native entrypoints are `onEjectMagazine`, `onInsertMagazine`, `onRackGun`, `onLoadBulletsIntoFirearm`, `onUnloadBulletsFromFirearm`, `onLoadBulletsInMagazine`, `onUnloadBulletsFromMagazine`, `onRemoveUpgradeWeapon`, `onUpgradeWeapon`, `eatItem`, `onDrinkFluid`, and `onDrinkForThirst`. General equip/unequip, drag/drop, placement, manual wear, and `onEatItems` are not wrapped.
+The wrapped native entrypoints are `onEjectMagazine`, `onInsertMagazine`, `onRackGun`, `onLoadBulletsIntoFirearm`, `onUnloadBulletsFromFirearm`, `onLoadBulletsInMagazine`, `onUnloadBulletsFromMagazine`, `onRemoveUpgradeWeapon`, `onUpgradeWeapon`, `eatItem`, `onDrinkFluid`, `onDrinkForThirst`, `repairClothing`, and `repairAllClothing`. Automatic tailoring jobs are enclosed as one operation, including optional patch removal and fallback padding. General equip/unequip, drag/drop, placement, manual wear, and `onEatItems` are not wrapped. No restoration is attempted after interruption, for Disorganized players, or when the exact original destination is unavailable.
 
 Replacement tracking is limited to an opened-food output whose exact consumed input and created output references are verified by the native crafting data. It does not cover arbitrary replace-on-use/deplete containers, unrelated crafting outputs, manual transfers/equips, arbitrary timed actions, multiplayer, or third-party mods. Run `lua tests/lua/run.lua` and, with the installed game sources, `MODELUS_VANILLA_LUA_DIR="/mnt/d/SteamLibrary/steamapps/common/ProjectZomboid/media/lua" lua tests/lua/run.lua`. In-game B42.22.2 scenarios for equipment, containers, floor geometry, replacement lineage, interruption, and automation coexistence remain required and are not claimed as verified by source tests.
+
+### Tailoring restoration diagnostics (introduced in 0.15.2)
+
+This is a bounded, default-on evidence-gathering release for investigating reported tailoring-resource locations. It does not establish a cause or claim to repair gameplay. `AutoTidyTrace` records correlate item references, operation entry/bypass, transfer-origin commitment, action lifecycle, restoration decisions, and observed terminal locations; diagnostic output is not proof of a successful live return.
+
+After a full game restart with this version, reproduce the exact reported interaction first (manual single repair, manual all-parts repair, or AutoTailoring). Before the attempt, record the identity, remaining uses, and container of a partly used thread spool and needle, plus a same-type control spool in another bag and the garment state. Avoid moving items or performing other inventory actions until the queue drains or the trace records an abort, then preserve the fresh console and debug log. Existing stranded items have no persisted origin; move them manually to the intended bags before a new attempt and never infer their original location from item type. Portable and installed-source Lua checks use engine doubles and do not establish in-game callback order or successful gameplay.
+
+## Automatic food and drink consumption
+
+Automatic food consumption keeps its existing eligibility, normal-food-before-chips ranking, portions, hunger threshold, polling interval, and canned-food identity checks. Food and fluid drinks are submitted through the current native inventory-menu operations, which prepare nested carried items in the root inventory before the native timed action. Auto Drink supports directly usable B42 fluid containers, including safe water and soda, as well as the existing hydrating `Food` path. Fluid requests consume the full selected container; native fullness limits, cancellation, and progressive partial effects remain authoritative. Unemptyable sealed fluid containers are skipped; automatic fluid-opening recipes are not added.
+
+These operations are observed by the supported Auto Tidy adapters when enabled. Native item-return actions remain authoritative, including Disorganized behavior; request submission does not imply that native consumption completed. Run the portable checks with `lua tests/lua/run.lua` and installed-source checks with `MODELUS_VANILLA_LUA_DIR="/mnt/d/SteamLibrary/steamapps/common/ProjectZomboid/media/lua" lua tests/lua/run.lua`. Source tests use engine doubles and do not certify live stat or fluid changes.
+
+After deployment and restart, verify root-inventory and two-level-bag food (including partial portions) and `Base.WaterBottle`/`Base.Pop` fluid consumption with Auto Tidy enabled and disabled. Record item identity/quantity or fluid volume and hunger/thirst before and after; also verify cancellation, fullness, mask, and occupied-hands behavior. Live checks have not been performed as part of this implementation.

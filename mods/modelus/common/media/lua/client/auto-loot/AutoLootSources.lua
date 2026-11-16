@@ -1,3 +1,4 @@
+local CoreDiagnostics = require "modelus-core/Diagnostics"
 require "ISUI/ISInventoryPage"
 
 ModelusAutoLootSources = ModelusAutoLootSources or {}
@@ -6,12 +7,10 @@ local warnedInitialization = false
 require "auto-loot/AutoLootDiagnostics"
 local Diagnostics = ModelusAutoLootDiagnostics
 local currentScan
-local unpackValues = unpack or table.unpack
+local Varargs = require "modelus-core/Varargs"
+local pack, unpackValues = Varargs.pack, Varargs.unpack
+local Numbers = require "modelus-core/Numbers"
 local refreshSnapshots = setmetatable({}, { __mode = "k" })
-
-local function pack(...)
-    return { n = select("#", ...), ... }
-end
 
 local function noteCall(method, ok, result, failureKind)
     if ok then return end
@@ -94,12 +93,11 @@ local function contains(container, item)
 end
 
 local function validCount(value)
-    return type(value) == "number" and value >= 0 and value % 1 == 0
+    return Numbers.isNonNegativeInteger(value)
 end
 
 local function validCoordinate(value)
-    return type(value) == "number" and value == value
-        and value ~= math.huge and value ~= -math.huge
+    return Numbers.isFinite(value)
 end
 
 local function list(container)
@@ -179,7 +177,7 @@ local function addRoot(snapshot, player, container, floor, initialize, seen)
                 predicate = helperOk and "missing" or "value", ok = false })
             if not warnedInitialization then
                 warnedInitialization = true
-                print("[Modelus][AutoLoot] native container initialization failed; affected roots skipped")
+                CoreDiagnostics.writeLine("[Modelus][AutoLoot] native container initialization failed; affected roots skipped")
             end
             return rejected("initialization")
         end
@@ -189,7 +187,7 @@ local function addRoot(snapshot, player, container, floor, initialize, seen)
                 broad = scan and scan.broad or "discovery", refresh = scan and scan.refresh or false })
             if not warnedInitialization then
                 warnedInitialization = true
-                print("[Modelus][AutoLoot] native container initialization failed; affected roots skipped")
+                CoreDiagnostics.writeLine("[Modelus][AutoLoot] native container initialization failed; affected roots skipped")
             end
             return rejected("initialization")
         end

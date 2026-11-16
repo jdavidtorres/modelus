@@ -1,6 +1,7 @@
 ModelusClothingComfort = ModelusClothingComfort or {}
 local Comfort = ModelusClothingComfort
 
+local CoreDiagnostics = require "modelus-core/Diagnostics"
 local state = {
     player = nil, active = false, ledger = nil, restorePending = false, busy = false, suspended = false,
     optionSnapshot = nil, diagnostics = {}, session = 0
@@ -8,10 +9,11 @@ local state = {
 local function diagnostic(stage, err)
     if state.diagnostics[stage] or #state.diagnostics >= 3 then return end
     state.diagnostics[stage] = true
-    print("[Modelus] clothing-comfort " .. stage .. " failed: " .. tostring(err))
+    CoreDiagnostics.writeLine("[Modelus] clothing-comfort " .. stage .. " failed: " .. tostring(err))
 end
+local Numbers = require "modelus-core/Numbers"
 local function finite(value)
-    return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+    return Numbers.isFinite(value)
 end
 local function option()
     local opts = getSandboxOptions()

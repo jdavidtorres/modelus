@@ -14,8 +14,73 @@ if not setfenv then
     end
 end
 
+local nativeSetfenv = setfenv
+local loaderChunk = assert(loadfile("tests/lua/support/modelus_core_loader.lua"))
+local CoreLoader = loaderChunk()
+local coreConsumers = {
+    ["client/auto-loot/AutoLootSources.lua"] = true,
+    ["client/auto-tidy/AutoTidyRuntime.lua"] = true,
+    ["client/nearby-loot/NearbyLootTransfer.lua"] = true,
+    ["client/nearby-loot/NearbyLootPane.lua"] = true,
+    ["client/weight-reducer/WeightReducerFuel.lua"] = true,
+    ["shared/weight-reducer/WeightReducer.lua"] = true,
+    ["client/auto-drink/AutoDrink.lua"] = true,
+    ["client/clothing-comfort/ClothingComfort.lua"] = true,
+    ["shared/auto-consolidate/ConsolidationPolicy.lua"] = true,
+    ["shared/auto-tailoring/TailoringPolicy.lua"] = true,
+    ["client/nearby-loot/NearbyLootModel.lua"] = true,
+    ["client/auto-tidy/AutoTidyOrigins.lua"] = true,
+    ["shared/change-bandage/ChangeBandagePolicy.lua"] = true,
+    ["client/change-bandage/ChangeBandage.lua"] = true,
+    ["client/change-bandage/ChangeBandageAction.lua"] = true,
+    ["client/auto-loot/AutoLoot.lua"] = true,
+    ["client/auto-eat/AutoEat.lua"] = true,
+    ["client/auto-consolidate/AutoConsolidate.lua"] = true,
+    ["client/auto-tailoring/AutoTailoring.lua"] = true,
+    ["client/auto-reload/AutoReload.lua"] = true,
+    ["client/dual-back/DualBackModels.lua"] = true,
+    ["client/auto-tidy/AutoTidy.lua"] = true,
+    ["client/auto-loot/AutoLootDiagnostics.lua"] = true,
+    ["client/nearby-loot/NearbyLootInventoryPage.lua"] = true,
+    ["client/ammo-counter/AmmoCounter.lua"] = true,
+    ["client/better-condition/BetterCondition.lua"] = true,
+    ["client/casual-reloading/CasualReloading.lua"] = true,
+    ["client/free-hotwiring/FreeHotwiring.lua"] = true,
+    ["client/ammo-converter/AmmoConverter.lua"] = true,
+    ["client/ModelusMainScreen.lua"] = true,
+    ["shared/ModelusBootstrap.lua"] = true,
+    ["shared/item-identification/ItemIdentification.lua"] = true,
+    ["server/ammo-loot-drop/AmmoLootDrop.lua"] = true,
+    ["server/ammo-loot-drop-box/AmmoLootDropBox.lua"] = true,
+    ["server/ammo-loot-drop-carton/AmmoLootDropCarton.lua"] = true,
+}
+setfenv = function(chunk, environment)
+    local info = debug.getinfo(chunk, "S")
+    local source = info and info.source or ""
+    if type(environment) == "table" and type(environment.require) == "function" then
+        for suffix in pairs(coreConsumers) do
+            if source:find(suffix, 1, true) then
+                CoreLoader.install(environment, environment.require)
+                break
+            end
+        end
+    end
+    return nativeSetfenv(chunk, environment)
+end
+
 local root = "."
 local syntaxFiles = {
+    "mods/modelus/common/media/lua/shared/change-bandage/ChangeBandagePolicy.lua",
+    "mods/modelus/common/media/lua/client/change-bandage/ChangeBandageAction.lua",
+    "mods/modelus/common/media/lua/client/change-bandage/ChangeBandage.lua",
+    "tests/lua/change_bandage_runtime_test.lua",
+    "tests/lua/change_bandage_vanilla_test.lua",
+    "tests/lua/ammo_counter_runtime_test.lua",
+    "tests/lua/legacy_client_modules_test.lua",
+    "tests/lua/ammo_loot_drop_test.lua",
+    "tests/lua/bootstrap_smoke_test.lua",
+    "tests/lua/ammo_converter_runtime_test.lua",
+    "tests/lua/modelus_core_adoption_test.lua",
     "mods/modelus/common/media/lua/shared/auto-consolidate/ConsolidationPolicy.lua",
     "mods/modelus/common/media/lua/shared/dual-back/DualBackPolicy.lua",
     "mods/modelus/common/media/lua/shared/dual-back/DualBackLocations.lua",
@@ -29,9 +94,23 @@ local syntaxFiles = {
     "mods/modelus/common/media/lua/shared/auto-eat/CannedFoodCatalog.lua",
     "mods/modelus/common/media/lua/client/auto-eat/AutoEatCans.lua",
     "mods/modelus/common/media/lua/client/auto-eat/AutoEat.lua",
+    "mods/modelus/common/media/lua/client/auto-drink/AutoDrink.lua",
+    "mods/modelus/common/media/lua/client/ammo-counter/AmmoCounter.lua",
+    "mods/modelus/common/media/lua/client/better-condition/BetterCondition.lua",
+    "mods/modelus/common/media/lua/client/casual-reloading/CasualReloading.lua",
+    "mods/modelus/common/media/lua/client/free-hotwiring/FreeHotwiring.lua",
+    "mods/modelus/common/media/lua/server/ammo-loot-drop/AmmoLootDrop.lua",
+    "mods/modelus/common/media/lua/server/ammo-loot-drop-box/AmmoLootDropBox.lua",
+    "mods/modelus/common/media/lua/server/ammo-loot-drop-carton/AmmoLootDropCarton.lua",
     "mods/modelus/common/media/lua/shared/weight-reducer/WeightReducer.lua",
     "mods/modelus/common/media/lua/shared/modelus-core/Tables.lua",
     "mods/modelus/common/media/lua/shared/modelus-core/Diagnostics.lua",
+    "mods/modelus/common/media/lua/shared/modelus-core/Varargs.lua",
+    "mods/modelus/common/media/lua/shared/modelus-core/Numbers.lua",
+    "mods/modelus/common/media/lua/shared/modelus-core/Lists.lua",
+    "mods/modelus/common/media/lua/shared/modelus-core/ItemSelection.lua",
+    "mods/modelus/common/media/lua/shared/modelus-core/Inventory.lua",
+    "tests/lua/support/modelus_core_loader.lua",
     "mods/modelus/common/media/lua/shared/weight-reducer/WeightReducerCatalog.generated.lua",
     "mods/modelus/common/media/lua/client/weight-reducer/WeightReducerFuel.lua",
     "mods/modelus/common/media/lua/shared/ammo-converter/AmmoConverterCatalog.generated.lua",
@@ -45,6 +124,10 @@ local syntaxFiles = {
     "mods/modelus/common/media/lua/client/auto-tidy/AutoTidyActions.lua",
     "mods/modelus/common/media/lua/client/auto-tidy/AutoTidyRuntime.lua",
     "mods/modelus/common/media/lua/client/auto-tidy/AutoTidyAdapters.lua",
+    "mods/modelus/common/media/lua/client/auto-tidy/AutoTidyDiagnostics.lua",
+    "tests/lua/auto_tidy_diagnostics_test.lua",
+    "tests/lua/auto_tidy_tailoring_test.lua",
+    "tests/lua/auto_tidy_tailoring_vanilla_test.lua",
     "mods/modelus/common/media/lua/client/auto-tidy/AutoTidy.lua",
     "mods/modelus/common/media/lua/client/nearby-loot/NearbyLootModel.lua",
     "mods/modelus/common/media/lua/client/nearby-loot/NearbyLootTransfer.lua",
@@ -54,6 +137,8 @@ local syntaxFiles = {
     "mods/modelus/common/media/lua/client/clothing-comfort/ClothingComfort.lua",
     "tests/lua/clothing_comfort_runtime_test.lua",
     "tests/lua/modelus_core_test.lua",
+    "tests/lua/modelus_core_selection_test.lua",
+    "tests/lua/modelus_core_inventory_test.lua",
     "mods/modelus/common/media/lua/client/ModelusMainScreen.lua",
     "mods/modelus/common/media/lua/shared/ModelusBootstrap.lua",
     "tests/lua/auto_consolidate_policy_test.lua",
@@ -72,6 +157,8 @@ local syntaxFiles = {
     "tests/lua/canned_food_catalog_test.lua",
     "tests/lua/auto_eat_cans_runtime_test.lua",
     "tests/lua/auto_eat_runtime_test.lua",
+    "tests/lua/auto_drink_runtime_test.lua",
+    "tests/lua/auto_consumption_vanilla_test.lua",
     "tests/lua/catalog_guard_test.lua",
     "tests/lua/weight_reducer_runtime_test.lua",
     "tests/lua/weight_reducer_fuel_test.lua",
@@ -98,7 +185,17 @@ for _, path in ipairs(syntaxFiles) do
 end
 
 local suites = {
+    "tests/lua/change_bandage_runtime_test.lua",
+    "tests/lua/change_bandage_vanilla_test.lua",
+    "tests/lua/ammo_counter_runtime_test.lua",
+    "tests/lua/legacy_client_modules_test.lua",
+    "tests/lua/ammo_loot_drop_test.lua",
+    "tests/lua/bootstrap_smoke_test.lua",
+    "tests/lua/ammo_converter_runtime_test.lua",
+    "tests/lua/modelus_core_adoption_test.lua",
     "tests/lua/modelus_core_test.lua",
+    "tests/lua/modelus_core_selection_test.lua",
+    "tests/lua/modelus_core_inventory_test.lua",
     "tests/lua/auto_consolidate_policy_test.lua",
     "tests/lua/dual_back_policy_test.lua",
     "tests/lua/dual_back_locations_test.lua",
@@ -115,12 +212,17 @@ local suites = {
     "tests/lua/canned_food_catalog_test.lua",
     "tests/lua/auto_eat_cans_runtime_test.lua",
     "tests/lua/auto_eat_runtime_test.lua",
+    "tests/lua/auto_drink_runtime_test.lua",
+    "tests/lua/auto_consumption_vanilla_test.lua",
     "tests/lua/catalog_guard_test.lua",
     "tests/lua/weight_reducer_runtime_test.lua",
     "tests/lua/weight_reducer_fuel_test.lua",
     "tests/lua/auto_reload_runtime_test.lua",
     "tests/lua/auto_tidy_policy_test.lua",
     "tests/lua/auto_tidy_runtime_test.lua",
+    "tests/lua/auto_tidy_diagnostics_test.lua",
+    "tests/lua/auto_tidy_tailoring_test.lua",
+    "tests/lua/auto_tidy_tailoring_vanilla_test.lua",
     "tests/lua/auto_tidy_vanilla_test.lua",
     "tests/lua/nearby_loot_model_test.lua",
     "tests/lua/nearby_loot_drag_test.lua",

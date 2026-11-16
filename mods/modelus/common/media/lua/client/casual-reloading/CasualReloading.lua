@@ -1,3 +1,4 @@
+local CoreDiagnostics = require "modelus-core/Diagnostics"
 -- CasualReloading.lua
 -- Makes magazine-fed ranged weapons reload in a casual way by disabling their
 -- magazine requirement on the equipped item instance and enabling bulk bullet
@@ -5,12 +6,8 @@
 -- Hook: OnGameStart + additive wrap of ISEquipWeaponAction.new.
 -- Scope: client only.
 
-local _LOG_PREFIX = "[Modelus][CasualReloading]"
-
 local function logDebug(msg)
-    if getDebug and getDebug() then
-        print(_LOG_PREFIX .. " " .. msg)
-    end
+    return CoreDiagnostics.debug("CasualReloading", msg)
 end
 
 CasualReloading = CasualReloading or {}

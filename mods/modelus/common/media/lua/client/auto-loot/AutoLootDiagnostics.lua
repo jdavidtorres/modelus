@@ -1,3 +1,4 @@
+local CoreDiagnostics = require "modelus-core/Diagnostics"
 local Diagnostics = {}
 ModelusAutoLootDiagnostics = Diagnostics
 
@@ -197,7 +198,7 @@ local function report(reason, blocked, rec)
     parts[#parts + 1] = renderRecord(rendered)
     local line = table.concat(parts, " ")
     if #line > MAX_LINE then line = line:sub(1, MAX_LINE) end
-    pcall(print, line)
+    CoreDiagnostics.writeLine(line, MAX_LINE)
     state.firstSource = nil
     return true
 end
