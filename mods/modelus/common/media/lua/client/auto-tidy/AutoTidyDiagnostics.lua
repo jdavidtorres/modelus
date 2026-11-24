@@ -27,6 +27,17 @@ local function scalar(value)
     return nil
 end
 
+local function partText(value)
+    if scalar(value) then return scalar(value) end
+    local ok, converted = pcall(function()
+        if value and type(value.toString) == "function" then return value:toString() end
+    end)
+    if ok and type(converted) == "string" then return scalar(converted) or "unknown" end
+    ok, converted = pcall(tostring, value)
+    if ok and type(converted) == "string" then return scalar(converted) or "unknown" end
+    return "unknown"
+end
+
 local function refId(object)
     if object == nil then return "unknown" end
     local kind = type(object)
@@ -102,8 +113,8 @@ local function line(event, fields, id)
         for _, key in ipairs(keys) do
             local value = fields[key]
             local text
-            if key == "part" and scalar(value) then
-                text = scalar(value)
+            if key == "part" then
+                text = partText(value)
             elseif referenceFields[key] then
                 text = refId(value)
             else

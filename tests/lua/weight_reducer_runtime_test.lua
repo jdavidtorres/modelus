@@ -74,10 +74,10 @@ local chunk = assert(loadfile("mods/modelus/common/media/lua/shared/weight-reduc
 setfenv(chunk, environment)
 chunk()
 local reducer = environment.WeightReducer
-expect(reducer.MULTIPLIER == 0.01 and #reducer.ITEMS == 272, "expanded catalog and multiplier are loaded")
+expect(reducer.MULTIPLIER == 0.01 and #reducer.ITEMS == 273, "expanded catalog and multiplier are loaded")
 expect(reducer._lookup["Base.Log"] == true, "Base.Log is in catalog lookup")
 expect(registrations.OnGameStart == 1 and registrations.OnPlayerUpdate == 1 and registrations.OnPlayerDeath == 1, "startup, update and death events registered")
-expect(logs[1] == "[Modelus][WeightReducer] [INFO] Loaded catalog entries: 272",
+expect(logs[1] == "[Modelus][WeightReducer] [INFO] Loaded catalog entries: 273",
     "startup diagnostic uses shared exact format")
 expect(not registrations.OnContainerUpdate and not registrations.OnSave, "unsupported events are not registered")
 
@@ -199,26 +199,43 @@ nestedBag.inventory = nestedInventory
 put(nestedRoot, nestedBag)
 local nestedSheet = makeItem("Base.Sheet", 1, 1, {itemType = "Sheet"})
 local nestedPlate = makeItem("Base.Plate", 2, 2)
-put(nestedInventory, nestedSheet); put(nestedInventory, nestedPlate)
+local splint = makeItem("Base.Splint", 1, 1)
+local externalSplint = makeItem("Base.Splint", 1, 1)
+local coffee = makeItem("Base.Coffee2", 1, 1, {classes = {Food = true}})
+put(nestedInventory, nestedSheet); put(nestedInventory, nestedPlate); put(nestedInventory, splint); put(nestedInventory, coffee)
 nestedSheet.outer, nestedPlate.outer = nestedRoot, nestedRoot
 nestedSheet.hasOuter, nestedPlate.hasOuter = true, true
+splint.outer, splint.hasOuter = nestedRoot, true
 local externalSheet = makeItem("Base.Sheet", 1, 1, {itemType = "Sheet"})
 local externalSheetInventory = list({externalSheet}); externalSheet.container = externalSheetInventory
 reducer.reconcile(player(nestedRoot))
+expect(splint.actual == 0.01 and splint.weight == 0.01 and externalSplint.actual == 1
+    and externalSplint.weight == 1 and reducer._tracked[externalSplint] == nil
+    and coffee.actualSetterCalls == 0 and coffee.weightSetterCalls == 0 and reducer._tracked[coffee] == nil,
+    "nested Splint reduced, external Splint and Coffee2 unchanged")
+local splintActualCalls, splintWeightCalls = splint.actualSetterCalls, splint.weightSetterCalls
+reducer.reconcile(player(nestedRoot))
+expect(splint.actualSetterCalls == splintActualCalls and splint.weightSetterCalls == splintWeightCalls,
+    "nested Splint reconciliation is idempotent")
 expect(nestedSheet.actual == 0.01 and nestedPlate.actual == 0.02
     and externalSheet.actual == 1 and reducer._tracked[externalSheet] == nil,
     "nested carried Sheet and Plate reduce while an identical external Sheet stays vanilla")
 nestedRoot.values = {}
 nestedBag.container = nil
 nestedSheet.outer, nestedPlate.outer = nil, nil
+splint.outer = nil
 reducer.reconcile(player(nestedRoot))
 expect(nestedSheet.actual == 1 and nestedPlate.actual == 2,
     "nested new types restore after their bag leaves carried inventory")
+expect(splint.actual == 1 and splint.weight == 1, "Splint restores on departure")
 put(nestedRoot, nestedBag)
+splint.outer = nestedRoot
 reducer.reconcile(player(nestedRoot))
 events.OnPlayerDeath.callback(player(nestedRoot))
 expect(nestedSheet.actual == 1 and nestedPlate.actual == 2,
     "death restores newly added nested Sheet and Plate")
+expect(splint.actual == 1 and splint.weight == 1 and splint.customWrites == 0 and splint.modDataCalls == 0,
+    "death restores Splint without custom weight or modData")
 
 local fuelSpecific = {
     {"Base.SheetRope", 0.8, "SheetRope", 0.2 * 60},

@@ -296,6 +296,7 @@ WeightReducerCatalog_Generated.ITEMS_BY_FAMILY = {
         "Base.Sponge",
         "Base.Paperclip",
         "Base.PaperclipBox",
+        "Base.Splint",
     },
 }
 

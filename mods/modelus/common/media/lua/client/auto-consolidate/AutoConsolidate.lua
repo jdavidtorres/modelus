@@ -61,6 +61,22 @@ local function clearPending(pending)
     if Auto.pending == pending then Auto.pending = nil end
 end
 
+local function hasTidyTransaction(player)
+    local runtime = ModelusAutoTidyRuntime
+    return type(runtime) == "table" and runtime.installed == true
+        and type(runtime.transactions) == "table" and runtime.transactions[player] ~= nil
+end
+
+local function enabledTidyRuntime(player)
+    local runtime = ModelusAutoTidyRuntime
+    local tidy = ModelusAutoTidy
+    if type(runtime) ~= "table" or runtime.installed ~= true
+            or type(runtime.withOperation) ~= "function"
+            or type(tidy) ~= "table" or type(tidy.isEnabled) ~= "function"
+            or not tidy.isEnabled(player) then return nil end
+    return runtime
+end
+
 local function makeAction(player, donor, target, pending)
     local Action = ISConsolidateDrainable:derive("ModelusConsolidateDrainable")
 
@@ -106,7 +122,7 @@ local function makeAction(player, donor, target, pending)
     return Action:new(player, donor, target, nil)
 end
 
-function Auto.queuePair(player, donor, target)
+local function queuePairActions(player, donor, target, enqueueAll)
     if Auto.pending then return false end
     local pending = { player = player, donor = donor, target = target, phase = "transferring" }
     Auto.pending = pending
@@ -118,7 +134,11 @@ function Auto.queuePair(player, donor, target)
         ISInventoryPaneContextMenu.transferIfNeeded(player, target, true)
     end
 
-    if not ISTimedActionQueue.isPlayerDoingAction(player) then
+    if enqueueAll then
+        pending.phase = "consolidating"
+        pending.action = makeAction(player, donor, target, pending)
+        if ISTimedActionQueue.add(pending.action) == nil then clearPending(pending) end
+    elseif not ISTimedActionQueue.isPlayerDoingAction(player) then
         if compatible(player, donor, target) then
             pending.phase = "consolidating"
             pending.action = makeAction(player, donor, target, pending)
@@ -128,6 +148,23 @@ function Auto.queuePair(player, donor, target)
         end
     end
     return true
+end
+
+local function queueManagedPair(player, donor, target, runtime)
+    local transaction = runtime.context
+    if not transaction or transaction.player ~= player
+            or runtime.transactions[player] ~= transaction then return false end
+    return queuePairActions(player, donor, target, true)
+end
+
+function Auto.queuePair(player, donor, target)
+    if Auto.pending or hasTidyTransaction(player) then return false end
+    local runtime = enabledTidyRuntime(player)
+    if runtime then
+        return runtime.withOperation(player, "consolidation", target, nil,
+            queueManagedPair, player, donor, target, runtime) == true
+    end
+    return queuePairActions(player, donor, target, false)
 end
 
 local function canStart(player)
@@ -153,6 +190,7 @@ end
 function Auto.onPlayerUpdate(player)
     if Auto.suspended then return end
     local ok, err = pcall(function()
+        if hasTidyTransaction(player) then return end
         if Auto.pending then
             if Auto.pending.player == player then updatePending(Auto.pending) end
             return

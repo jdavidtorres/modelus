@@ -98,6 +98,69 @@ expect(manualEntry and manualEntry:find("clothingSource=" .. sourceId, 1, true)
     and manualEntry:find("needleSource=" .. sourceId, 1, true),
     "manual entry preserves the native part string and protected source-container identities")
 
+local enumPart = { toString=function() return "Torso Upper=Layer" end }
+local enumGarment = manualItem(31, "Base.Jacket")
+trace.emit("tailoring.state", { job="job-7", item=enumGarment, part=enumPart,
+    partIndex=2, phase="after-repair", scratch=4.5, expectedScratch=5 })
+local enumLine
+for _, line in ipairs(output) do
+    if line:find("event=tailoring.state", 1, true) and line:find("job=job-7", 1, true) then enumLine = line end
+end
+expect(enumLine and enumLine:find("part=Torso_Upper_Layer", 1, true)
+        and enumLine:find("partIndex=2", 1, true)
+        and enumLine:find("itemId=31", 1, true)
+        and enumLine:find("scratch=4.5", 1, true),
+    "rendered state keeps enum label, covered-list index, garment identity and observed values")
+local longPart = { toString=function() return string.rep("BodyPart", 20) end }
+trace.emit("tailoring.resource", { job="job-boundary", phase="after-repair", role="thread",
+    item=manualItem(32, string.rep("Base.LongType", 12)), part=longPart,
+    partIndex=7, uses=2.5, inInventory=true })
+local boundaryLine
+for _, line in ipairs(output) do
+    if line:find("event=tailoring.resource", 1, true)
+            and line:find("job=job-boundary", 1, true) then boundaryLine = line end
+end
+expect(boundaryLine and #boundaryLine <= 1024
+        and boundaryLine:find("partIndex=7", 1, true)
+        and boundaryLine:find("itemId=32", 1, true)
+        and boundaryLine:find("uses=2.5", 1, true),
+    "bounded long-part/resource record retains covered index, item identity and uses")
+local throwingEnum = setmetatable({}, { __tostring=function() error("bad enum tostring") end })
+throwingEnum.toString = function() error("bad enum method") end
+trace.emit("tailoring.state", { part=throwingEnum, partIndex=3 })
+local unknownPart, stringPart = false, false
+trace.emit("tailoring.state", { part="Torso_Upper", partIndex=4 })
+for _, line in ipairs(output) do
+    if line:find("event=tailoring.state", 1, true) and line:find("part=unknown", 1, true)
+            and line:find("partIndex=3", 1, true) then unknownPart = true end
+    if line:find("event=tailoring.state", 1, true) and line:find("part=Torso_Upper", 1, true)
+            and line:find("partIndex=4", 1, true) then stringPart = true end
+end
+expect(unknownPart and stringPart, "throwing enum conversion is isolated and primitive parts remain unchanged")
+trace.emit("tailoring.job", { job="part-one", item=garment, part="Torso_Upper", partIndex=1 })
+trace.emit("tailoring.job", { job="part-two", item=garment, part="Torso_Lower", partIndex=2 })
+trace.emit("tailoring.job", { job="repeat-one", item=garment, part="Torso_Upper", partIndex=1 })
+local partOne, partTwo, repeatedPart = false, false, false
+for _, line in ipairs(output) do
+    if line:find("job=part-one", 1, true) and line:find("itemId=21", 1, true)
+            and line:find("partIndex=1", 1, true) then partOne = true end
+    if line:find("job=part-two", 1, true) and line:find("itemId=21", 1, true)
+            and line:find("partIndex=2", 1, true) then partTwo = true end
+    if line:find("job=repeat-one", 1, true) and line:find("itemId=21", 1, true)
+            and line:find("partIndex=1", 1, true) then repeatedPart = true end
+end
+expect(partOne and partTwo and repeatedPart,
+    "rendered identity distinguishes different covered positions and separate jobs on one part")
+for i=1,520 do trace.emit("standalone.detail", { index=i }) end
+trace.emit("tailoring.poll", { resetStandalone=true, materials=6 })
+trace.emit("tailoring.job", { phase="selected", job="after-reset" })
+local resetPoll, resetSelection = false, false
+for _, line in ipairs(output) do
+    if line:find("event=tailoring.poll", 1, true) and line:find("materials=6", 1, true) then resetPoll = true end
+    if line:find("event=tailoring.job", 1, true) and line:find("job=after-reset", 1, true) then resetSelection = true end
+end
+expect(resetPoll and resetSelection, "actual poll reset reopens the standalone budget for its selection")
+
 local weakTx = { player={}, origins={}, tracked={}, state="finished" }
 trace.begin(weakTx)
 local weakObject = {}

@@ -131,6 +131,7 @@ function base:isValidStart() return true end
 function base:perform() end
 function base:stop() end
 function base:forceCancel() end
+function base:setActionAnim() end
 local nativeEnv = {
     require = function() end, ISBaseObject = derive(nil),
     Events = { OnTick = { Add = function() end } },
@@ -150,6 +151,7 @@ local nativeEnv = {
     getTimestampMs = function() return 1 end, removeItemTransaction = function() end,
     ISLogSystem = { logAction = function() end },
     sendRemoveItemFromContainer = function() end, addXp = function() end, syncItemFields = function() end,
+    triggerEvent = function() end,
     Perks = { Tailoring = "Tailoring" },
     ISGarmentUI = {
         setBodyPartForLastAction = function() end,
@@ -170,6 +172,17 @@ local function loadNative(path, environment)
 end
 loadNative("client/TimedActions/ISTimedActionQueue.lua", nativeEnv)
 local nativeQueue = nativeEnv.ISTimedActionQueue
+do
+    local basePerformEnvironment = setmetatable({
+        ISTimedActionQueue = nativeQueue,
+        ISLogSystem = nativeEnv.ISLogSystem,
+    }, { __index = nativeEnv })
+    local basePerformSource = extractBaseActionMethod("perform")
+        :gsub("^function ISBaseTimedAction:perform%(%s*%)", "function(self)")
+    local basePerformChunk = assert(load("return " .. basePerformSource))
+    setfenv(basePerformChunk, basePerformEnvironment)
+    base.perform = basePerformChunk()
+end
 local transferEnv = setmetatable({
     require = function() end, ISBaseTimedAction = base, ISTimedActionQueue = nativeQueue,
     ISInventoryPage = nativeEnv.ISInventoryPage, ItemPicker = nativeEnv.ItemPicker,
@@ -206,9 +219,25 @@ local repairEnv = setmetatable({
 }, { __index = nativeEnv })
 loadNative("shared/TimedActions/ISRepairClothing.lua", repairEnv)
 local repairClass = repairEnv.ISRepairClothing
+local consolidateEnv = setmetatable({
+    require = function() end, ISBaseTimedAction = base, ISTimedActionQueue = nativeQueue,
+    isClient = function() return false end, isServer = function() return false end,
+    getText = function(key) return key end, math = math, table = table,
+}, { __index = nativeEnv })
+loadNative("shared/TimedActions/ISConsolidateDrainable.lua", consolidateEnv)
+local consolidateClass = consolidateEnv.ISConsolidateDrainable
+local removeEnv = setmetatable({
+    require = function() end, ISBaseTimedAction = base,
+    ISGarmentUI = nativeEnv.ISGarmentUI, Perks = { Tailoring = "Tailoring" },
+    ZombRand = function() return 99 end,
+    ClothingPatchFabricType = {}, ClothingRecipesDefinitions = { FabricType = {} },
+}, { __index = nativeEnv })
+loadNative("shared/TimedActions/ISRemovePatch.lua", removeEnv)
+local nativeRemoveClass = removeEnv.ISRemovePatch
 
 local root, bags, player, queue
 local operationOrder, useCount = {}, 0
+local inventoryList
 local function move(item, destination)
     if item.container then item.container.items[item] = nil end
     destination.items[item] = true
@@ -217,6 +246,11 @@ end
 local function container(name)
     local value = { name = name, items = {}, allowed = true, room = true }
     function value:contains(item) return self.items[item] == true end
+    function value:getItems()
+        local out = {}
+        for entry in pairs(self.items) do out[#out + 1] = entry end
+        return inventoryList(out)
+    end
     function value:getParent() return nil end
     function value:getContainingItem() return nil end
     function value:getType() return "inventory" end
@@ -233,7 +267,7 @@ local function container(name)
     function value:setHasBeenLooted() end
     return value
 end
-local function inventoryList(values)
+inventoryList = function(values)
     local result = { values = values }
     function result:size() return #self.values end
     function result:get(index) return self.values[index + 1] end
@@ -253,10 +287,19 @@ local function item(name, source, uses)
     function value:getType() return self.name end
     function value:getActualWeight() return 0.2 end
     function value:isFavorite() return false end
+    function value:hasTag() return false end
     function value:setJobDelta() end
     function value:getIsCraftingConsumed() return false end
     function value:getCurrentUsesFloat() return self.uses end
     function value:getCurrentUses() return self.uses end
+    function value:getUseDelta() return self.useDelta or 0.01 end
+    function value:canConsolidate() return self.mergeable == true end
+    function value:getFluidContainer() return nil end
+    function value:isWaterSource() return false end
+    function value:setUsedDelta(quantity) self.uses = quantity end
+    function value:setJobDelta() end
+    function value:setJobType() end
+    function value:getConsolidateOption() return nil end
     function value:UseAndSync()
         useCount = useCount + 1
         self.uses = self.uses - 1
@@ -301,7 +344,14 @@ local function setup()
         getWornItems = function()
             return { size = function() return 0 end, getItemByIndex = function() end, getLocation = function() end }
         end,
-        isEquippedClothing = function() return true end, resetModel = function() end,
+        isEquippedClothing = function(self, garment)
+            local worn = self:getWornItems()
+            for index = 0, worn:size() - 1 do
+                if worn:getItemByIndex(index) == garment then return true end
+            end
+            return false
+        end, resetModel = function() end,
+        playSound = function() return nil end, stopOrTriggerSound = function() end,
     }
     root.getParent = function() return nil end
     root.isInCharacterInventory = function() return true end
@@ -359,7 +409,8 @@ local nativeMenuEnvironment = setmetatable({
     ISTimedActionQueue = nativeQueue,
     ISInventoryTransferUtil = nativeTransferUtil,
     instanceof = function(value, className)
-        return value ~= nil and value.nativeClass == className
+        return value ~= nil and (value.nativeClass == className
+            or (className == "InventoryItem" and value.nativeClass ~= nil))
     end,
     luautils = { haveToBeTransfered = function(_, selected) return selected:getContainer() ~= root end },
 }, { __index = nativeEnv })
@@ -373,6 +424,7 @@ local tidyEnv = {
     ISTimedActionQueue = nativeQueue, ISInventoryPaneContextMenu = transferEnv.ISInventoryPaneContextMenu,
     ISInventoryPage = nativeEnv.ISInventoryPage, ItemPicker = nativeEnv.ItemPicker,
     ISBaseTimedAction = base, ISInventoryTransferAction = transferClass, ISRepairClothing = repairClass,
+    ISConsolidateDrainable = consolidateClass,
     ISWearClothing = { new = function() return {} end },
     ISEquipWeaponAction = { new = function() return {} end }, ISUnequipAction = { new = function() return {} end },
     ISDropWorldItemAction = { new = function() return {} end },
@@ -386,10 +438,16 @@ local tidyEnv = {
     Perks = nativeEnv.Perks, ISGarmentUI = nativeEnv.ISGarmentUI,
     getText = nativeEnv.getText, removeItemTransaction = nativeEnv.removeItemTransaction,
     ItemPicker = nativeEnv.ItemPicker, instanceof = function(value, className)
-        return value ~= nil and value.nativeClass == className
+        return value ~= nil and (value.nativeClass == className
+            or className == "InventoryItem" and value.nativeClass == "Clothing")
     end,
     table = nativeEnv.table, type = type, pairs = pairs, ipairs = ipairs, select = select,
+    unpack = unpack or table.unpack,
     pcall = pcall, math = math, tostring = tostring, error = error,
+    Events = {
+        OnPlayerUpdate = { Add = function() end },
+        OnGameStart = { Add = function() end },
+    },
 }
 local traceOutput = {}
 tidyEnv.print = function(line) traceOutput[#traceOutput + 1] = line end
@@ -433,6 +491,38 @@ tidyEnv.require = function(name)
         end
         return tidyEnv.ModelusAutoTidyPolicy
     end
+    if name == "modelus-core/Inventory" or name == "modelus-core/Numbers"
+            or name == "modelus-core/Lists" or name == "modelus-core/Varargs" then
+        local key = name == "modelus-core/Inventory" and "ModelusTestInventory"
+            or name == "modelus-core/Numbers" and "ModelusTestNumbers"
+            or name == "modelus-core/Lists" and "ModelusTestLists" or "ModelusTestVarargs"
+        if not tidyEnv[key] then
+            local relative = name == "modelus-core/Inventory" and "shared/modelus-core/Inventory.lua"
+                or name == "modelus-core/Numbers" and "shared/modelus-core/Numbers.lua"
+                or name == "modelus-core/Lists" and "shared/modelus-core/Lists.lua"
+                or "shared/modelus-core/Varargs.lua"
+            local chunk = assert(loadfile("mods/modelus/common/media/lua/" .. relative))
+            setfenv(chunk, tidyEnv); tidyEnv[key] = chunk()
+        end
+        return tidyEnv[key]
+    end
+    if name == "auto-consolidate/ConsolidationPolicy" then
+        if not tidyEnv.ModelusConsolidationPolicy then
+            local chunk = assert(loadfile("mods/modelus/common/media/lua/shared/auto-consolidate/ConsolidationPolicy.lua"))
+            setfenv(chunk, tidyEnv); tidyEnv.ModelusConsolidationPolicy = chunk()
+        end
+        return tidyEnv.ModelusConsolidationPolicy
+    end
+    if name == "TimedActions/ISConsolidateDrainable" then return consolidateClass end
+    if name == "TimedActions/ISTimedActionQueue"
+            or name == "ISUI/ISInventoryPaneContextMenu" then return end
+    if name == "auto-consolidate/AutoConsolidate" then
+        if not tidyEnv.ModelusAutoConsolidate then
+            local chunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-consolidate/AutoConsolidate.lua"))
+            setfenv(chunk, tidyEnv); tidyEnv.ModelusAutoConsolidate = chunk()
+        end
+        return tidyEnv.ModelusAutoConsolidate
+    end
     error("unexpected Modelus require " .. tostring(name))
 end
 local runtimeChunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-tidy/AutoTidyRuntime.lua"))
@@ -475,12 +565,22 @@ local function newBag(name)
     bags[#bags + 1] = bag
     return bag
 end
+local function newBagHolder(name)
+    local contents = newBag(name)
+    local holder = item("Base.TestBag", root)
+    holder.nativeClass = "InventoryContainer"
+    function holder:IsInventoryContainer() return true end
+    function holder:getInventory() return contents end
+    return contents, holder
+end
 local function newClothing()
     local clothing = item("Base.TestJacket", root)
+    clothing.nativeClass = "Clothing"
     clothing.patch = nil
     clothing.hole = true
     local part = {}
     function clothing:getPatchType() return self.patch end
+    function clothing:removePatch() self.patch = nil end
     function clothing:getVisual() return { getHole = function() return self.hole and 1 or 0 end } end
     function clothing:addPatch(_, _, fabric)
         operationOrder[#operationOrder + 1] = "repair-complete"
@@ -684,6 +784,8 @@ local autoBag, autoNeedleBag = container("automatic primary resources"), contain
 bags[#bags + 1] = autoBag
 bags[#bags + 1] = autoNeedleBag
 local autoClothing, autoPart = newClothing()
+autoPart.toString = function() return "Torso_Upper" end
+autoClothing.id = 74001
 autoClothing.hole = false
 local originalPatch = {
     getFabricType = function() return "Cotton" end,
@@ -703,7 +805,11 @@ end
 autoClothing.getPatchType = function(self) return self.patch end
 autoClothing.getCondition = function() return 50 end
 autoClothing.getCondLossPerHole = function() return 10 end
-autoClothing.getDefForPart = function() return 0 end
+autoClothing.getDefForPart = function(self, _, isBite)
+    if not self.patch then return 0 end
+    local getter = isBite and self.patch.getBiteDefense or self.patch.getScratchDefense
+    return getter and getter(self.patch) or 0
+end
 autoClothing.addPatch = function(self, _, _, usedFabric)
     operationOrder[#operationOrder + 1] = "automatic-repair-complete"
     self.hole = false
@@ -758,6 +864,10 @@ autoEnv.require = function(name)
     if name:match("^TimedActions/") or name:match("^ISUI/") or name == "ISGarmentUI"
             or name == "Definitions/ClothingRecipesDefinitions" then return end
     if name == "auto-tailoring/TailoringPolicy" then return policy end
+    if name == "modelus-core/Inventory" or name == "modelus-core/Numbers"
+            or name == "modelus-core/Lists" or name == "modelus-core/Varargs" then
+        return tidyEnv.require(name)
+    end
     if name == "modelus-core/Diagnostics" then return diagnostics end
     if name == "auto-tidy/AutoTidyRuntime" then return runtime end
     if name == "auto-tidy/AutoTidyDiagnostics" then return tidyEnv.require(name) end
@@ -767,15 +877,28 @@ local autoChunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-tai
 setfenv(autoChunk, autoEnv)
 local autoTailoring = autoChunk()
 local candidate = {
-    target = { clothing = autoClothing, part = autoPart, patch = originalPatch,
+    target = { clothing = autoClothing, part = autoPart, partIndex=1, patch = originalPatch,
         oldPatch = originalPatch, before = { scratch = 1, bite = 1 }, hole = false },
     fabric = autoFabric, thread = autoThread, needle = autoNeedle,
     secondFabric = secondFabric, secondThread = secondThread,
     material = { fabricType = "Cotton" }, removePatch = true,
-    restoreFallback = true, repairHole = true, fullRestore = false,
+    restoreFallback = true, repairHole = true, fullRestore = false, after={ scratch=5, bite=2 },
 }
 local scans = 0
 local candidatesByScan = { { candidate } }
+local automaticJobTrace, automaticStateTrace, automaticResourceTrace = {}, {}, {}
+local autoDiagnosticHelper = tidyEnv.ModelusAutoTidyDiagnostics
+local autoDiagnosticEmit = autoDiagnosticHelper.emit
+autoDiagnosticHelper.emit = function(event, fields)
+    if event == "tailoring.job" then
+        automaticJobTrace[#automaticJobTrace + 1] = fields
+    elseif event == "tailoring.state" then
+        automaticStateTrace[#automaticStateTrace + 1] = fields
+    elseif event == "tailoring.resource" then
+        automaticResourceTrace[#automaticResourceTrace + 1] = fields
+    end
+    return autoDiagnosticEmit(event, fields)
+end
 autoTailoring.collectTargets = function() return {} end
 autoTailoring.collectResources = function() return {} end
 autoTailoring.buildCandidates = function()
@@ -784,22 +907,89 @@ autoTailoring.buildCandidates = function()
 end
 autoTailoring.ticks = autoTailoring.POLL_INTERVAL - 1
 autoTailoring.onPlayerUpdate(player)
+local selectedTrace, queuedTrace
+for _, fields in ipairs(automaticJobTrace) do
+    if fields.phase == "selected" then selectedTrace = fields end
+    if fields.phase == "queued" then queuedTrace = fields end
+end
+expect(selectedTrace and selectedTrace.item == autoClothing and selectedTrace.target == autoClothing
+        and selectedTrace.targetWorn == nil
+        and queuedTrace and queuedTrace.item == autoClothing and queuedTrace.target == autoClothing
+        and queuedTrace.targetWorn == true,
+    "native automatic trace carries protected garment identity and only queued event claims observed worn membership")
+local nativeQueuedTrace
+for _, line in ipairs(traceOutput) do
+    if line:find("event=tailoring.job", 1, true) and line:find("phase=queued", 1, true)
+            and line:find("itemId=74001", 1, true) then
+        nativeQueuedTrace = line
+    end
+end
+expect(nativeQueuedTrace and nativeQueuedTrace:find("type=Base.TestJacket", 1, true)
+        and nativeQueuedTrace:find("targetWorn=true", 1, true),
+    "serialized queued trace includes the fixture garment ID/type and the observed worn result")
 local autoTransaction = runtime.transactions[player]
 expect(autoTransaction and autoTransaction.kind == "tailoring" and autoTailoring.pending,
     "actual AutoTailoring dispatch enters the real Auto Tidy transaction")
 actionQueue = nativeQueue.queues[player]
+expect(autoTailoring.pending.removeAction and autoTailoring.pending.repairAction == nil
+        and #autoTailoring.pending.actions == 1
+        and nativeQueue.hasAction(autoTailoring.pending.removeAction),
+    "automatic removal starts alone; its dependent repair is not pre-enqueued")
 local firstRepair, observedFallback
 while actionQueue.queue[1] do
     local action = actionQueue.queue[1]
     if action.isValidStart then expect(action:isValidStart(), "automatic native action start validation succeeds") end
-    if action.complete then expect(action:complete() ~= false, "automatic native action completion succeeds") end
+    if action.modelusJob and action.modelusPending.removeAction ~= action and not action.modelusFallback then
+        expect(autoClothing.patch == nil and autoFabric:getContainer() == root
+                and autoThread.uses == 3,
+            "post-removal repair starts against the removed-patch state with reserved materials untouched")
+    end
     action:perform()
+    if action.modelusJob and action.modelusPending.removeAction == action then
+        expect(autoTailoring.pending ~= nil and autoTailoring.pending.repairAction == nil
+                and actionQueue.queue[1] == nil and autoClothing.patch == originalPatch,
+            "native removal perform advances with old patch intact and no dependent repair to reset the queue")
+    end
+    if action.modelusJob and action.modelusPending.removeAction ~= action and not action.modelusFallback then
+        expect(autoClothing.patch == nil and autoFabric:getContainer() == root
+                and autoThread.uses == 3,
+            "native primary repair perform leaves garment and reserved resources unchanged before complete")
+    end
+    if action.complete then expect(action:complete() ~= false, "automatic native action completion succeeds") end
+    if action.modelusJob and action.modelusPending.removeAction == action then
+        local submittedRepair = autoTailoring.pending and autoTailoring.pending.repairAction
+        expect(autoClothing.patch == nil and submittedRepair
+                and actionQueue.queue[1] == submittedRepair
+                and autoTransaction.tracked[submittedRepair]
+                and autoTransaction.collectionClosed == true
+                and runtime.transactions[player] == autoTransaction
+                and autoTransaction.state == "running",
+            "successful removal completion submits one repair under the original live Tidy transaction")
+        local queuedCount = #actionQueue.queue
+        local repeatedResult = action:complete()
+        expect(repeatedResult == true and #actionQueue.queue == queuedCount
+                and autoTailoring.pending.repairAction == submittedRepair,
+            "repeated native removal completion cannot duplicate effects or its dependent repair")
+    end
+    if action.modelusJob and action.modelusPending.removeAction ~= action then
+        local queuedCount = #actionQueue.queue
+        expect(action:complete() == true and #actionQueue.queue == queuedCount,
+            "repeated native repair completion cannot duplicate effects or a fallback stage")
+        if not action.modelusFallback and autoTailoring.pending
+                and autoTailoring.pending.fallbackAction then
+            local submittedFallback = autoTailoring.pending.fallbackAction
+            expect(actionQueue.queue[1] == submittedFallback
+                    and autoTransaction.tracked[submittedFallback]
+                    and runtime.transactions[player] == autoTransaction
+                    and autoTransaction.state == "running",
+                "post-effect padding continuation is queued and tracked under the same transaction")
+        end
+    end
     if action.modelusJob and not action.modelusFallback
             and action.clothing == autoClothing then
         firstRepair = action
         observedFallback = autoTailoring.pending and autoTailoring.pending.fallbackAction
     end
-    actionQueue:onCompleted(action)
     if observedFallback and action == firstRepair then
         expect(actionQueue.queue[1] == observedFallback and autoTransaction.tracked[observedFallback]
             and not autoTransaction.tracked[observedFallback].settled,
@@ -842,6 +1032,96 @@ expect(runtime.transactions[player] == nil and autoNeedle:getContainer() == auto
     and autoThread:getContainer() == autoBag and secondThread:getContainer() == autoNeedleBag
     and scans == 1,
     "actual automated transaction restores surviving resources to exact origins and retires")
+do
+    local statesByPhase, resourcesByPhase = {}, {}
+    for _, fields in ipairs(automaticStateTrace) do
+        if fields.item == autoClothing then statesByPhase[fields.phase] = fields end
+    end
+    for _, fields in ipairs(automaticResourceTrace) do
+        resourcesByPhase[fields.phase] = resourcesByPhase[fields.phase] or {}
+        table.insert(resourcesByPhase[fields.phase], fields)
+    end
+    local selectedState = statesByPhase.selected
+    local removedState = statesByPhase["after-remove"]
+    local repairedState = statesByPhase["after-repair"]
+    local fallbackState = statesByPhase["after-fallback"]
+    expect(selectedState and selectedState.hole == false and selectedState.patched == true
+            and selectedState.scratch == 1 and selectedState.bite == 1,
+        "selected state captures the fixture's pre-native hole, patch, and protection values")
+    expect(removedState and removedState.completed == true and removedState.hole == false
+            and removedState.patched == false and removedState.scratch == 0 and removedState.bite == 0,
+        "post-removal state proves native completion changed patch and observed protection from the selected state")
+    expect(repairedState and repairedState.completed == true and repairedState.hole == false
+            and repairedState.patched == false and repairedState.scratch == 0 and repairedState.bite == 0
+            and repairedState.expectedScratch == 5 and repairedState.expectedBite == 2,
+        "post-primary native repair state distinguishes observed protection from expected predictions")
+    expect(fallbackState and fallbackState.completed == true and fallbackState.hole == false
+            and fallbackState.patched == true and fallbackState.scratch == 5 and fallbackState.bite == 2
+            and fallbackState.expectedScratch == 5 and fallbackState.expectedBite == 2,
+        "post-fallback native completion reports actual patch defenses separately from matching predictions")
+
+    local afterRemoveTrace, afterRepairTrace, afterFallbackTrace, postRepairResourceTrace
+    local garmentTraceRef
+    for index, line in ipairs(traceOutput) do
+        if line:find("event=tailoring.state", 1, true)
+                and line:find("phase=selected", 1, true)
+                and line:find("itemId=74001", 1, true)
+                and line:find("part=Torso_Upper", 1, true) then
+            garmentTraceRef = line:match("item=(%d+)")
+        end
+        if line:find("event=tailoring.state", 1, true)
+                and line:find("phase=after-remove", 1, true)
+                and line:find("itemId=74001", 1, true)
+                and line:find("part=Torso_Upper", 1, true)
+                and line:find("partIndex=1", 1, true)
+                and line:find("completed=true", 1, true)
+                and line:find("hole=false", 1, true)
+                and line:find("patched=false", 1, true)
+                and line:find("scratch=0", 1, true)
+                and line:find("bite=0", 1, true) then afterRemoveTrace = index end
+        if line:find("event=tailoring.state", 1, true)
+                and line:find("phase=after-repair", 1, true)
+                and line:find("itemId=74001", 1, true)
+                and line:find("part=Torso_Upper", 1, true)
+                and line:find("completed=true", 1, true)
+                and line:find("hole=false", 1, true)
+                and line:find("patched=false", 1, true)
+                and line:find("scratch=0", 1, true)
+                and line:find("bite=0", 1, true)
+                and line:find("expectedScratch=5", 1, true)
+                and line:find("expectedBite=2", 1, true) then afterRepairTrace = index end
+        if line:find("event=tailoring.state", 1, true)
+                and line:find("phase=after-fallback", 1, true)
+                and line:find("itemId=74001", 1, true)
+                and line:find("part=Torso_Upper", 1, true)
+                and line:find("completed=true", 1, true)
+                and line:find("hole=false", 1, true)
+                and line:find("patched=true", 1, true)
+                and line:find("scratch=5", 1, true)
+                and line:find("bite=2", 1, true)
+                and line:find("expectedScratch=5", 1, true)
+                and line:find("expectedBite=2", 1, true) then afterFallbackTrace = index end
+        if line:find("event=tailoring.resource", 1, true)
+                and line:find("phase=after-repair", 1, true)
+                and line:find("role=fabric", 1, true)
+                and line:find("type=Base.RippedSheets", 1, true) then
+            local resourceRef = line:match("item=(%d+)")
+            if resourceRef and resourceRef ~= garmentTraceRef then postRepairResourceTrace = index end
+        end
+    end
+    local actualResources = resourcesByPhase["after-repair"] or {}
+    local observedFabricResource = false
+    for _, resource in ipairs(actualResources) do
+        if resource.item == autoFabric then observedFabricResource = true end
+    end
+    expect(afterRemoveTrace and afterRepairTrace and afterFallbackTrace
+            and afterRemoveTrace < afterRepairTrace and afterRepairTrace < afterFallbackTrace
+            and garmentTraceRef and postRepairResourceTrace
+            and afterRepairTrace < postRepairResourceTrace
+            and observedFabricResource,
+        "rendered records identify the realistic part, completed native states, and actual fabric resource in lifecycle order")
+end
+autoDiagnosticHelper.emit = autoDiagnosticEmit
 
 local secondClothing, secondPart = newClothing()
 local primaryReservedFabric = item("Base.RippedSheets", autoBag)
@@ -850,12 +1130,12 @@ local unusedReservedFabric = item("Base.RippedSheets", autoNeedleBag)
 local unusedReservedThread = item("Base.Thread", autoNeedleBag, 2)
 wornClothing = secondClothing
 local candidateWithoutFallback = {
-    target = { clothing = secondClothing, part = secondPart, patch = nil,
+    target = { clothing = secondClothing, part = secondPart, partIndex=1, patch = nil,
         oldPatch = nil, before = { scratch = 0, bite = 0 }, hole = true },
     fabric = primaryReservedFabric, thread = primaryReservedThread, needle = autoNeedle,
     secondFabric = unusedReservedFabric, secondThread = unusedReservedThread,
     material = { fabricType = "Cotton" }, removePatch = false,
-    restoreFallback = false, repairHole = false, fullRestore = false,
+    restoreFallback = false, repairHole = false, fullRestore = false, after={ scratch=5, bite=2 },
 }
 candidatesByScan[2] = { candidateWithoutFallback }
 autoTailoring.ticks = autoTailoring.POLL_INTERVAL - 1
@@ -867,9 +1147,8 @@ actionQueue = nativeQueue.queues[player]
 while actionQueue.queue[1] do
     local action = actionQueue.queue[1]
     if action.isValidStart then expect(action:isValidStart(), "reserved-resource action validates at start") end
-    if action.complete then expect(action:complete() ~= false, "reserved-resource native action completes") end
     action:perform()
-    actionQueue:onCompleted(action)
+    if action.complete then expect(action:complete() ~= false, "reserved-resource native action completes") end
     if actionQueue.queue[1] then runtime.update(player) end
 end
 expect(autoTailoring.pending == nil and unusedReservedFabric:getContainer() == root
@@ -905,6 +1184,270 @@ expect(scans == 3, "AutoTailoring resumes candidate evaluation after restoration
 -- Native ordering characterization: installed base perform advances the real Lua queue synchronously.
 assert(load(extractBaseActionMethod("perform"), "installed-ISBaseTimedAction-perform", "t", nativeEnv))()
 assert(load(extractBaseActionMethod("stop"), "installed-ISBaseTimedAction-stop", "t", nativeEnv))()
+assert(load(extractBaseActionMethod("forceStop"), "installed-ISBaseTimedAction-forceStop", "t", nativeEnv))()
+
+-- Source-backed automatic worn guards use the installed removal/repair parents.
+do
+setup()
+tidyEnv.ISRemovePatch = nativeRemoveClass
+tidyEnv.ISRepairClothing = repairClass
+autoEnv.ModelusAutoTailoring = {}
+autoChunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-tailoring/AutoTailoring.lua"))
+setfenv(autoChunk, autoEnv)
+autoTailoring = autoChunk()
+local sourceWorn
+local function attachWornRegistry()
+    player.getWornItems = function()
+        local values = sourceWorn and { sourceWorn } or {}
+        return { size=function() return #values end, getItemByIndex=function(_, index)
+            return values[index + 1]
+        end, getLocation=function() return "Torso_Upper" end }
+    end
+    player.setIsFarming = function() end
+end
+attachWornRegistry()
+local function reloadNativeAutoTailoring()
+    tidyEnv.ISRemovePatch = nativeRemoveClass
+    tidyEnv.ISRepairClothing = repairClass
+    autoEnv.ModelusAutoTailoring = {}
+    local sourcePath = os.getenv("MODELUS_AUTO_TAILORING_SOURCE")
+        or "mods/modelus/common/media/lua/client/auto-tailoring/AutoTailoring.lua"
+    autoChunk = assert(loadfile(sourcePath))
+    setfenv(autoChunk, autoEnv)
+    autoTailoring = autoChunk()
+    attachWornRegistry()
+end
+local function nativeAutomaticJob(removal, fallback)
+    local garment, garmentPart = newClothing()
+    garment.id = 74100 + (removal and 10 or 0) + (fallback and 1 or 0)
+    local patch = {
+        getFabricType=function() return "Cotton" end,
+        getScratchDefense=function() return 1 end,
+        getBiteDefense=function() return 1 end,
+    }
+    if removal or fallback then garment.patch = patch; garment.hole = false end
+    local firstFabric = item("Base.RippedSheets", root)
+    local firstThread = item("Base.Thread", root, 3)
+    local sourceNeedle = item("Base.Needle", root)
+    local secondFabric = item("Base.RippedSheets", root)
+    local secondThread = item("Base.Thread", root, 2)
+    sourceWorn = garment
+    local buildCalls = 0
+    local job = {
+        player=player, target={ clothing=garment, part=garmentPart, partIndex=1, patch=patch,
+            oldPatch=patch, before={ scratch=1, bite=1 }, hole=not removal },
+        fabric=firstFabric, thread=firstThread, needle=sourceNeedle,
+        secondFabric=secondFabric, secondThread=secondThread,
+        reservationItems={ firstFabric, firstThread, sourceNeedle, secondFabric, secondThread },
+        material={ fabricType="Cotton" }, removePatch=removal, restoreFallback=fallback,
+        repairHole=removal, fullRestore=false, after={ scratch=5, bite=2 },
+    }
+    autoTailoring.collectTargets = function() return {} end
+    autoTailoring.collectResources = function() return {} end
+    autoTailoring.buildCandidates = function()
+        buildCalls = buildCalls + 1
+        return { job }
+    end
+    autoTailoring.ticks = autoTailoring.POLL_INTERVAL - 1
+    autoTailoring.onPlayerUpdate(player)
+    local pending = autoTailoring.pending
+    local queueForPlayer = nativeQueue.queues[player]
+    return garment, job, pending, queueForPlayer, buildCalls
+end
+
+if os.getenv("MODELUS_AUTO_TAILORING_SOURCE") then
+    setup()
+    sourceWorn = nil
+    reloadNativeAutoTailoring()
+    local garment, _, pending, queueForPlayer = nativeAutomaticJob(true, false)
+    local removeAction, prequeuedRepair = queueForPlayer.queue[1], queueForPlayer.queue[2]
+    expect(removeAction and prequeuedRepair and pending
+            and removeAction.modelusPending == pending
+            and prequeuedRepair.modelusPending == pending,
+        "baseline control confirms original production queues removal and dependent repair together")
+    removeAction:perform()
+    expect(#queueForPlayer.queue == 0 and garment.patch ~= nil
+            and pending.phase ~= "repair",
+        "baseline red: native removal perform validates against the old patch and resets/cancels the queued repair before complete")
+    return assertions
+end
+
+setup()
+sourceWorn = nil
+reloadNativeAutoTailoring()
+local nativeTraceHelper = tidyEnv.ModelusAutoTidyDiagnostics
+local nativeTraceEmit = nativeTraceHelper.emit
+nativeTraceHelper.emit = function(event, fields)
+    local result = nativeTraceEmit(event, fields)
+    if event == "tailoring.job" and fields and fields.phase == "selected" then
+        sourceWorn = nil
+    end
+    return result
+end
+local rejectedNativeGarment, _, rejectedNativePending, rejectedNativeQueue =
+    nativeAutomaticJob(false, false)
+nativeTraceHelper.emit = nativeTraceEmit
+local rejectedTransaction = runtime.transactions[player]
+expect(rejectedNativeGarment and rejectedNativePending == nil and #rejectedNativeQueue.queue == 0
+        and rejectedTransaction and rejectedTransaction.kind == "tailoring",
+    "native automatic selection that loses worn membership before queueing creates no action or pending")
+local rejectedNativeTrace
+for _, line in ipairs(traceOutput) do
+    if line:find("event=tailoring.job", 1, true)
+            and line:find("phase=rejected", 1, true)
+            and line:find("reason=target-not-worn", 1, true)
+            and line:find("itemId=" .. tostring(rejectedNativeGarment.id), 1, true) then
+        rejectedNativeTrace = line
+    end
+end
+expect(rejectedNativeTrace and rejectedNativeTrace:find("type=Base.TestJacket", 1, true)
+        and rejectedNativeTrace:find("targetWorn=false", 1, true),
+    "native rejected trace records the garment ID/type and fresh negative worn observation")
+runtime.update(player)
+expect(runtime.transactions[player] == nil,
+    "empty native transaction from stale queue rejection retires without actions")
+
+setup()
+sourceWorn = nil
+reloadNativeAutoTailoring()
+local nativeLostRemoval, _, nativeRemovalPending, nativeRemovalQueue, nativeRemovalBuildCalls =
+    nativeAutomaticJob(true, false)
+local nativeRemoveAction = nativeRemovalQueue.queue[1]
+expect(nativeRemoveAction and nativeRemoveAction.modelusJob
+        and nativeRemoveAction:isValidStart(),
+    "automatic removal is derived from installed ISRemovePatch and validates while currently worn "
+        .. tostring(nativeRemoveAction ~= nil) .. "/" .. tostring(nativeRemoveAction and nativeRemoveAction:isValidStart())
+        .. "/" .. tostring(nativeRemovalPending ~= nil) .. "/" .. tostring(#nativeRemovalQueue.queue)
+        .. "/" .. tostring(sourceWorn ~= nil) .. "/" .. tostring(runtime.transactions[player])
+        .. "/" .. tostring(nativeRemovalBuildCalls) .. "/" .. tostring(autoTailoring.suspended)
+        .. "/" .. tostring(autoTailoring.ticks))
+nativeRemoveAction:start()
+sourceWorn = nil
+local patchBeforeNativeReject = nativeLostRemoval.patch
+expect(nativeRemoveAction:complete() == false and nativeLostRemoval.patch == patchBeforeNativeReject
+        and nativeLostRemoval.hole == false and nativeRemovalPending ~= nil
+        and autoTailoring.pending == nil,
+    "installed ISRemovePatch.complete is suppressed after worn loss without removing its patch")
+runtime.abort(player, "native-lost-worn-removal")
+nativeRemovalQueue:resetQueue()
+runtime.update(player)
+expect(runtime.transactions[player] == nil,
+    "native lost-worn removal cancellation retires under the existing Runtime abort rules")
+
+setup()
+sourceWorn = nil
+reloadNativeAutoTailoring()
+local nativeLostBeforeStart, _, nativeStartPending, nativeStartQueue =
+    nativeAutomaticJob(true, false)
+local nativeStartRemoval = nativeStartQueue.queue[1]
+expect(nativeStartRemoval and nativeStartRemoval:isValidStart(),
+    "native removal action passes start validation before its worn registry changes")
+sourceWorn = nil
+nativeStartRemoval.action = {
+    forceStop = function() nativeStartQueue:resetQueue() end,
+}
+expect(not nativeStartRemoval:isValidStart(),
+    "installed-source-derived removal rejects its exact garment after worn membership is lost")
+nativeStartRemoval:start()
+local nativeStartTransaction = runtime.transactions[player]
+expect(nativeLostBeforeStart.patch ~= nil and nativeLostBeforeStart.hole == false
+        and autoTailoring.pending == nil and #nativeStartQueue.queue == 0
+        and nativeStartPending ~= nil and nativeStartTransaction ~= nil,
+    "native forceStop/reset cancels the stale removal without parent effects or unrelated queue-survival assumptions: "
+        .. tostring(nativeLostBeforeStart.patch ~= nil) .. "/" .. tostring(nativeLostBeforeStart.hole == false)
+        .. "/" .. tostring(autoTailoring.pending == nil) .. "/" .. tostring(#nativeStartQueue.queue)
+        .. "/" .. tostring(nativeStartPending ~= nil) .. "/" .. tostring(nativeStartTransaction ~= nil))
+runtime.update(player)
+expect(runtime.transactions[player] == nil,
+    "native lost-before-start queue reset retires its aborted transaction")
+
+setup()
+sourceWorn = nil
+reloadNativeAutoTailoring()
+local nativeLostRepair, _, nativeRepairPending, nativeRepairQueue =
+    nativeAutomaticJob(false, false)
+local nativeRepairActionForLoss = nativeRepairQueue.queue[1]
+expect(nativeRepairActionForLoss and nativeRepairActionForLoss:isValidStart(),
+    "automatic repair is valid with the exact target identity currently worn")
+nativeRepairActionForLoss:start()
+sourceWorn = nil
+local lostRepairFabric, lostRepairThread = nativeRepairActionForLoss.fabric,
+    nativeRepairActionForLoss.thread
+local lostRepairUses, lostRepairHole, lostRepairPatch = lostRepairThread.uses,
+    nativeLostRepair.hole, nativeLostRepair.patch
+expect(nativeRepairActionForLoss:complete() == false
+        and nativeLostRepair.hole == lostRepairHole and nativeLostRepair.patch == lostRepairPatch
+        and lostRepairFabric:getContainer() == root and lostRepairThread.uses == lostRepairUses,
+    "installed repair complete effects are suppressed after worn loss without fabric/thread/XP effects")
+runtime.abort(player, "native-lost-worn-repair")
+nativeRepairQueue:resetQueue()
+runtime.update(player)
+expect(runtime.transactions[player] == nil and nativeRepairPending ~= nil
+        and autoTailoring.pending == nil,
+    "native lost-worn repair cancellation retires without synthesizing restoration")
+
+setup()
+sourceWorn = nil
+reloadNativeAutoTailoring()
+local nativeLostFallback, _, nativeFallbackPending, nativeFallbackQueue =
+    nativeAutomaticJob(true, true)
+local nativeUpgradeRemoval = nativeFallbackQueue.queue[1]
+expect(nativeUpgradeRemoval and nativeUpgradeRemoval:isValidStart(),
+    "native fallback fixture starts with a valid worn upgrade-removal action")
+nativeUpgradeRemoval:start()
+nativeUpgradeRemoval:perform()
+local nativeRemovalComplete = nativeUpgradeRemoval:complete()
+local nativeRemovalLogs = {}
+for index = math.max(1, #traceOutput - 6), #traceOutput do
+    nativeRemovalLogs[#nativeRemovalLogs + 1] = traceOutput[index]
+end
+expect(nativeRemovalComplete ~= false and nativeLostFallback.patch == nil,
+    "installed removal source completes after perform while worn before testing its repair fallback: result="
+        .. tostring(nativeRemovalComplete) .. " patch=" .. tostring(nativeLostFallback.patch)
+        .. " pending=" .. tostring(autoTailoring.pending ~= nil)
+        .. " suspended=" .. tostring(autoTailoring.suspended)
+        .. " logs=" .. table.concat(nativeRemovalLogs, " || "))
+local nativePrimaryRepair = nativeFallbackQueue.queue[1]
+expect(nativePrimaryRepair and nativePrimaryRepair.modelusJob
+        and not nativePrimaryRepair.modelusFallback,
+    "native queue advances from removal into the primary repair")
+sourceWorn = nil
+local nativeQueueSizeBeforeFallbackPerform = #nativeFallbackQueue.queue
+local originalNativeAddAfter = nativeQueue.addAfter
+local nativeAddAfterCalls = 0
+nativeQueue.addAfter = function(...)
+    nativeAddAfterCalls = nativeAddAfterCalls + 1
+    return originalNativeAddAfter(...)
+end
+nativePrimaryRepair:perform()
+nativeQueue.addAfter = originalNativeAddAfter
+local stalePrimaryFabric = nativePrimaryRepair.fabric:getContainer()
+local stalePrimaryUses = nativePrimaryRepair.thread.uses
+expect(nativePrimaryRepair:complete() == false and nativeFallbackPending.fallbackAction == nil
+        and nativeAddAfterCalls == 0 and #nativeFallbackQueue.queue <= nativeQueueSizeBeforeFallbackPerform
+        and not nativeFallbackPending.job.target.clothing.patch
+        and nativePrimaryRepair.fabric:getContainer() == stalePrimaryFabric
+        and nativePrimaryRepair.thread.uses == stalePrimaryUses,
+    "native repair completion after worn loss requests no fallback or applies parent effects")
+runtime.abort(player, "native-lost-worn-fallback")
+nativeFallbackQueue:resetQueue()
+runtime.update(player)
+expect(runtime.transactions[player] == nil,
+    "lost-worn native fallback transaction retires through ordinary cancellation")
+
+end
+tidyEnv.ISRemovePatch = removeClass
+autoEnv.ModelusAutoTailoring = {}
+autoChunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-tailoring/AutoTailoring.lua"))
+setfenv(autoChunk, autoEnv)
+autoTailoring = autoChunk()
+autoTailoring.collectTargets = function() return {} end
+autoTailoring.collectResources = function() return {} end
+autoTailoring.buildCandidates = function()
+    scans = scans + 1
+    return candidatesByScan[scans] or {}
+end
+
 setup()
 local nativeClothing, nativePart = newClothing()
 local nativeFabric = item("Base.RippedSheets", root)
@@ -1122,15 +1665,20 @@ expect(restoreObservation and restoreObservation.observation == "at-origin"
     "internal return action emits its per-action post-perform observation with exact container and settlement")
 runtime.update(player)
 transferClass.checkQueueList = nativeCheckQueueList
-local function runNativeFallback(traceEnabled)
+local function runNativeFallback(traceEnabled, loseWornBeforeFallbackStart, rejectFallbackAdd)
     setup()
+    autoTailoring.pending = nil
+    autoTailoring.suspended = false
+    autoTailoring.ticks = 0
+    expect(runtime.transactions[player] == nil,
+        "fallback characterization begins after the prior native operation retires")
     tidyEnv.ModelusAutoTidyDiagnostics.enabled = traceEnabled
     local traceStart = #traceOutput
     local emitted = {}
     local helper = tidyEnv.ModelusAutoTidyDiagnostics
     local originalEmit = helper.emit
     helper.emit = function(event, fields)
-        if event == "tailoring.fallback" or event == "queue.result" then
+        if event == "tailoring.fallback" or event == "tailoring.stage" or event == "queue.result" then
             emitted[#emitted + 1] = { event=event, fields=fields }
         end
         return originalEmit(event, fields)
@@ -1140,6 +1688,7 @@ local function runNativeFallback(traceEnabled)
     bags[#bags + 1] = primaryBag
     bags[#bags + 1] = reservedBag
     local clothing, part = newClothing()
+    clothing.id = traceEnabled and 74201 or 74202
     local oldPatch = {
         getFabricType=function() return "Cotton" end,
         getScratchDefense=function() return 1 end,
@@ -1165,9 +1714,10 @@ local function runNativeFallback(traceEnabled)
     end
     clothing.canFullyRestore = function() return true end
     wornClothing = clothing
+    local currentWorn = clothing
     player.getWornItems = function()
         return { size=function() return 1 end,
-            getItemByIndex=function(_, index) return index == 0 and clothing or nil end,
+            getItemByIndex=function(_, index) return index == 0 and currentWorn or nil end,
             getLocation=function() return "Torso_Upper" end }
     end
     local fallbackCandidate = {
@@ -1187,9 +1737,14 @@ local function runNativeFallback(traceEnabled)
     expect(transaction and transaction.kind == "tailoring" and queue.queue[1],
         "fallback characterization starts a real automatic Tidy transaction")
     local removeAction = queue.queue[1]
-    expect(removeAction.complete and removeAction:complete() ~= false,
-        "native removal completion establishes the no-patch fallback precondition")
     removeAction:perform()
+    local removalResult = removeAction:complete()
+    expect(removalResult ~= false,
+        "native removal completion establishes the post-removal primary repair: result="
+            .. tostring(removalResult) .. " phase=" .. tostring(autoTailoring.pending and autoTailoring.pending.phase)
+            .. " suspended=" .. tostring(autoTailoring.suspended)
+            .. " tx=" .. tostring(transaction.state) .. "/" .. tostring(transaction.abortReason)
+            .. " queued=" .. tostring(#queue.queue))
     local primaryRepair = queue.queue[1]
     expect(primaryRepair and primaryRepair.modelusJob
         and primaryRepair.modelusJob.target.clothing == clothing
@@ -1198,37 +1753,10 @@ local function runNativeFallback(traceEnabled)
     local timeline = { "primary-perform" }
     primaryRepair:perform()
     local pending = autoTailoring.pending
-    local fallback = pending and pending.fallbackAction
-    local addAfterAccepted = fallback ~= nil
-    local nextAction = queue.queue[1]
+    expect(pending and pending.fallbackAction == nil and #queue.queue == 0,
+        "primary perform does not enqueue fallback before native primary effects")
     local queueAfterPerform = #queue.queue
     local txAfterPerform = transaction.state
-    local fallbackEventObserved, addAfterResultObserved = false, false
-    for _, record in ipairs(emitted) do
-        local fields = record.fields or {}
-        if record.event == "tailoring.fallback" and fields.phase == "request"
-                and fields.accepted == true then
-            fallbackEventObserved = true
-        end
-        if record.event == "queue.result" and fields.method == "addAfter"
-                and fields.accepted == true and fields.membership == true then
-            addAfterResultObserved = true
-        end
-    end
-    for index = traceStart + 1, #traceOutput do
-        local line = traceOutput[index]
-        if line:find("event=tailoring.fallback", 1, true)
-                and line:find("phase=request", 1, true)
-                and line:find("accepted=true", 1, true) then
-            fallbackEventObserved = true
-        end
-        if line:find("event=queue.result", 1, true)
-                and line:find("method=addAfter", 1, true)
-                and line:find("accepted=true", 1, true)
-                and line:find("membership=true", 1, true) then
-            addAfterResultObserved = true
-        end
-    end
     local effectsBeforeComplete = {
         patch=clothing.patch,
         primaryFabric=primaryFabric:getContainer(),
@@ -1236,8 +1764,93 @@ local function runNativeFallback(traceEnabled)
         secondUses=secondThread.uses,
     }
     timeline[#timeline + 1] = "primary-complete"
-    expect(primaryRepair:complete() ~= false,
-        "primary repair completion occurs after fallback request and native perform")
+    local originalNativeAdd
+    if rejectFallbackAdd then
+        originalNativeAdd = nativeQueue.add
+        nativeQueue.add = function(action, ...)
+            if action and action.modelusFallback then return nil end
+            return originalNativeAdd(action, ...)
+        end
+    end
+    local primaryCompleteResult = primaryRepair:complete()
+    if rejectFallbackAdd then nativeQueue.add = originalNativeAdd end
+    if rejectFallbackAdd then
+        local rejectedReason = false
+        for _, record in ipairs(emitted) do
+            local fields = record.fields or {}
+            if record.event == "tailoring.stage" and fields.phase == "fallback"
+                    and fields.accepted == false and fields.reason == "enqueue-rejected" then
+                rejectedReason = true
+            end
+        end
+        expect(primaryCompleteResult == false and rejectedReason,
+            "rejected continuation reports enqueue-rejected on the stage record itself")
+        helper.emit = originalEmit
+        runtime.update(player)
+        return { rejectedReasonObserved=rejectedReason, completionRejected=primaryCompleteResult == false }
+    end
+    expect(primaryCompleteResult ~= false,
+        "primary native repair completes before fallback eligibility is evaluated")
+    local fallback = pending and pending.fallbackAction
+    local addAfterAccepted = fallback ~= nil
+    local nextAction = queue.queue[1]
+    if loseWornBeforeFallbackStart then
+        expect(fallback and nextAction == fallback,
+            "native fallback is queued while its exact target is still worn")
+        local completedPatch = clothing.patch
+        local completedSecondFabric = secondFabric:getContainer()
+        local completedSecondUses = secondThread.uses
+        local completedUseCount = useCount
+        currentWorn = nil
+        fallback.action = { forceStop = function() queue:resetQueue() end }
+        expect(not fallback:isValidStart(),
+            "installed-source-derived fallback rejects its exact garment after worn membership is lost")
+        fallback:start()
+        expect(fallback:complete() == false and clothing.patch == completedPatch
+                and secondFabric:getContainer() == completedSecondFabric
+                and secondThread.uses == completedSecondUses and useCount == completedUseCount,
+            "stale queued native fallback causes no additional patch, fabric, thread, or parent completion effect")
+        runtime.update(player)
+        expect(runtime.transactions[player] == nil and autoTailoring.pending == nil,
+            "stale queued native fallback retires through native reset and ordinary Runtime cancellation")
+        helper.emit = originalEmit
+        return { rejectedAfterQueue=true }
+    end
+    local fallbackEventObserved, addAfterResultObserved, fallbackIdentityObserved = false, false, false
+    local acceptedReasonObserved = false
+    for _, record in ipairs(emitted) do
+        local fields = record.fields or {}
+        if record.event == "tailoring.stage" and fields.phase == "fallback"
+                and fields.accepted == true then
+            fallbackEventObserved = true
+            fallbackIdentityObserved = fields.item == clothing and fields.targetWorn == true
+            if fields.reason == "enqueue-accepted" then acceptedReasonObserved = true end
+        end
+        if record.event == "queue.result" and fields.method == "add"
+                and fields.accepted == true and fields.membership == true then
+            addAfterResultObserved = true
+        end
+    end
+    for index = traceStart + 1, #traceOutput do
+        local line = traceOutput[index]
+        if line:find("event=tailoring.stage", 1, true)
+                and line:find("phase=fallback", 1, true)
+                and line:find("accepted=true", 1, true) then
+            fallbackEventObserved = true
+            if line:find("reason=enqueue-accepted", 1, true) then acceptedReasonObserved = true end
+            if line:find("itemId=74201", 1, true)
+                    and line:find("type=Base.TestJacket", 1, true)
+                    and line:find("targetWorn=true", 1, true) then
+                fallbackIdentityObserved = true
+            end
+        end
+        if line:find("event=queue.result", 1, true)
+                and line:find("method=add", 1, true)
+                and line:find("accepted=true", 1, true)
+                and line:find("membership=true", 1, true) then
+            addAfterResultObserved = true
+        end
+    end
     local effectsAfterComplete = {
         patch=clothing.patch,
         primaryFabric=primaryFabric:getContainer(),
@@ -1260,6 +1873,8 @@ local function runNativeFallback(traceEnabled)
         finalTransaction=transaction.state,
         finalQueue=#queue.queue,
         fallbackEventObserved=fallbackEventObserved,
+        fallbackIdentityObserved=fallbackIdentityObserved,
+        acceptedReasonObserved=acceptedReasonObserved,
         addAfterResultObserved=addAfterResultObserved,
         timeline=table.concat(timeline, ","),
     }
@@ -1270,15 +1885,23 @@ local function runNativeFallback(traceEnabled)
     helper.emit = originalEmit
     return snapshot
 end
+do
 local fallbackTraceOn = runNativeFallback(true)
 local fallbackTraceOff = runNativeFallback(false)
+local lostQueuedFallback = runNativeFallback(true, true)
+local rejectedContinuation = runNativeFallback(true, false, true)
 tidyEnv.ModelusAutoTidyDiagnostics.enabled = true
+expect(lostQueuedFallback.rejectedAfterQueue,
+    "native queued-fallback loss scenario executes independently of the tracing comparisons")
+expect(rejectedContinuation.rejectedReasonObserved and rejectedContinuation.completionRejected,
+    "rejected enqueue reason is verified independently of queue.result records")
 expect(fallbackTraceOn.addAfterAccepted and fallbackTraceOn.fallbackTracked
     and fallbackTraceOn.fallbackQueued and fallbackTraceOn.effectsBeforeComplete
     and fallbackTraceOn.effectsAfterComplete
-    and fallbackTraceOn.fallbackEventObserved and fallbackTraceOn.addAfterResultObserved
+    and fallbackTraceOn.fallbackEventObserved and fallbackTraceOn.fallbackIdentityObserved
+    and fallbackTraceOn.addAfterResultObserved and fallbackTraceOn.acceptedReasonObserved
     and fallbackTraceOn.timeline == "primary-perform,primary-complete",
-    "native primary perform requests and tracks fallback before delayed primary effects: "
+    "native primary completion submits fallback only after primary native effects: "
         .. tostring(fallbackTraceOn.addAfterAccepted) .. "/" .. tostring(fallbackTraceOn.fallbackTracked)
         .. "/" .. tostring(fallbackTraceOn.fallbackQueued) .. "/" .. tostring(fallbackTraceOn.effectsBeforeComplete)
         .. "/" .. tostring(fallbackTraceOn.effectsAfterComplete) .. "/"
@@ -1295,6 +1918,7 @@ expect(fallbackTraceOn.addAfterAccepted == fallbackTraceOff.addAfterAccepted
     and fallbackTraceOn.finalTransaction == fallbackTraceOff.finalTransaction
     and fallbackTraceOn.finalQueue == fallbackTraceOff.finalQueue,
     "native fallback state and completion effects are identical with tracing enabled or disabled")
+end
 
 setup()
 autoTailoring.pending = nil
@@ -1331,4 +1955,184 @@ for _, event in ipairs({ "install", "tailoring.gate", "tailoring.job", "tailorin
     end
     expect(observed, "tailoring scenarios emit required diagnostic event " .. event)
 end
+
+setup()
+local threadSourceA = newBagHolder("native repair thread source")
+local threadSourceB = newBagHolder("native consolidation target source")
+local needleSource = newBagHolder("native repair needle source")
+local repairThread = item("Base.Thread", threadSourceA, 1)
+repairThread.nativeClass, repairThread.finalUse = "DrainableComboItem", true
+local needle = item("Base.Needle", needleSource)
+local donor = item("Base.Thread", threadSourceA, 0.25)
+local target = item("Base.Thread", threadSourceB, 0.65)
+for _, spool in ipairs({ donor, target }) do
+    spool.nativeClass, spool.mergeable = "DrainableComboItem", true
+    spool.setUsedDelta = function(self, quantity) self.uses = quantity end
+    spool.UseAndSync = function(self)
+        if self.container then self.container.items[self] = nil end
+        self.container, self.uses = nil, 0
+    end
+end
+local cloth, clothPart = newClothing()
+local fabric = item("Base.RippedSheets", root)
+local repairReturns = { menu.repairClothing(player, cloth, clothPart, fabric, repairThread, needle) }
+local repairTransaction = runtime.transactions[player]
+expect(repairTransaction and repairTransaction.kind == "tailoring"
+        and repairReturns[1] == nil and #queue.queue == 3,
+    "installed native manual repair starts a real Tidy transaction with nested thread and needle preparation")
+actionQueue = nativeQueue.queues[player]
+local repairTransferCount = 0
+while actionQueue.queue[1] and actionQueue.queue[1].item do
+    local transfer = actionQueue.queue[1]
+    transfer:perform()
+    actionQueue:onCompleted(transfer)
+    repairTransferCount = repairTransferCount + 1
+end
+expect(repairTransferCount == 2 and repairTransaction.origins[repairThread]
+        and repairTransaction.origins[needle],
+    "installed transfers commit exact thread and needle origins before repair")
+local nativeRepairAction = actionQueue.queue[1]
+expect(nativeRepairAction and nativeRepairAction:isValid(),
+    "native manual repair remains valid for the unworn test garment")
+nativeRepairAction.setActionAnim = function() end
+player.playSound = function() return nil end
+player.resetModel = function() end
+nativeRepairAction:start()
+nativeRepairAction:perform()
+expect(cloth.patch == nil and repairThread.uses == 1 and needle:getContainer() == root,
+    "installed repair perform advances before completion and has no premature garment/material effect")
+expect(nativeRepairAction:complete() == true and cloth.patch ~= nil
+        and repairThread:getContainer() == nil,
+    "installed native completion repairs the unworn garment and consumes its exact one-use thread")
+actionQueue:onCompleted(nativeRepairAction)
+local consolidation = tidyEnv.require("auto-consolidate/AutoConsolidate")
+consolidation.POLL_INTERVAL = 1
+consolidation.ticks = 0
+local queueBeforeYield, traceBeforeYield = #actionQueue.queue, #traceOutput
+consolidation.onPlayerUpdate(player)
+expect(#actionQueue.queue == queueBeforeYield and repairTransaction.state == "running"
+        and not repairTransaction.superseded,
+    "native completion/queue-idle window does not accept an out-of-context consolidation insertion")
+runtime.update(player)
+expect(repairTransaction.state == "restoring" and #actionQueue.queue == 1,
+    "real Runtime submits native needle restoration before consolidation")
+consolidation.onPlayerUpdate(player)
+expect(#actionQueue.queue == 1 and runtime.transactions[player] == repairTransaction,
+    "native consolidation remains blocked while repair restoration action is queued")
+local nativeNeedleReturn = actionQueue.queue[1]
+nativeNeedleReturn:isValid()
+nativeNeedleReturn:perform()
+actionQueue:onCompleted(nativeNeedleReturn)
+runtime.update(player)
+expect(runtime.transactions[player] == nil and needle:getContainer() == needleSource
+        and repairThread:getContainer() == nil,
+    "native repair retires after returning its surviving needle and does not recreate consumed thread")
+local abortsBeforeConsolidation = 0
+for index = traceBeforeYield + 1, #traceOutput do
+    if traceOutput[index]:find("event=transaction.abort", 1, true) then
+        abortsBeforeConsolidation = abortsBeforeConsolidation + 1
+    end
+end
+expect(abortsBeforeConsolidation == 0,
+    "no external-insertion abort is emitted for the completed native repair operation")
+
+expect(consolidation.queuePair(player, donor, target),
+    "installed-source Auto Consolidate begins after repair restoration retires")
+local consolidationTransaction = runtime.transactions[player]
+expect(consolidationTransaction and consolidationTransaction.kind == "consolidation"
+        and #actionQueue.queue == 3,
+    "real native queue owns both preparation transfers and one eager consolidation action "
+        .. tostring(consolidationTransaction and consolidationTransaction.kind) .. "/"
+        .. tostring(#actionQueue.queue) .. "/" .. tostring(consolidation.pending and consolidation.pending.phase)
+        .. "/" .. tostring(consolidationTransaction and consolidationTransaction.abortReason))
+local nativeDonorTransfer, nativeTargetTransfer =
+    actionQueue.queue[1], actionQueue.queue[2]
+nativeDonorTransfer:perform()
+actionQueue:onCompleted(nativeDonorTransfer)
+nativeTargetTransfer:perform()
+actionQueue:onCompleted(nativeTargetTransfer)
+expect(consolidationTransaction.origins[donor].container == threadSourceA
+        and consolidationTransaction.origins[target].container == threadSourceB,
+    "installed native preparation commits each exact spool container")
+local nativeConsolidateAction = actionQueue.queue[1]
+expect(nativeConsolidateAction and nativeConsolidateAction:isValid(),
+    "installed ISConsolidateDrainable remains valid after the final native preparation transfer")
+nativeConsolidateAction:start()
+nativeConsolidateAction.getJobDelta = function() return 1 end
+nativeConsolidateAction:update()
+expect(donor.uses == 0 and target.uses == 0.9,
+    "installed native update applies the captured quantity transfer, not during enqueue")
+nativeConsolidateAction:perform()
+expect(nativeConsolidateAction:complete() == true and donor:getContainer() == nil,
+    "installed native perform advances before complete and native completion consumes the depleted donor")
+actionQueue:onCompleted(nativeConsolidateAction)
+runtime.update(player)
+expect(consolidationTransaction.state == "restoring" and #actionQueue.queue == 1,
+    "native consolidation settles before Runtime submits exact-origin return action")
+local nativeTargetReturn = actionQueue.queue[1]
+nativeTargetReturn:isValid()
+nativeTargetReturn:perform()
+actionQueue:onCompleted(nativeTargetReturn)
+runtime.update(player)
+expect(runtime.transactions[player] == nil and target:getContainer() == threadSourceB
+        and donor:getContainer() == nil and needle:getContainer() == needleSource,
+    "native restoration returns surviving target and needle without recreating depleted donor")
+local managedKindObserved, successfulReturnObserved = false, false
+for _, line in ipairs(traceOutput) do
+    if line:find("event=operation.entry", 1, true) and line:find("kind=consolidation", 1, true) then
+        managedKindObserved = true
+    end
+    if line:find("event=restore.observed", 1, true)
+            and line:find("observation=at-origin", 1, true) then
+        successfulReturnObserved = true
+    end
+end
+expect(managedKindObserved and successfulReturnObserved,
+    "native-source trace distinguishes consolidation operation and actual at-origin restoration observation")
+
+setup()
+local invalidDonorSource = newBagHolder("invalid native donor source")
+local invalidTargetSource = newBagHolder("valid native target source")
+local invalidDonor = item("Base.Thread", invalidDonorSource, 0.25)
+local invalidTarget = item("Base.Thread", invalidTargetSource, 0.65)
+for _, spool in ipairs({ invalidDonor, invalidTarget }) do
+    spool.nativeClass, spool.mergeable = "DrainableComboItem", true
+    spool.setUsedDelta = function(self, quantity) self.uses = quantity end
+    spool.UseAndSync = function(self)
+        if self.container then self.container.items[self] = nil end
+        self.container, self.uses = nil, 0
+    end
+end
+consolidation.pending = nil
+consolidation.ticks = 0
+expect(consolidation.queuePair(player, invalidDonor, invalidTarget),
+    "invalid native preparation fixture submits the managed pair request")
+local invalidTransaction = runtime.transactions[player]
+actionQueue = nativeQueue.queues[player]
+expect(invalidTransaction and invalidTransaction.kind == "consolidation"
+        and #actionQueue.queue == 3,
+    "invalid native transfer is tracked inside one consolidation operation")
+local invalidPreparation = actionQueue.queue[1]
+local invalidSourceContainer = invalidPreparation.srcContainer
+invalidSourceContainer.items[invalidDonor] = nil
+invalidDonor.container = nil
+expect(not invalidPreparation:isValid(),
+    "installed native transfer validity rejects a donor removed from its captured source")
+local invalidTraceStart = #traceOutput
+actionQueue:resetQueue()
+expect(invalidTransaction.state == "aborted" and invalidTransaction.abortReason ~= nil
+        and invalidDonor:getContainer() == nil and invalidTarget:getContainer() == invalidTargetSource
+        and invalidTarget.uses == 0.65 and consolidation.pending == nil,
+    "native reset after invalid preparation aborts without inventing movement or consolidation effects")
+runtime.update(player)
+expect(runtime.transactions[player] == nil,
+    "invalid-transfer transaction retires under ordinary Runtime cancellation rules")
+local invalidRestoreSubmitted = false
+for index = invalidTraceStart + 1, #traceOutput do
+    if traceOutput[index]:find("event=restore.submit", 1, true) then
+        invalidRestoreSubmitted = true
+    end
+end
+expect(not invalidRestoreSubmitted,
+    "uncommitted invalid transfer produces no synthetic restoration submission")
 return assertions

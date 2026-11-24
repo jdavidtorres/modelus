@@ -27,6 +27,79 @@ local function diagnosticCount(value)
     return ok and count or "unknown"
 end
 
+local function diagnosticMaterialCounts(resources)
+    local ok, materials = pcall(function() return resources.materials end)
+    if not ok or type(materials) ~= "table" then return "unknown", "unknown", "unknown", "unknown" end
+    local function count(fullType)
+        local readOk, value = pcall(function() return materials[fullType] end)
+        if not readOk or type(value) ~= "table" then return "unknown" end
+        local sizeOk, size = pcall(function() return #value end)
+        return sizeOk and size or "unknown"
+    end
+    local cotton = count("Base.RippedSheets")
+    local denim = count("Base.DenimStrips")
+    local leather = count("Base.LeatherStrips")
+    if type(cotton) ~= "number" or type(denim) ~= "number" or type(leather) ~= "number" then
+        return "unknown", cotton, denim, leather
+    end
+    return cotton + denim + leather, cotton, denim, leather
+end
+
+local function safeTraceId(value)
+    local ok, id = pcall(Trace.id, value)
+    return ok and id or "unknown"
+end
+
+local function emitDiagnostic(event, fields)
+    pcall(Trace.emit, event, fields)
+end
+
+local function observed(read)
+    local ok, value = pcall(read)
+    if not ok or value == nil then return "unknown" end
+    return value
+end
+
+local function traceResource(job, transaction, phase, role, item)
+    if not Trace.enabled then return end
+    pcall(function()
+        local membership = "unknown"
+        if item ~= nil then
+            local ok, value = pcall(function() return job.player:getInventory():contains(item) end)
+            if ok and type(value) == "boolean" then membership = value end
+        end
+        emitDiagnostic("tailoring.resource", { job=safeTraceId(job), phase=phase, role=role,
+            item=item, transaction=transaction, inInventory=membership })
+    end)
+end
+
+local function traceJobState(job, phase, transaction, completed)
+    if not Trace.enabled then return end
+    pcall(function()
+        local target, clothing = job.target, job.target.clothing
+        local patchOk, patch = pcall(function() return clothing:getPatchType(target.part) end)
+        local patchAbsent = patchOk and patch == nil
+        local hole = observed(function() return clothing:getVisual():getHole(target.part) > 0 end)
+        local patchScratch = patchAbsent and 0 or (patchOk and observed(function() return patch:getScratchDefense() end) or "unknown")
+        local patchBite = patchAbsent and 0 or (patchOk and observed(function() return patch:getBiteDefense() end) or "unknown")
+        local fields = {
+            job=safeTraceId(job), phase=phase, item=clothing, part=target.part,
+            partIndex=target.partIndex, transaction=transaction,
+            hole=hole, patched=not patchOk and "unknown" or patch ~= nil,
+            scratch=observed(function() return clothing:getDefForPart(target.part, false, false) end),
+            bite=observed(function() return clothing:getDefForPart(target.part, true, false) end),
+            patchScratch=patchScratch, patchBite=patchBite,
+            condition=observed(function() return clothing:getCondition() end),
+            condLossPerHole=observed(function() return clothing:getCondLossPerHole() end),
+            tailoring=observed(function() return job.player:getPerkLevel(Perks.Tailoring) end),
+            expectedScratch=job.after and job.after.scratch or "unknown",
+            expectedBite=job.after and job.after.bite or "unknown",
+        }
+        if completed ~= nil then fields.completed = completed ~= false end
+        emitDiagnostic("tailoring.state", fields)
+    end)
+end
+
 Auto.POLL_INTERVAL = 180
 Auto.ticks = 0
 Auto.pending = nil
@@ -403,9 +476,70 @@ local function createRepairAction(player, job, pending, fallback)
 end
 
 local function cleanup(pending)
-    Trace.emit("tailoring.cleanup", { phase=pending and pending.phase or "unknown",
-        actions=pending and #pending.actions or 0 })
+    if not pending then return end
+    traceJobState(pending.job, "cleanup", pending.transaction)
+    emitDiagnostic("tailoring.cleanup", { job=safeTraceId(pending.job),
+        phase=pending.phase or "unknown", part=pending.job and pending.job.target.part,
+        partIndex=pending.job and pending.job.target.partIndex,
+        transaction=pending.transaction,
+        actions=#pending.actions, action=pending.lastAction or pending.stageAction or pending.removeAction,
+        item=pending.job and pending.job.target.clothing,
+        targetWorn=pending.job and jobStillWorn(pending.job) or false,
+        accepted=pending.acceptedCompletion == true, reason=pending.reason })
     if Auto.pending == pending then Auto.pending = nil end
+end
+
+local function submitContinuation(pending, action, validator, phase)
+    local job = pending.job
+    local runtime = TidyRuntime
+    local transaction = pending.transaction
+    local ownsOperation
+    if transaction then
+        ownsOperation = runtime and runtime.transactions[pending.player] == transaction
+            and transaction.state ~= "aborted" and transaction.state ~= "finished"
+            and runtime.context == transaction
+    else
+        ownsOperation = not (runtime and runtime.transactions[pending.player])
+    end
+    local queueEmpty = localActionQueueEmpty(pending.player)
+    local valid = Auto.pending == pending and not Auto.suspended and jobStillWorn(job)
+        and validator() and queueEmpty and ownsOperation
+    if not valid then
+        emitDiagnostic("tailoring.stage", { job=safeTraceId(job), part=job.target.part,
+            partIndex=job.target.partIndex, transaction=transaction,
+            phase=phase, action=action, item=job.target.clothing,
+            targetWorn=jobStillWorn(job), accepted=false, reason="continuation-guard" })
+        if transaction and ownsOperation then runtime.abort(pending.player, "tailoring-continuation-rejected") end
+        cleanup(pending)
+        return false
+    end
+    pending.phase = phase
+    pending.stageAction = action
+    pending.lastAction = action
+    pending.actions[#pending.actions + 1] = action
+    if phase == "repair" then pending.repairAction = action end
+    if phase == "fallback" then pending.fallbackAction = action end
+    local ok, result = pcall(ISTimedActionQueue.add, action)
+    local accepted = ok and result ~= false
+    if accepted and type(ISTimedActionQueue.hasAction) == "function" then
+        local checkOk, queued = pcall(ISTimedActionQueue.hasAction, action)
+        accepted = checkOk and (queued or action.started == true)
+    end
+    emitDiagnostic("tailoring.stage", { job=safeTraceId(job), part=job.target.part,
+        partIndex=job.target.partIndex, transaction=transaction,
+        phase=phase, action=action, item=job.target.clothing,
+        targetWorn=true, accepted=accepted,
+        reason=accepted and "enqueue-accepted" or "enqueue-rejected" })
+    if not accepted then
+        pending.reason = "enqueue-rejected"
+        if transaction and runtime and runtime.transactions[pending.player] == transaction
+                and transaction.state ~= "aborted" and transaction.state ~= "finished" then
+            runtime.abort(pending.player, "tailoring-continuation-rejected")
+        end
+        cleanup(pending)
+        return false
+    end
+    return true
 end
 
 local function queueJob(player, job)
@@ -413,11 +547,23 @@ local function queueJob(player, job)
         Trace.emit("tailoring.gate", { reason="pending-job" })
         return false
     end
-    local pending = { player = player, job = job, actions = {}, phase = "queued" }
+    if not jobStillWorn(job) then
+        emitDiagnostic("tailoring.job", { job=safeTraceId(job), phase="rejected",
+            reason="target-not-worn", targetWorn=false, target=job.target.clothing,
+            item=job.target.clothing, part=job.target.part, partIndex=job.target.partIndex })
+        return false
+    end
+    local pending = { player = player, job = job, actions = {}, phase = "queued",
+        transaction = TidyRuntime and TidyRuntime.context or nil }
     Auto.pending = pending
-    Trace.emit("tailoring.job", { phase="queued", target=job.target.clothing,
-        part=job.target.part, fabric=job.fabric, thread=job.thread, needle=job.needle,
-        secondFabric=job.secondFabric, secondThread=job.secondThread, removePatch=job.removePatch })
+    emitDiagnostic("tailoring.job", { job=safeTraceId(job), phase="queued", target=job.target.clothing,
+        item=job.target.clothing, targetWorn=true,
+        part=job.target.part, partIndex=job.target.partIndex, transaction=pending.transaction,
+        fabric=job.fabric, thread=job.thread, needle=job.needle,
+        secondFabric=job.secondFabric, secondThread=job.secondThread,
+        priority=job.priority, removePatch=job.removePatch, repairHole=job.repairHole,
+        fullRestore=job.fullRestore, restoreFallback=job.restoreFallback,
+        materialType=job.material and job.material.fabricType })
 
     for index = 1, #job.reservationItems do
         local item = job.reservationItems[index]
@@ -440,16 +586,18 @@ local function queueJob(player, job)
     if job.removePatch then
         pending.removeAction = createRemoveAction(player, job, pending)
         pending.actions[#pending.actions + 1] = pending.removeAction
-        pending.repairAction = createRepairAction(player, job, pending, false)
-        pending.actions[#pending.actions + 1] = pending.repairAction
     else
         pending.repairAction = createRepairAction(player, job, pending, false)
         pending.actions[#pending.actions + 1] = pending.repairAction
     end
 
-    for index = 1, #pending.actions do
-        ISTimedActionQueue.add(pending.actions[index])
+    local ok, result = pcall(ISTimedActionQueue.add, pending.actions[1])
+    local accepted = ok and result ~= false
+    if accepted and type(ISTimedActionQueue.hasAction) == "function" then
+        local checkOk, queued = pcall(ISTimedActionQueue.hasAction, pending.actions[1])
+        accepted = checkOk and (queued or pending.actions[1].started == true)
     end
+    if not accepted then pending.reason = "initial-enqueue-rejected"; cleanup(pending); return false end
     return true
 end
 
@@ -467,14 +615,32 @@ end
 function ModelusRemovePatch:start()
     if not protectedAction(false, function()
         return not Auto.suspended and validBeforeRemoval(self.modelusJob)
-    end) then self:forceStop(); return end
+    end) then cleanup(self.modelusPending); self:forceStop(); return end
     protectedAction(nil, function() ISRemovePatch.start(self) end)
 end
 function ModelusRemovePatch:complete()
-    return protectedAction(false, function()
-        if Auto.suspended or not validBeforeRemoval(self.modelusJob) then return false end
-        return ISRemovePatch.complete(self)
+    local pending = self.modelusPending
+    if pending and self.modelusCompleteHandled then return self.modelusCompleteResult end
+    local result = protectedAction(false, function()
+        if Auto.suspended then return false end
+        if Auto.pending ~= pending or not jobStillWorn(self.modelusJob) then cleanup(pending); return false end
+        if not validBeforeRemoval(self.modelusJob) then cleanup(pending); return false end
+        local completed = ISRemovePatch.complete(self)
+        traceJobState(self.modelusJob, "after-remove", pending.transaction, completed)
+        traceResource(self.modelusJob, pending.transaction, "after-remove", "fabric", self.modelusJob.fabric)
+        if completed ~= false then
+            pending.acceptedCompletion = true
+            local repair = createRepairAction(self.character, self.modelusJob, pending, false)
+            if not submitContinuation(pending, repair,
+                    function() return validRepair(self.modelusJob, false, self.modelusJob.fabric, self.modelusJob.thread) end,
+                    "repair") then return false end
+        else
+            cleanup(pending)
+        end
+        return completed
     end)
+    if pending and not Auto.suspended then self.modelusCompleteHandled, self.modelusCompleteResult = true, result end
+    return result
 end
 function ModelusRemovePatch:forceCancel()
     cleanup(self.modelusPending)
@@ -504,15 +670,44 @@ function ModelusRepairClothing:start()
     if not protectedAction(false, function()
         return not Auto.suspended and validRepair(self.modelusJob, self.modelusFallback,
             self.fabric, self.thread)
-    end) then self:forceStop(); return end
+    end) then cleanup(self.modelusPending); self:forceStop(); return end
     protectedAction(nil, function() ISRepairClothing.start(self) end)
 end
 function ModelusRepairClothing:complete()
-    return protectedAction(false, function()
-        if Auto.suspended or not validRepair(self.modelusJob, self.modelusFallback,
-                self.fabric, self.thread) then return false end
-        return ISRepairClothing.complete(self)
+    local pending = self.modelusPending
+    if pending and self.modelusCompleteHandled then return self.modelusCompleteResult end
+    local result = protectedAction(false, function()
+        if Auto.suspended then return false end
+        if Auto.pending ~= pending or not jobStillWorn(self.modelusJob) then cleanup(pending); return false end
+        if not validRepair(self.modelusJob, self.modelusFallback,
+                self.fabric, self.thread) then cleanup(pending); return false end
+        local completed = ISRepairClothing.complete(self)
+        local phase = self.modelusFallback and "after-fallback" or "after-repair"
+        traceJobState(self.modelusJob, phase, pending.transaction, completed)
+        traceResource(self.modelusJob, pending.transaction, phase, "fabric", self.fabric)
+        traceResource(self.modelusJob, pending.transaction, phase, "thread", self.thread)
+        traceResource(self.modelusJob, pending.transaction, phase, "needle", self.needle)
+        if completed == false then cleanup(pending); return false end
+        pending.acceptedCompletion = true
+        local job = self.modelusJob
+        local clothing, part = job.target.clothing, job.target.part
+        local needsFallback = not self.modelusFallback and job.removePatch and job.restoreFallback
+            and jobStillWorn(job) and clothing:getVisual():getHole(part) == 0
+            and clothing:getPatchType(part) == nil
+            and resourceSetAvailable(self.character, job.secondFabric, job.secondThread,
+                job.needle, job.material.fabricType)
+        if needsFallback then
+            local fallback = createRepairAction(self.character, job, pending, true)
+            if not submitContinuation(pending, fallback,
+                    function() return validRepair(job, true, job.secondFabric, job.secondThread) end,
+                    "fallback") then return false end
+        else
+            cleanup(pending)
+        end
+        return completed
     end)
+    if pending and not Auto.suspended then self.modelusCompleteHandled, self.modelusCompleteResult = true, result end
+    return result
 end
 function ModelusRepairClothing:forceCancel()
     cleanup(self.modelusPending)
@@ -522,26 +717,7 @@ function ModelusRepairClothing:stop()
     cleanup(self.modelusPending)
 end
 function ModelusRepairClothing:perform()
-    protectedAction(nil, function()
-        local pending = self.modelusPending
-        local job = self.modelusJob
-        if not self.modelusFallback and job.removePatch and job.restoreFallback
-                and job.target.clothing:getVisual():getHole(job.target.part) == 0
-                and job.target.clothing:getPatchType(job.target.part) == nil
-                and resourceSetAvailable(self.character, job.secondFabric, job.secondThread,
-                    job.needle, job.material.fabricType) then
-            local fallback = createRepairAction(self.character, job, pending, true)
-            local inserted = ISTimedActionQueue.addAfter(self, fallback)
-            Trace.emit("tailoring.fallback", { phase="request", action=fallback, target=job.target.clothing,
-                accepted=inserted ~= nil })
-            if inserted then
-                pending.actions[#pending.actions + 1] = fallback
-                pending.fallbackAction = fallback
-            end
-        end
-        if self.modelusFallback or not pending.fallbackAction then cleanup(pending) end
-        ISRepairClothing.perform(self)
-    end)
+    protectedAction(nil, function() ISRepairClothing.perform(self) end)
 end
 
 local function playerCanAct(player)
@@ -607,8 +783,9 @@ local function safeUpdate(player)
     local targets = Auto.collectTargets(player)
     local resources = Auto.collectResources(player)
     local candidates = Auto.buildCandidates(player, targets, resources)
-    Trace.emit("tailoring.poll", { targets=diagnosticCount(targets),
-        materials=diagnosticCount(resources and resources.materials),
+    local materialTotal, cotton, denim, leather = diagnosticMaterialCounts(resources)
+    emitDiagnostic("tailoring.poll", { resetStandalone=true, targets=diagnosticCount(targets),
+        materials=materialTotal, cotton=cotton, denim=denim, leather=leather,
         threads=diagnosticCount(resources and resources.threads),
         needles=diagnosticCount(resources and resources.needles),
         candidates=diagnosticCount(candidates) })
@@ -618,9 +795,19 @@ local function safeUpdate(player)
         candidate.reservationItems = { candidate.fabric, candidate.thread, candidate.needle }
         if candidate.secondFabric then candidate.reservationItems[#candidate.reservationItems + 1] = candidate.secondFabric end
         if candidate.secondThread then candidate.reservationItems[#candidate.reservationItems + 1] = candidate.secondThread end
-        Trace.emit("tailoring.job", { phase="selected", target=candidate.target.clothing,
-            part=candidate.target.part, fabric=candidate.fabric,
-            thread=candidate.thread, needle=candidate.needle })
+        emitDiagnostic("tailoring.job", { job=safeTraceId(candidate), phase="selected", target=candidate.target.clothing,
+            item=candidate.target.clothing,
+            part=candidate.target.part, partIndex=candidate.target.partIndex, fabric=candidate.fabric,
+            thread=candidate.thread, needle=candidate.needle, priority=candidate.priority,
+            removePatch=candidate.removePatch, repairHole=candidate.repairHole,
+            fullRestore=candidate.fullRestore, restoreFallback=candidate.restoreFallback,
+            materialType=candidate.material and candidate.material.fabricType })
+        traceJobState(candidate, "selected", nil)
+        traceResource(candidate, nil, "selected", "fabric", candidate.fabric)
+        traceResource(candidate, nil, "selected", "thread", candidate.thread)
+        traceResource(candidate, nil, "selected", "needle", candidate.needle)
+        if candidate.secondFabric then traceResource(candidate, nil, "selected", "second-fabric", candidate.secondFabric) end
+        if candidate.secondThread then traceResource(candidate, nil, "selected", "second-thread", candidate.secondThread) end
         if TidyRuntime and TidyRuntime.installed then
             TidyRuntime.withOperation(player, "tailoring", candidate.target.clothing, nil,
                 queueJob, player, candidate)

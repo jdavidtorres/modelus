@@ -6,6 +6,8 @@ Project Zomboid mod implemented for the game's Lua modding environment. All mod 
 
 **Lua-only implementation policy:** always choose Lua for mod behavior. Do not add Java code, Java bridges, JAR requirements, or Gradle-based implementation/build dependencies for the mod. Treat existing non-Lua mod logic and tooling as legacy migration work: when a task touches it, port the required behavior and checks to Lua-compatible solutions instead of extending the legacy path. The game's implementation language does not change this policy.
 
+Modelus is a single-player mod that adds new gameplay features to Project Zomboid. The mod is implemented entirely in Lua, and all behavior, UI, and event integration must be done within the Lua environment provided by the game. This mod has an internal library to supply common functionality to the mod's features. Please check first if the library already provides the functionality you need before implementing new code.
+
 ## Planning Mode — Implementation Specification
 
 Produce an implementation-ready plan that another agent can execute without redesigning the solution, guessing implementation details, or making significant architectural decisions.
@@ -314,6 +316,29 @@ If the existing deployment script still requires compiled artifacts, migrate it 
 ```powershell
 .\deploy.ps1
 ```
+
+### Deployment for In-Game Validation
+
+For approved mod behavior changes, deploy the verified build automatically
+after implementation, automated checks, and independent review. The user
+does not need to authorize each deployment separately.
+
+In-game validation happens after deployment and must not be a prerequisite
+for deploying a build that passed the available automated checks and review.
+Report in-game checks as pending until actually performed; never claim they
+passed based on automated tests.
+
+Before deploying, verify the payload against the currently installed mod and
+the approved changes. Do not overwrite unrelated, unapproved work or deploy
+when there is a known blocking defect. If a safe deployment cannot be
+performed, explain the specific blocker.
+
+Do not modify or test the user's save files without explicit authorization.
+When changes can persist in a save, warn the user and recommend a backup
+before in-game testing.
+
+After deployment, report the installed version, what changed, automated
+validation results, and the exact scenarios still requiring in-game testing.
 
 ## Lua Validation & Test
 

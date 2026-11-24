@@ -9,10 +9,15 @@
 -- Hook: Events.OnPlayerUpdate (polling), throttled.
 -- Scope: client only.
 
-local CoreDiagnostics = require "modelus-core/Diagnostics"
-
-local function logDebug(msg)
-    return CoreDiagnostics.debug("AutoEat", msg)
+local traceOk, Trace = pcall(require, "auto-eat/AutoEatDiagnostics")
+local function trace(method, ...)
+    if not traceOk or type(Trace) ~= "table" then return end
+    local args = { ... }
+    local ok, value = pcall(function()
+        local fn = Trace[method]
+        if type(fn) == "function" then return fn(unpack(args)) end
+    end)
+    if ok then return value end
 end
 
 -- ---------------------------------------------------------------------------
@@ -20,12 +25,13 @@ end
 -- ---------------------------------------------------------------------------
 
 AutoEat = AutoEat or {}
+AutoEat.trace = trace
 
 require "auto-eat/AutoEatCans"
 require "ISUI/ISInventoryPaneContextMenu"
 
 -- B42 hunger is a normalized stat in [0, 1]. Higher means hungrier.
-AutoEat.HUNGER_THRESHOLD = 0.30
+AutoEat.HUNGER_THRESHOLD = 0.50
 
 -- When hunger >= this, eat a full portion; otherwise eat a conservative 50%.
 AutoEat.FULL_EAT_THRESHOLD = 0.60
@@ -132,6 +138,31 @@ local EXPLICIT_READY_FOOD_PRIORITY = {
 -- ---------------------------------------------------------------------------
 
 --- STRICT filter: item must pass ALL rejection checks AND the prepared-meal gate.
+local Numbers = require "modelus-core/Numbers"
+local SHELF_STABLE_SENTINEL = 1000000000
+local READY_SHELF_STABLE_TYPES = {}
+for _, suffix in ipairs({
+    "BeefJerky", "DehydratedMeatStick", "DriedApricots", "GranolaBar", "Peanuts", "PorkRinds", "Pretzel", "TortillaChips",
+    "ChocoCakes", "CinnamonRoll", "CookieChocolateChip", "CookieJelly", "CookiesChocolate", "CookiesSugar",
+    "CrispyRiceSquare", "HiHis", "Plonkies", "QuaggaCakes", "ScoutCookies", "SnoGlobes",
+    "Chocolate", "ChocolateCoveredCoffeeBeans", "Chocolate_Butterchunkers", "Chocolate_Candy", "Chocolate_Crackle",
+    "Chocolate_Deux", "Chocolate_GalacticDairy", "Chocolate_HeartBox", "Chocolate_RoysPBPucks", "Chocolate_Smirkers", "Chocolate_SnikSnak",
+    "Allsorts", "CandyCaramels", "CandyCorn", "CandyFruitSlices", "CandyGummyfish", "CandyMolasses",
+    "CandyNovapops", "GummyBears", "GummyWorms", "HardCandies", "JellyBeans", "Jujubes", "LicoriceBlack",
+    "LicoriceRed", "Lollipop", "MintCandy", "Modjeska", "Peppermint", "RockCandy",
+}) do
+    READY_SHELF_STABLE_TYPES["Base." .. suffix] = true
+end
+local DRY_INGREDIENT_TYPES = { ["Base.Macaroni"] = true, ["Base.Pasta"] = true, ["Base.Ramen"] = true }
+
+local function foodShelfLife(item)
+    local ok, value = pcall(function() return item:getOffAgeMax() end)
+    if not ok or not Numbers.isFinite(value) then return "unknown" end
+    if value == SHELF_STABLE_SENTINEL then return "shelf_stable" end
+    if value >= 0 and value < SHELF_STABLE_SENTINEL then return "perishable" end
+    return "unknown"
+end
+
 function AutoEat.isAllowedFood(item, player, expectedCannedOutputType)
     if not item then return false end
 
@@ -177,6 +208,8 @@ function AutoEat.isAllowedFood(item, player, expectedCannedOutputType)
         if not (okC and cooked) then return false end
     end
 
+    if DRY_INGREDIENT_TYPES[ft] then return false end
+    local readyShelfStable = READY_SHELF_STABLE_TYPES[ft] and foodShelfLife(item) == "shelf_stable"
     local name = ""
     pcall(function() name = item:getName() end)
 
@@ -186,7 +219,7 @@ function AutoEat.isAllowedFood(item, player, expectedCannedOutputType)
     local ftl = ft:lower()
     local expectedCannedOutput = expectedCannedOutputType == ft
     if isRawIngredientType(ftl) and not expectedCannedOutput then
-        if not (okC and cooked) and not isPreparedKeyword(name, ft) then return false end
+        if not readyShelfStable and not (okC and cooked) and not isPreparedKeyword(name, ft) then return false end
     end
 
     -- -----------------------------------------------------------------------
@@ -196,7 +229,7 @@ function AutoEat.isAllowedFood(item, player, expectedCannedOutputType)
     -- items that pass all rejection checks but match none remain blocked.
     -- -----------------------------------------------------------------------
     local isCookedItem = okC and cooked
-    if not expectedCannedOutput and not isCookedItem and not isPreparedKeyword(name, ft)
+    if not expectedCannedOutput and not readyShelfStable and not isCookedItem and not isPreparedKeyword(name, ft)
             and EXPLICIT_READY_FOOD_PRIORITY[ft] == nil then
         return false
     end
@@ -249,7 +282,7 @@ end
 function AutoEat.findBestFood(player)
     local inv
     local ok = pcall(function() inv = player:getInventory() end)
-    if not ok or not inv then return nil end
+    if not ok or not inv then return nil, "inventory_unavailable" end
 
     local candidates = {}
     collectFoodItems(inv, candidates)
@@ -262,7 +295,8 @@ function AutoEat.findBestFood(player)
             local score = AutoEat.scoreFood(item)
             local fullType = ""
             pcall(function() fullType = item:getFullType() end)
-            local priority = EXPLICIT_READY_FOOD_PRIORITY[fullType] or 1
+            local priority = EXPLICIT_READY_FOOD_PRIORITY[fullType] == 0 and 0
+                or (foodShelfLife(item) == "perishable" and 2 or 1)
             if priority > bestPriority or (priority == bestPriority and score > bestScore) then
                 bestScore = score
                 bestPriority = priority
@@ -270,7 +304,7 @@ function AutoEat.findBestFood(player)
             end
         end
     end
-    return best
+    return best, best and "selected" or (#candidates == 0 and "no_food" or "no_eligible")
 end
 
 -- ---------------------------------------------------------------------------
@@ -285,7 +319,8 @@ function AutoEat.queueEatAction(player, item, hunger)
         fullness = player:getMoodles():getMoodleLevel(MoodleType.FOOD_EATEN)
     end)
     if not okFullness or type(fullness) ~= "number" or fullness >= 3 then
-        logDebug("refused native eat request: fullness unavailable or at limit")
+        trace("dispatch", (not okFullness or type(fullness) ~= "number")
+            and "fullness_unavailable" or "fullness_limit")
         return false
     end
 
@@ -294,14 +329,22 @@ function AutoEat.queueEatAction(player, item, hunger)
         portion = 0.5  -- conservative partial eat
     end
 
-    local ok, err = pcall(function()
+    local before = trace("before", player, item)
+    local missing = false
+    local ok = pcall(function()
         local eatItem = ISInventoryPaneContextMenu and ISInventoryPaneContextMenu.eatItem
         if type(eatItem) ~= "function" then
+            missing = true
             error("native eatItem callback unavailable")
         end
         eatItem(item, portion, player:getPlayerNum(), nil, nil)
     end)
-    if not ok then logDebug("native eat request failed: " .. tostring(err)); return false end
+    trace("after", player, item, before)
+    if not ok then
+        trace("dispatch", missing and "callback_missing" or "callback_exception")
+        return false
+    end
+    trace("dispatch", "callback_returned")
     return true
 end
 
@@ -312,25 +355,30 @@ end
 local function onPlayerUpdate(player)
     if player:getPlayerNum() ~= 0 then return end
 
+    trace("player", player)
     AutoEatCans.update(player)
 
     -- Throttle.
     AutoEat._tick = AutoEat._tick + 1
     if AutoEat._tick < AutoEat.POLL_INTERVAL then return end
     AutoEat._tick = 0
+    trace("beginPoll")
 
     -- Check hunger (PZ: higher = hungrier).
     local hunger = 0
     local okH = pcall(function() hunger = player:getStats():get(CharacterStat.HUNGER) end)
-    if not okH then return end
-    if hunger < AutoEat.HUNGER_THRESHOLD then return end
+    if not okH then trace("poll", player, "hunger_unavailable"); return end
+    trace("reading", "hunger", hunger)
+    if hunger < AutoEat.HUNGER_THRESHOLD then trace("poll", player, "hunger_below"); return end
 
     local fullness
     local okFullness = pcall(function()
         fullness = player:getMoodles():getMoodleLevel(MoodleType.FOOD_EATEN)
     end)
+    if okFullness then trace("reading", "fullness", fullness) end
     if not okFullness or type(fullness) ~= "number" or fullness >= 3 then
-        logDebug("fullness unavailable or at limit — skipping food selection")
+        trace("poll", player, (not okFullness or type(fullness) ~= "number")
+            and "fullness_unavailable" or "fullness_limit")
         return
     end
 
@@ -339,7 +387,7 @@ local function onPlayerUpdate(player)
         return ISTimedActionQueue.isPlayerDoingAction and ISTimedActionQueue.isPlayerDoingAction(player)
     end)
     if not okQ or busy then
-        logDebug("queue busy or check failed — skipping")
+        trace("poll", player, not okQ and "queue_unavailable" or "queue_busy")
         return
     end
 
@@ -348,30 +396,31 @@ local function onPlayerUpdate(player)
     local okS, strafing  = pcall(function() return player:isStrafing() end)
     local okR, running   = pcall(function() return player:isRunning() end)
     if (okA and attacking) or (okS and strafing) or (okR and running) then
-        logDebug("player in motion/combat — skipping")
+        local function flag(ok, value)
+            return not ok and "unavailable" or (value and "true" or "false")
+        end
+        trace("poll", player, "movement", "attack=" .. flag(okA, attacking)
+            .. ";strafe=" .. flag(okS, strafing) .. ";run=" .. flag(okR, running))
         return
     end
 
-    local item = AutoEat.findBestFood(player)
+    local item, selection = AutoEat.findBestFood(player)
     if not item then
         if AutoEatCans.queueBestCan(player, hunger) then
+            trace("poll", player, selection)
             return
         end
-        logDebug("hungry but no valid prepared food or openable can found")
+        trace("poll", player, selection)
         return
     end
 
-    local fullType, itemId, source, inventory
-    pcall(function()
-        fullType = item:getFullType()
-        itemId = item:getID()
-        inventory = player:getInventory()
-        source = item:getContainer() == inventory and "root" or "carried"
-    end)
-    logDebug("selected food type=" .. tostring(fullType) .. " id=" .. tostring(itemId)
-        .. " fraction=" .. tostring(hunger < AutoEat.FULL_EAT_THRESHOLD and 0.5 or 1)
-        .. " source=" .. tostring(source))
+    local fullType
+    pcall(function() fullType = item:getFullType() end)
+    if type(fullType) ~= "string" or #fullType > 96
+            or not fullType:match("^[%w_]+%.[%w_]+$") then fullType = "unavailable" end
     AutoEat.queueEatAction(player, item, hunger)
+    trace("poll", player, "dispatch", "type=" .. fullType .. ";portion="
+        .. (hunger < AutoEat.FULL_EAT_THRESHOLD and "0.5" or "1"))
 end
 
 -- ---------------------------------------------------------------------------
@@ -379,3 +428,6 @@ end
 -- ---------------------------------------------------------------------------
 
 Events.OnPlayerUpdate.Add(onPlayerUpdate)
+if Events.OnGameStart and Events.OnGameStart.Add then
+    Events.OnGameStart.Add(function() trace("reset") end)
+end

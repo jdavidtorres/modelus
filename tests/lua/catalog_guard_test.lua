@@ -25,7 +25,7 @@ local baselineFamilies = {
 }
 local additionsByFamily = {
     KITCHEN = "P38 JarLid Chopsticks Plate BakingPan BakingTray MuffinTray CocktailUmbrella Corkscrew CuttingBoardPlastic CuttingBoardWooden GrillBrush KitchenTongs OvenMitt Spatula Timer TinOpener BastingBrush Whisk Ladle CheeseGrater Strainer SkewersWooden PizzaCutter BottleOpener BottleOpener_Keychain PlasticFork PlasticKnife PlasticSpoon WoodenFork WoodenSpoon",
-    MISC = "CheeseCloth String Scotchtape Tarp TarpPiece Pillow Pillow_Crafted Sheet SheetRope Buckle Button BurlapPiece Sponge Paperclip PaperclipBox",
+    MISC = "CheeseCloth String Scotchtape Tarp TarpPiece Pillow Pillow_Crafted Sheet SheetRope Buckle Button BurlapPiece Sponge Paperclip PaperclipBox Splint",
     METAL = "SteelBlock IronBlock CopperSheet SmallCopperSheet CopperScrap AluminumScrap BrassScrap IronScrap SteelScrap NutsBolts Doorknob Hinge Aluminum",
     TOOLS = "MeasuringTape KnittingNeedles Pliers RubberHose SmallSaw ViseGrips",
 }
@@ -35,7 +35,7 @@ local function asSet(list)
     for value in list:gmatch("%S+") do result["Base." .. value] = true end
     return result
 end
-local families = { WOOD = 18, METAL = 41, TOOLS = 39, GARDENING = 16, WEAPONS = 29, AMMO = 27, FOOD = 56, KITCHEN = 31, MISC = 15 }
+local families = { WOOD = 18, METAL = 41, TOOLS = 39, GARDENING = 16, WEAPONS = 29, AMMO = 27, FOOD = 56, KITCHEN = 31, MISC = 16 }
 local additions, baseline = {}, {}
 for family, names in pairs(additionsByFamily) do additions[family] = asSet(names) end
 for family, names in pairs(baselineFamilies) do baseline[family] = asSet(names) end
@@ -66,8 +66,8 @@ local forbidden = { ["Base.Firewood"] = true, ["Base.FirewoodBundle"] = true,
 for fullType in pairs(forbidden) do expect(not seen[fullType], "burnable excluded: " .. fullType) end
 local actualFamilies = 0
 for _ in pairs(weight.ITEMS_BY_FAMILY) do actualFamilies = actualFamilies + 1 end
-expect(familyCount == 9 and actualFamilies == 9 and #weight.ITEMS == 272 and total == 272,
-    "weight catalog has nine families and 272 entries")
+expect(familyCount == 9 and actualFamilies == 9 and #weight.ITEMS == 273 and total == 273,
+    "weight catalog has nine families and 273 entries")
 local addedCount = 0
 for family, additionsForFamily in pairs(additions) do
     for fullType in pairs(additionsForFamily) do
@@ -75,7 +75,7 @@ for family, additionsForFamily in pairs(additions) do
         expect(newMembers[fullType] == true, "explicit new catalog member: " .. fullType)
     end
 end
-expect(addedCount == 65, "exactly 65 new full types")
+expect(addedCount == 66, "exactly 66 new full types")
 for fullType in pairs(newMembers) do expect(expectedFuel[fullType] == nil or weight.FUEL_DEPENDENT_TYPES[fullType] == true,
     "fuel-gated additions are marked: " .. fullType) end
 local fuelCount = 0
@@ -90,13 +90,15 @@ for fullType in pairs(weight._lookup) do
     lookupCount = lookupCount + 1
     expect(seen[fullType] == true, "lookup contains catalog type")
 end
-expect(lookupCount == 272, "weight lookup has 272 keys")
+expect(lookupCount == 273, "weight lookup has 273 keys")
 local flattened = {}
 for _, fullType in ipairs(weight.ITEMS) do
     expect(seen[fullType] == true and not flattened[fullType], "flat catalog is a unique family projection")
     flattened[fullType] = true
 end
-expect(total == 272, "flat catalog cardinality matches family catalog")
+expect(total == 273 and flattened["Base.Splint"] and weight._lookup["Base.Splint"]
+    and not flattened["Base.Coffee2"] and not weight._lookup["Base.Coffee2"],
+    "flat catalog includes Splint exactly once and excludes Coffee2")
 
 local ammoEnv = setmetatable({}, { __index = _G })
 local ammo = loadModule("mods/modelus/common/media/lua/shared/ammo-converter/AmmoConverterCatalog.generated.lua", ammoEnv)

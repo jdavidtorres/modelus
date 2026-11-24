@@ -18,6 +18,8 @@ local nativeSetfenv = setfenv
 local loaderChunk = assert(loadfile("tests/lua/support/modelus_core_loader.lua"))
 local CoreLoader = loaderChunk()
 local coreConsumers = {
+    ["client/weight-reducer/CoffeeWeight.lua"] = true,
+    ["client/hiking-backpack-reduction/HikingBackpackReduction.lua"] = true,
     ["client/auto-loot/AutoLootSources.lua"] = true,
     ["client/auto-tidy/AutoTidyRuntime.lua"] = true,
     ["client/nearby-loot/NearbyLootTransfer.lua"] = true,
@@ -35,6 +37,7 @@ local coreConsumers = {
     ["client/change-bandage/ChangeBandageAction.lua"] = true,
     ["client/auto-loot/AutoLoot.lua"] = true,
     ["client/auto-eat/AutoEat.lua"] = true,
+    ["client/auto-eat/AutoEatDiagnostics.lua"] = true,
     ["client/auto-consolidate/AutoConsolidate.lua"] = true,
     ["client/auto-tailoring/AutoTailoring.lua"] = true,
     ["client/auto-reload/AutoReload.lua"] = true,
@@ -70,6 +73,10 @@ end
 
 local root = "."
 local syntaxFiles = {
+    "mods/modelus/common/media/lua/client/weight-reducer/CoffeeWeight.lua",
+    "tests/lua/coffee_weight_runtime_test.lua",
+    "mods/modelus/common/media/lua/client/hiking-backpack-reduction/HikingBackpackReduction.lua",
+    "tests/lua/hiking_backpack_reduction_test.lua",
     "mods/modelus/common/media/lua/shared/change-bandage/ChangeBandagePolicy.lua",
     "mods/modelus/common/media/lua/client/change-bandage/ChangeBandageAction.lua",
     "mods/modelus/common/media/lua/client/change-bandage/ChangeBandage.lua",
@@ -93,6 +100,7 @@ local syntaxFiles = {
     "mods/modelus/common/media/lua/client/auto-loot/AutoLoot.lua",
     "mods/modelus/common/media/lua/shared/auto-eat/CannedFoodCatalog.lua",
     "mods/modelus/common/media/lua/client/auto-eat/AutoEatCans.lua",
+    "mods/modelus/common/media/lua/client/auto-eat/AutoEatDiagnostics.lua",
     "mods/modelus/common/media/lua/client/auto-eat/AutoEat.lua",
     "mods/modelus/common/media/lua/client/auto-drink/AutoDrink.lua",
     "mods/modelus/common/media/lua/client/ammo-counter/AmmoCounter.lua",
@@ -185,6 +193,8 @@ for _, path in ipairs(syntaxFiles) do
 end
 
 local suites = {
+    "tests/lua/coffee_weight_runtime_test.lua",
+    "tests/lua/hiking_backpack_reduction_test.lua",
     "tests/lua/change_bandage_runtime_test.lua",
     "tests/lua/change_bandage_vanilla_test.lua",
     "tests/lua/ammo_counter_runtime_test.lua",

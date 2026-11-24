@@ -37,6 +37,313 @@ for _, expected in ipairs({
     expect(#source == expected[2] and adler32(source) == expected[3],
         "installed native UI source matches the reviewed fingerprint: " .. expected[1])
 end
+do
+    local pageSource = read("client/ISUI/ISInventoryPage.lua")
+    local function extractMethod(marker)
+        local markerStart = assert(pageSource:find(marker, 1, true), "missing installed ISInventoryPage method " .. marker)
+        local functionStart = pageSource:find("function", markerStart, true)
+        local depth, index = 0, functionStart
+        while index <= #pageSource do
+            local char, nextChar = pageSource:sub(index, index), pageSource:sub(index + 1, index + 1)
+            if char == "'" or char == '"' then
+                local quote = char
+                index = index + 1
+                while index <= #pageSource do
+                    local current = pageSource:sub(index, index)
+                    if current == "\\" then index = index + 2
+                    elseif current == quote then index = index + 1; break
+                    else index = index + 1 end
+                end
+            elseif char == "-" and nextChar == "-" then
+                local newline = pageSource:find("\n", index + 2, true)
+                index = newline and newline + 1 or #pageSource + 1
+            elseif char:match("[%a_]") then
+                local finish = index
+                while pageSource:sub(finish, finish):match("[%w_]") do finish = finish + 1 end
+                local word = pageSource:sub(index, finish - 1)
+                if word == "function" or word == "if" or word == "do" or word == "repeat" then
+                    depth = depth + 1
+                elseif word == "end" or word == "until" then
+                    depth = depth - 1
+                    if depth == 0 then
+                        local lineStart = pageSource:sub(1, functionStart):match(".*()\n")
+                        return pageSource:sub(lineStart and lineStart + 1 or 1, finish - 1)
+                    end
+                end
+                index = finish
+            else
+                index = index + 1
+            end
+        end
+        error("unterminated installed ISInventoryPage method " .. marker)
+    end
+    local nativeCounters = { created=0, clears=0, processRemovals=0, adds=0, explored=0 }
+    local floorPlayer, cell, currentSquare
+    local function list(values)
+        return { size=function() return #values end, get=function(_, index) return values[index + 1] end }
+    end
+    local function itemContainer(containerType)
+        local container = { type=containerType, items={}, itemList={} }
+        function container:getType() return self.type end
+        function container:getItems() return list(self.itemList) end
+        function container:contains(item) return self.items[item] == true end
+        function container:isInCharacterInventory() return false end
+        function container:getOutermostContainer() return self end
+        function container:isLockedToCharacter() return false end
+        function container:getContainingItem() return self.containingItem end
+        function container:getParent() return nil end
+        function container:isRemoveItemAllowed() return true end
+        function container:setExplored(value) self.explored = value; nativeCounters.explored = nativeCounters.explored + 1 end
+        function container:removeItemsFromProcessItems() nativeCounters.processRemovals = nativeCounters.processRemovals + 1 end
+        function container:clear()
+            nativeCounters.clears = nativeCounters.clears + 1
+            self.items, self.itemList = {}, {}
+        end
+        function container:AddItem(item)
+            nativeCounters.adds = nativeCounters.adds + 1
+            self.items[item] = true
+            self.itemList[#self.itemList + 1] = item
+            item.container = self
+        end
+        function container:getMaxWeight() return 100 end
+        return container
+    end
+    local pageApi = { floorContainer={} }
+    local nativeTable = setmetatable({ wipe=function(value)
+        for key in pairs(value) do value[key] = nil end
+    end }, { __index=table })
+    local nativePageEnv = setmetatable({
+        ISInventoryPage=pageApi, ItemContainer={ new=function(kind)
+            nativeCounters.created = nativeCounters.created + 1
+            return itemContainer(kind)
+        end },
+        table=nativeTable, ipairs=ipairs, pairs=pairs, type=type, tostring=tostring,
+        getText=function(key) return key end, getTextOrNull=function() return nil end,
+        getSpecificPlayer=function() return floorPlayer end, getCell=function() return cell end,
+        triggerEvent=function() end, isClient=function() return false end,
+        instanceof=function() return false end, sqsContainers={}, sqsVehicles={},
+        ISHandCraftPanel={}, ISBuildPanel={}, ContainerButtonIcons={ floor={} },
+        IsoDirections={ NW=1,W=2,SW=3,NE=4,E=5,SE=6,N=7,S=8 },
+        getTimestampMs=function() return 1 end,
+    }, { __index=_G })
+    local floorGetterChunk = assert(load(extractMethod("function ISInventoryPage.GetFloorContainer(")))
+    setfenv(floorGetterChunk, nativePageEnv)
+    floorGetterChunk()
+    local refreshChunk = assert(load(extractMethod("function ISInventoryPage:refreshBackpacks(")))
+    setfenv(refreshChunk, nativePageEnv)
+    refreshChunk()
+    local floorInventory = itemContainer("floor")
+    local playerInventory = itemContainer("inventory")
+    floorPlayer = {
+        getX=function() return 0 end, getY=function() return 0 end, getZ=function() return 0 end,
+        getCurrentSquare=function() return currentSquare end, getPlayerNum=function() return 0 end,
+        getInventory=function() return playerInventory end, getVehicle=function() return nil end,
+        getDir=function() return 0 end, getJoypadBind=function() return -1 end,
+    }
+    local squares = {}
+    cell = { getGridSquare=function(_, x,y,z) return squares[x .. "," .. y .. "," .. z] end }
+    local function worldSquare(x,y,z,reachable)
+        local square = { world={}, reachable=reachable, statics={}, objects={} }
+        function square:getWorldObjects() return list(self.world) end
+        function square:getStaticMovingObjects() return list(self.statics) end
+        function square:getObjects() return list(self.objects) end
+        function square:getVehicleContainer() return nil end
+        function square:canReachTo(target) return target.reachable ~= false end
+        squares[x .. "," .. y .. "," .. z] = square
+        return square
+    end
+    for dy=-1,1 do for dx=-1,1 do worldSquare(dx,dy,0,true) end end
+    currentSquare = squares["0,0,0"]
+    function currentSquare:getCell() return cell end
+    squares["1,0,0"].reachable = false
+    local function groundItem(id, fullType, category)
+        local item = { id=id, fullType=fullType, category=category or "Item" }
+        function item:getID() return self.id end
+        function item:getContainer() return self.container end
+        function item:getFullType() return self.fullType end
+        function item:getCategory() return self.category end
+        function item:getInventory() return self.inventory end
+        function item:getTex() return nil end
+        function item:getName() return self.fullType end
+        function item:getVisual() return nil end
+        function item:getClothingItem() return nil end
+        return item
+    end
+    local groundA = groundItem(501, "Base.RippedSheets")
+    local groundB = groundItem(502, "Base.RippedSheets")
+    local groundBag = groundItem(503, "Base.KeyRing", "Container")
+    groundBag.inventory = itemContainer("bag")
+    groundBag.inventory.containingItem = groundBag
+    local nestedControl = groundItem(504, "Base.Key1")
+    nestedControl.keyId = 9876
+    function nestedControl:getKeyId() return self.keyId end
+    groundBag.inventory:AddItem(nestedControl)
+    local adjacentItem = groundItem(505, "Base.Thread")
+    local blockedItem = groundItem(506, "Base.Thread")
+    local outsideItem = groundItem(507, "Base.Thread")
+    local differentZItem = groundItem(508, "Base.Thread")
+    local function worldObject(item)
+        return { getItem=function() return item end }
+    end
+    currentSquare.world = { worldObject(groundA), worldObject(groundBag) }
+    squares["-1,0,0"].world = { worldObject(groundB), worldObject(adjacentItem) }
+    squares["1,0,0"].world = { worldObject(blockedItem) }
+    worldSquare(2,0,0,true).world = { worldObject(outsideItem) }
+    worldSquare(0,0,1,true).world = { worldObject(differentZItem) }
+    local paneInventory = { inventory=playerInventory, hideButtons=function() end,
+        bringToTop=function() end, refreshContainer=function() end }
+    local page = {
+        player=0, onCharacter=false, lookDir=0, backpacks={}, buttonPool={}, inventoryPane=paneInventory,
+        inventory=playerInventory, containerButtonPanel={
+            removeChild=function() end, setHeight=function() end, setY=function() end,
+            setScrollHeight=function() end,
+        },
+        resizeWidget={ bringToTop=function() end }, resizeWidget2={ bringToTop=function() end },
+        addContainerButton=function(self, inventory, _, name)
+            local button={ inventory=inventory, name=name, capacity=100,
+                setBackgroundRGBA=function() end, getBottom=function() return 1 end }
+            self.backpacks[#self.backpacks + 1] = button
+            return button
+        end,
+        checkExplored=function() end, refreshWeight=function() end, updateItemCount=function() end,
+    }
+    nativePageEnv.getSpecificPlayer=function(index) return index == 0 and floorPlayer end
+    nativePageEnv.getCell=function() return cell end
+    nativePageEnv.ISInventoryPage.GetFloorContainer(0)
+    page.inventoryPane.inventory=playerInventory
+    page.refreshBackpacks=pageApi.refreshBackpacks
+    page:refreshBackpacks()
+
+    local diagnostics = { observe=function() end }
+    local sourcesEnvironment
+    local function loadModule(path, moduleEnvironment)
+        local chunk=assert(loadfile(path))
+        setfenv(chunk,moduleEnvironment)
+        return chunk()
+    end
+    local numbers=loadModule("mods/modelus/common/media/lua/shared/modelus-core/Numbers.lua",
+        setmetatable({ math=math, type=type }, { __index=_G }))
+    local modelusTables
+    sourcesEnvironment=setmetatable({
+        ModelusAutoLootSources={}, ModelusAutoLootDiagnostics=diagnostics,
+        ModelusCoreDiagnostics={ writeLine=function() end }, ISInventoryPage=pageApi,
+        isClient=function() return false end, instanceof=function() return false end,
+        require=function(name)
+            if name=="ISUI/ISInventoryPage" then return end
+            if name=="auto-loot/AutoLootDiagnostics" then return diagnostics end
+            if name=="modelus-core/Diagnostics" then return { writeLine=function() end } end
+            if name=="modelus-core/Varargs" then
+                return { pack=function(...) return { n=select("#",...), ... } end,
+                    unpack=function(values,first,last) return table.unpack(values,first or 1,last or values.n or #values) end }
+            end
+            if name=="modelus-core/Numbers" then return numbers end
+        end,
+        ipairs=ipairs,pairs=pairs,type=type,tostring=tostring,pcall=pcall,
+        table=nativeTable,math=math,string=string,
+    }, { __index=_G })
+    loadModule("mods/modelus/common/media/lua/client/auto-loot/AutoLootSources.lua",sourcesEnvironment)
+    local modelEnvironment=setmetatable({
+        ModelusAutoLootSources=sourcesEnvironment.ModelusAutoLootSources,
+        require=function(name) if name=="modelus-core/Numbers" then return numbers end end,
+        instanceof=function(value, class) return class=="InventoryContainer" and value.category=="Container" end,
+        getText=function(key) return key end,
+        ipairs=ipairs,pairs=pairs,type=type,tostring=tostring,pcall=pcall,
+        setmetatable=setmetatable,table=nativeTable,math=math,string=string,
+    }, { __index=_G })
+    local model=loadModule("mods/modelus/common/media/lua/client/nearby-loot/NearbyLootModel.lua",modelEnvironment)
+    local nativeFloor=pageApi.floorContainer[1]
+    do
+        local modelFile=assert(io.open("mods/modelus/common/media/lua/client/nearby-loot/NearbyLootModel.lua","r"))
+        local baselineSource=modelFile:read("*a")
+        modelFile:close()
+        local substitutions
+        baselineSource,substitutions=baselineSource:gsub('if containerType == "floor" then return "floor", true end',
+            'if containerType == "floor" then return nil, true end')
+        expect(substitutions==1, "pre-floor classification mutation was applied")
+        baselineSource,substitutions=baselineSource:gsub('if kind and %(%(root%.floor and kind == "floor"%) or not root%.floor%) then',
+            'if not root.floor then')
+        expect(substitutions==1, "pre-floor root mutation was applied")
+        local baselineChunk=assert(load(baselineSource,"NearbyLootModel-pre-floor-baseline"))
+        local baselineEnvironment=setmetatable({
+            ModelusAutoLootSources=sourcesEnvironment.ModelusAutoLootSources,
+            require=function(name) if name=="modelus-core/Numbers" then return numbers end end,
+            instanceof=function() return false end,getText=function(key) return key end,
+            ipairs=ipairs,pairs=pairs,type=type,tostring=tostring,pcall=pcall,
+            setmetatable=setmetatable,table=nativeTable,math=math,string=string,
+        },{__index=_G})
+        setfenv(baselineChunk,baselineEnvironment)
+        local baselineModel=baselineChunk()
+        local baselineRows=baselineModel.collectRows(floorPlayer)
+        expect(baselineRows.available and #baselineRows.rows==0,
+            "pre-floor baseline mutation rejects every native floor original, proving the inclusion regression is detected")
+    end
+    local beforeModel={ nativeCounters.clears,nativeCounters.processRemovals,nativeCounters.adds }
+    local result=model.collectRows(floorPlayer)
+    local rowItems={}
+    for _,row in ipairs(result.rows) do rowItems[row.item]=row end
+    expect(result.available and #result.rows==5
+            and rowItems[groundA] and rowItems[groundBag] and rowItems[groundB] and rowItems[adjacentItem]
+            and rowItems[nestedControl] and rowItems[nestedControl].source==groundBag.inventory
+            and rowItems[nestedControl].root==nativeFloor
+            and rowItems[groundA].source==nativeFloor and rowItems[groundA].root==nativeFloor,
+        "actual native page refresh and source/model code expose reachable ground items and their nested contents")
+    expect(rowItems[groundA].itemId==501 and rowItems[groundB].itemId==502
+            and not nativeFloor:contains(outsideItem)
+            and not nativeFloor:contains(blockedItem) and not nativeFloor:contains(differentZItem),
+        "same-type IDs remain distinct; blocked, out-of-footprint, and different-Z controls stay excluded")
+    sourcesEnvironment.isClient=function() return true end
+    sourcesEnvironment.SafeHouse={isSafehouseAllowLoot=function() return false end}
+    local deniedSafehouse=model.collectRows(floorPlayer)
+    expect(deniedSafehouse.available and #deniedSafehouse.rows==0
+            and nativeFloor:contains(groundA) and nativeFloor:contains(groundB),
+        "installed source validation omits world items denied by safehouse policy without mutating native floor membership")
+    sourcesEnvironment.isClient=function() return false end
+    sourcesEnvironment.SafeHouse=nil
+    nativeFloor:AddItem(groundItem(509,"Base.Stale"))
+    local afterNativeStaleAdd={ nativeCounters.clears,nativeCounters.processRemovals,nativeCounters.adds }
+    local staleRead=model.collectRows(floorPlayer)
+    expect(staleRead.available and #staleRead.rows==5
+            and nativeCounters.clears==afterNativeStaleAdd[1]
+            and nativeCounters.processRemovals==afterNativeStaleAdd[2]
+            and nativeCounters.adds==afterNativeStaleAdd[3]
+            and beforeModel[1]==afterNativeStaleAdd[1]
+            and beforeModel[2]==afterNativeStaleAdd[2]
+            and afterNativeStaleAdd[3]==beforeModel[3]+1,
+        "model read rejects stale native floor membership without any rebuild, exploration, or item mutation")
+    local previousAdjacentObject=squares["-1,0,0"].world[1]
+    local enteringItem=groundItem(510,"Base.Thread")
+    squares["-1,0,0"].world[1]=worldObject(enteringItem)
+    page:refreshBackpacks()
+    local refreshed=model.collectRows(floorPlayer)
+    local refreshedItems={}
+    for _,row in ipairs(refreshed.rows) do refreshedItems[row.item]=true end
+    expect(refreshed.available and #refreshed.rows==5
+            and refreshedItems[enteringItem] and not refreshedItems[groundB]
+            and nativeFloor:contains(groundB)==false
+            and previousAdjacentObject:getItem()==groundB,
+        "native refresh authoritatively replaces stale reachable-floor rows while preserving original world objects")
+    floorPlayer.isDead=function() return false end
+    floorPlayer.setMetabolicTarget=function() end
+    floorPlayer.isPlayerMoving=function() return false end
+    floorPlayer.getEmitter=function() return { playSound=function() return {} end,
+        isPlaying=function() return false end, stopSound=function() end } end
+    groundA.getActualWeight=function() return 1 end
+    groundA.getType=function() return "Bandage" end
+    groundA.isFavorite=function() return false end
+    groundA.getIsCraftingConsumed=function() return false end
+    groundA.setJobDelta=function() end
+    groundA.getBloodLevel=function() return 0 end
+    groundA.worldObject=currentSquare.world[1]
+    groundA.worldObject.square=currentSquare
+    groundA.worldRemovalCount=0
+    rawset(_G,"ModelusNearbyFloorRegressionFixture",{
+        player=floorPlayer,floor=nativeFloor,item=groundA,worldObject=currentSquare.world[1],
+        square=currentSquare,model=model,sources=sourcesEnvironment.ModelusAutoLootSources,
+        destination=playerInventory,refresh=function() page:refreshBackpacks() end,
+        ring=groundBag,key=nestedControl,ringWorldObject=currentSquare.world[2],
+        blockedSquare=squares["1,0,0"],
+    })
+end
 local transfer = read("client/TimedActions/ISInventoryTransferAction.lua")
 local factory = read("shared/TimedActions/ISInventoryTransferUtil.lua")
 local body = read("shared/TimedActions/ISGrabCorpseItem.lua")
@@ -77,6 +384,13 @@ local environment = setmetatable({
         source.items[item] = nil
         destination.items[item] = true
         item.container = destination
+        if item.worldObject and item.worldObject.square then
+            local world = item.worldObject.square.world
+            for index, object in ipairs(world) do
+                if object == item.worldObject then table.remove(world, index); break end
+            end
+            item.worldRemovalCount = item.worldRemovalCount + 1
+        end
         return item
     end },
     isClient = function() return clientMode end, isServer = function() return false end,
@@ -277,6 +591,7 @@ utilChunk()
 local bodyItem = { container = source }
 function bodyItem:getID() return 99 end
 function bodyItem:isHumanCorpse() return true end
+function bodyItem:isFavorite() return false end
 function bodyItem:getContainer() return self.container end
 function bodyItem:getFullType() return "Base.HumanCorpse" end
 function bodyItem:setJobType() end
@@ -385,6 +700,235 @@ end) == featureQueue and bagAction.destContainer == bagDestination
     and bagAction:transferItem(bagItem) == nil and bagDestination:contains(bagItem)
     and not source:contains(bagItem) and bagItem:getContainer() == bagDestination,
     "guarded actual native transfer preserves an explicit worn-bag/container destination and original identity")
+
+do
+    local floorFixture = rawget(_G, "ModelusNearbyFloorRegressionFixture")
+    local floorPlayer, floorSource, floorItem = floorFixture.player, floorFixture.floor, floorFixture.item
+    local floorDestination = floorFixture.destination
+    floorSource.isExistYet=function() return true end
+    floorSource.isVehicleSeat=function() return false end
+    floorSource.getParent=function() return nil end
+    floorSource.getVehiclePart=function() return nil end
+    floorSource.isRemoveItemAllowed=function() return true end
+    floorSource.getContainingItem=function() return nil end
+    floorSource.setDrawDirty=function() end
+    floorSource.setHasBeenLooted=function() end
+    floorDestination.isExistYet=function() return true end
+    floorDestination.isVehicleSeat=function() return false end
+    floorDestination.getParent=function() return nil end
+    floorDestination.getVehiclePart=function() return nil end
+    floorDestination.isItemAllowed=function() return true end
+    floorDestination.isInside=function() return false end
+    floorDestination.hasRoomFor=function() return true end
+    floorDestination.setDrawDirty=function() end
+    floorDestination.setHasBeenLooted=function() end
+    floorDestination.isInCharacterInventory=function() return true end
+    floorPlayer.isTimedActionInstant=function() return false end
+    floorPlayer.hasTrait=function() return false end
+    floorPlayer.isWearingAwkwardGloves=function() return false end
+    featureEnv.getSpecificPlayer=function(index) return index==0 and floorPlayer end
+    featureEnv.ModelusNearbyLootModel=floorFixture.model
+    featureEnv.ModelusAutoLootSources=floorFixture.sources
+    do
+        local ring, key = floorFixture.ring, floorFixture.key
+        local ringSource = ring.inventory
+        ringSource.isExistYet=function() return true end
+        ringSource.isVehicleSeat=function() return false end
+        ringSource.setDrawDirty=function() end
+        ringSource.setHasBeenLooted=function() end
+        key.getActualWeight=function() return 0.01 end
+        key.getType=function() return "Key1" end
+        key.isFavorite=function() return false end
+        key.isHumanCorpse=function() return false end
+        key.getIsCraftingConsumed=function() return false end
+        key.setJobDelta=function() end
+        key.getBloodLevel=function() return 0 end
+        local rows=floorFixture.model.collectRows(floorPlayer)
+        local keyRow
+        for _,row in ipairs(rows.rows) do if row.item==key then keyRow=row end end
+        expect(keyRow and keyRow.source==ringSource and keyRow.root==floorSource
+                and keyRow.itemId==504 and key:getKeyId()==9876,
+            "native refresh discovers original key in ground key ring without promoting its inventory to a root")
+        local paneSource=read("client/ISUI/ISInventoryPane.lua")
+        local function paneMethod(name)
+            local start=assert(paneSource:find("function ISInventoryPane:"..name.."(",1,true))
+            local finish=assert(paneSource:find("\nend",start,true))
+            return paneSource:sub(start,finish+3)
+        end
+        local drag={dragging={key},draggingFocus={onMouseUp=function() end}}
+        local paneClass={getActualItems=function(items) return items end}
+        local receiverEnv=setmetatable({
+            ISInventoryPane=paneClass, ISMouseDrag=drag,
+            getSpecificPlayer=function() return floorPlayer end,
+            getCore=function() return {isTutorial=function() return false end} end,
+            isShiftKeyDown=function() return false end, isCtrlKeyDown=function() return false end,
+            getPlayerLoot=function() return {inventoryPane={selected={}}} end,
+            getPlayerInventory=function() return {inventoryPane={selected={}}} end,
+            luautils={walkToContainer=function() return true end},
+            corpseStorageCheck={isPlayerGrabbingCorpseItem=function() return false end},
+            ISTimedActionQueue=featureEnv.ISTimedActionQueue,
+            ISInventoryTransferUtil={newInventoryTransferAction=function(actor,item,src,dst)
+                local result=factory(actor,item,src,dst)
+                result.skipNativeStart=true
+                result.queueList={{items={item},time=1}}
+                result.checkQueueList=function() end
+                result.getNotFullFloorSquare=function() return nil end
+                result.playTransferCompleteSound=function() end
+                result.playSourceContainerCloseSound=function() end
+                result.playDestContainerCloseSound=function() end
+                result.stopLoopingSound=function() end
+                result.action={stopTimedActionAnim=function() end,setLoopedAction=function() end}
+                return result
+            end},
+        },{__index=environment})
+        for _,name in ipairs({"onMouseUp","transferItemsByWeight"}) do
+            local chunk=assert(load(paneMethod(name)))
+            setfenv(chunk,receiverEnv)
+            chunk()
+        end
+        local receiver=setmetatable({player=0,inventory=floorDestination,selected={},items={},
+            mouseOverOption=0,column2=1,downX=-1,downY=-1,
+            canPutIn=function() return true end,sortItemsByTypeAndWeight=function() end},
+            {__index=paneClass})
+        local keyBatch=transferModule.capture(floorPlayer,{key},{[key]=keyRow})
+        local moves=engineMoves
+        expect(transferModule.withBatch(keyBatch,function() receiver:onMouseUp(0,0); return true end)
+                and featureAction.item==key and featureAction.srcContainer==ringSource
+                and featureAction.destContainer==floorDestination and featureAction:isValid(),
+            "installed receiver and factory queue native transfer with the captured key and exact source")
+        featureAction:perform()
+        expect(engineMoves==moves+1 and floorDestination:contains(key) and not ringSource:contains(key)
+                and key:getContainer()==floorDestination and key:getKeyId()==9876
+                and floorSource:contains(ring) and floorFixture.square.world[2]==floorFixture.ringWorldObject,
+            "native perform moves only the original key once; engine double leaves ring, anchor and key ID intact")
+        expect(featureAction:transferItem(key)==false and engineMoves==moves+1,
+            "the captured key action cannot transfer the original twice")
+        floorDestination.items[key]=nil
+        ringSource.items[key]=true
+        key.container=ringSource
+        local staleBatch=transferModule.capture(floorPlayer,{key},{[key]=keyRow})
+        local staleAction=factory(floorPlayer,key,ringSource,floorDestination)
+        staleAction.skipNativeStart=true
+        expect(transferModule.withBatch(staleBatch,function()
+            featureEnv.ISTimedActionQueue.add(staleAction)
+            return true
+        end), "key action is enqueued before anchor loss")
+        ringSource.isLockedToCharacter=function() return true end
+        expect(not staleAction:isValid() and staleAction:transferItem(key)==false,
+            "locking the real ring inventory invalidates an already queued key action")
+        ringSource.isLockedToCharacter=function() return false end
+        local world=floorFixture.square.world
+        for index,object in ipairs(world) do if object==floorFixture.ringWorldObject then table.remove(world,index); break end end
+        local blockedWorld=floorFixture.blockedSquare.world
+        blockedWorld[#blockedWorld+1]=floorFixture.ringWorldObject
+        expect(transferModule.withBatch(staleBatch,function() error("blocked anchor admitted") end)==false
+                and not staleAction:isValid() and staleAction:transferItem(key)==false,
+            "anchor on an unreachable square is rejected despite stale floor cache membership")
+        blockedWorld[#blockedWorld]=nil
+        expect(transferModule.withBatch(staleBatch,function() error("stale batch admitted") end)==false
+                and not staleAction:isValid() and staleAction:transferItem(key)==false
+                and engineMoves==moves+1 and ringSource:contains(key) and not floorDestination:contains(key),
+            "stale cached ring anchor is rejected at batch, native validity and transfer boundaries")
+        world[#world+1]=floorFixture.ringWorldObject
+    end
+    local floorRow={item=floorItem,itemId=floorItem:getID(),source=floorSource,
+        root=floorSource,kind="floor"}
+    local floorBatch=transferModule.capture(floorPlayer,{floorItem},{[floorItem]=floorRow})
+    local floorAction=nativeClass:new(floorPlayer,floorItem,floorSource,floorDestination)
+    floorAction.queueList={{items={floorItem},time=1}}
+    floorAction.checkQueueList=function() end
+    floorAction.getNotFullFloorSquare=function() return nil end
+    floorAction.playSourceContainerOpenSound=function() end
+    floorAction.playDestContainerOpenSound=function() end
+    floorAction.playTransferCompleteSound=function() end
+    floorAction.playSourceContainerCloseSound=function() end
+    floorAction.playDestContainerCloseSound=function() end
+    floorAction.stopLoopingSound=function() end
+    floorAction.startActionAnim=function() end
+    floorAction.action={stopTimedActionAnim=function() end,setLoopedAction=function() end}
+    floorAction.skipNativeStart=true
+    local movesBeforeFloor=engineMoves
+    expect(floorBatch and floorAction.srcContainer==floorSource
+            and floorAction.destContainer==floorDestination
+            and floorAction:isValid(),
+        "actual installed native transfer validates the original floor source and explicit player inventory destination")
+    expect(transferModule.withBatch(floorBatch,function()
+        return featureEnv.ISTimedActionQueue.add(floorAction)
+    end)==featureQueue and featureAction==floorAction
+            and floorAction.modelusNearbyBatch==floorBatch,
+        "actual native queue decorates the floor transfer only inside its captured provenance batch")
+    floorAction:perform()
+    expect(engineMoves==movesBeforeFloor+1 and not floorSource:contains(floorItem)
+            and floorDestination:contains(floorItem) and floorItem:getContainer()==floorDestination
+            and floorFixture.worldObject.square.world[1]~=floorFixture.worldObject
+            and floorItem.worldRemovalCount==1,
+        "installed native perform transfers the original once; engine double removes its world object once")
+    expect(floorAction:transferItem(floorItem)==false and engineMoves==movesBeforeFloor+1
+            and floorItem.worldRemovalCount==1,
+        "native Nearby action guard rejects replay after the exact world item has transferred")
+    local staleRow={item=floorItem,itemId=floorItem:getID(),source=floorSource,
+        root=floorSource,kind="floor"}
+    local staleBatch=transferModule.capture(floorPlayer,{floorItem},{[floorItem]=staleRow})
+    local priorFeatureAction=featureAction
+    expect(transferModule.withBatch(staleBatch,function()
+        return featureEnv.ISTimedActionQueue.add({})
+    end)==false and featureAction==priorFeatureAction,
+        "fresh snapshot rejects a formerly-ground original before enqueue after native transfer removed world membership")
+
+    floorDestination.items[floorItem]=nil
+    floorItem.container=nil
+    floorSource:AddItem(floorItem)
+    floorFixture.square.world[#floorFixture.square.world+1]=floorFixture.worldObject
+    floorFixture.refresh()
+    local refreshedFloorRows=floorFixture.model.collectRows(floorPlayer)
+    local refreshedFloorRow
+    for _,row in ipairs(refreshedFloorRows.rows) do
+        if row.item==floorItem then refreshedFloorRow=row; break end
+    end
+    expect(refreshedFloorRow~=nil,"native refresh reestablishes current world/source identity for stale-action probes")
+    local staleSourceBatch=transferModule.capture(floorPlayer,{floorItem},{[floorItem]=refreshedFloorRow})
+    floorItem.container=source
+    priorFeatureAction=featureAction
+    expect(transferModule.withBatch(staleSourceBatch,function()
+        return featureEnv.ISTimedActionQueue.add({})
+    end)==false and featureAction==priorFeatureAction,
+        "fresh source identity mismatch is rejected before native queue insertion")
+    floorItem.container=floorSource
+
+    local staleDuringAction=transferModule.capture(floorPlayer,{floorItem},{[floorItem]=refreshedFloorRow})
+    local staleNativeAction=nativeClass:new(floorPlayer,floorItem,floorSource,floorDestination)
+    staleNativeAction.queueList={{items={floorItem},time=1}}
+    staleNativeAction.checkQueueList=function() end
+    staleNativeAction.getNotFullFloorSquare=function() return nil end
+    staleNativeAction.playSourceContainerOpenSound=function() end
+    staleNativeAction.playDestContainerOpenSound=function() end
+    staleNativeAction.playTransferCompleteSound=function() end
+    staleNativeAction.playSourceContainerCloseSound=function() end
+    staleNativeAction.playDestContainerCloseSound=function() end
+    staleNativeAction.stopLoopingSound=function() end
+    staleNativeAction.action={stopTimedActionAnim=function() end,setLoopedAction=function() end}
+    staleNativeAction.skipNativeStart=true
+    expect(transferModule.withBatch(staleDuringAction,function()
+        return featureEnv.ISTimedActionQueue.add(staleNativeAction)
+    end)==featureQueue and staleNativeAction.modelusNearbyBatch==staleDuringAction,
+        "fresh original is captured and decorated before later world-membership loss")
+    for index,object in ipairs(floorFixture.square.world) do
+        if object==floorFixture.worldObject then table.remove(floorFixture.square.world,index); break end
+    end
+    local staleMoveCount=engineMoves
+    expect(not staleNativeAction:isValid()
+            and staleNativeAction:transferItem(floorItem)==false
+            and engineMoves==staleMoveCount and floorSource:contains(floorItem)
+            and floorDestination:contains(floorItem)==false and floorItem.worldRemovalCount==1,
+        "loss of fresh world membership before native start/transfer rejects movement and preserves exact source identity")
+    floorFixture.refresh()
+    featureEnv.ModelusNearbyLootModel={
+        validateRow=function(_,row) return featureValid and row.item:getContainer()==row.source end,
+    }
+    featureEnv.ModelusAutoLootSources={collectSnapshot=function() return {} end}
+    featureEnv.getSpecificPlayer=function(index) return index==0 and actor end
+    rawset(_G,"ModelusNearbyFloorRegressionFixture",nil)
+end
 
 local bodyFeatureRow = {
     item = bodyItem, itemId = bodyItem:getID(), source = source, root = source, kind = "corpse",
@@ -578,7 +1122,8 @@ nativeAdapterEnvironment = setmetatable({
     ISMouseDrag = nativeDrag,
     ISInventoryPaneContextMenu = {
         dropItem = function(item, playerNum)
-            expect(item == original and playerNum == 0, "world release dispatches the exact captured original")
+            expect((item == original or item == bodyItem) and playerNum == 0,
+                "world release dispatches the exact captured non-floor original")
             nativeWorldDrops = nativeWorldDrops + 1
         end,
     },
@@ -663,7 +1208,8 @@ local nativeContextChunk = assert(loadfile(root .. "/client/ISUI/ISInventoryPane
 setfenv(nativeContextChunk, nativeAdapterEnvironment)
 nativeContextChunk()
 nativeAdapterEnvironment.ISInventoryPaneContextMenu.dropItem = function(item, playerNum)
-    expect(item == original and playerNum == 0, "world release dispatches the exact captured original")
+    expect((item == original or item == bodyItem) and playerNum == 0,
+        "world release dispatches the exact captured non-floor original")
     nativeWorldDrops = nativeWorldDrops + 1
 end
 nativeAdapterEnvironment.ISBaseTimedAction = baseAction
@@ -859,6 +1405,39 @@ releaseNativeDrag(true)
 expect(nativeWorldDrops == 0, "square/unrelated UI hit-testing never falls through to a world-floor drop")
 releaseNativeDrag(false)
 expect(nativeWorldDrops == 1, "outside-all-UI release uses native dropItem dispatch for the eligible captured item")
+local floorDragSource = { items={} }
+function floorDragSource:contains(item) return self.items[item] == true end
+local nativeGroundItem = {
+    container=floorDragSource, __nativeInventoryItem=true,
+    getID=function() return 51 end,
+    getContainer=function(self) return self.container end,
+    isFavorite=function() return false end,
+    isUnwanted=function() return false end,
+}
+floorDragSource.items[nativeGroundItem] = true
+local nativeGroundRow = { item=nativeGroundItem, itemId=51, source=floorDragSource,
+    root=floorDragSource, kind="floor" }
+nativeRows[#nativeRows + 1] = nativeGroundRow
+nativePane.modelusNearbyLootState.rowsByItem[nativeGroundItem] = nativeGroundRow
+local dropsBeforeFloorGesture = nativeWorldDrops
+nativeDrag.dragging, nativeDrag.draggingFocus = { nativeGroundItem }, nativePane
+nativeTransfer.captureDrag(nativePane, nativeDrag.dragging)
+nativePane:update()
+expect(nativeWorldDrops == dropsBeforeFloorGesture
+        and nativeGroundItem:getContainer() == floorDragSource
+        and nativeDrag.dragging == nil and nativeDrag.draggingFocus == nil,
+    "actual installed native pane consumes floor-only world release without redundant drop or source mutation")
+nativePane.modelusNearbyLootState.rowsByItem[original] = featureRow
+nativePane.modelusNearbyLootState.rowsByItem[bodyItem] = bodyFeatureRow
+nativeDrag.dragging, nativeDrag.draggingFocus =
+    { nativeGroundItem, original, bodyItem }, nativePane
+nativeTransfer.captureDrag(nativePane, nativeDrag.dragging)
+nativePane:update()
+expect(nativeWorldDrops == dropsBeforeFloorGesture + 2
+        and nativeGroundItem:getContainer() == floorDragSource
+        and original:getContainer() == source and bodyItem:getContainer() == secondarySource
+        and nativeDrag.dragging == nil and nativeDrag.draggingFocus == nil,
+    "actual installed mixed floor/corpse/furniture world release drops only non-floor originals and cleans the gesture")
 nativeTutorial = true
 nativePane.column2, nativePane.column3, nativePane.downX, nativePane.downY = 100, 200, -10, -10
 nativePane.headerHgt, nativePane.itemHgt = 0, 18
@@ -866,10 +1445,18 @@ nativeDrag.dragging, nativeDrag.draggingFocus = { original }, nativePane
 nativeTransfer.captureDrag(nativePane, nativeDrag.dragging)
 local tutorialResetsBefore = tutorialSourceCleanupCalls
 nativePane:update()
-expect(nativeWorldDrops == 1 and nativeDrag.dragging == nil and nativeDrag.draggingFocus == nil
+expect(nativeWorldDrops == dropsBeforeFloorGesture + 2
+    and nativeDrag.dragging == nil and nativeDrag.draggingFocus == nil
     and tutorialSourceCleanupCalls == tutorialResetsBefore + 1,
     "tutorial release delegates source-local cleanup to the real native mouse-up without world-drop dispatch or duplicate helper reset")
 nativeTutorial = false
+nativePane.modelusNearbyLootState.rowsByItem[nativeGroundItem] = nil
+for index, row in ipairs(nativeRows) do
+    if row.item == nativeGroundItem then table.remove(nativeRows, index); break end
+end
+for index, row in ipairs(nativePane.modelusNearbyLootState.rows) do
+    if row.item == nativeGroundItem then table.remove(nativePane.modelusNearbyLootState.rows, index); break end
+end
 local aggregateLootResult = nativePane:lootAll()
 expect(aggregateLootResult == true and aggregateLootCalls == 1,
     "active native lootAll uses the Nearby model rather than enumerating the backing floor ("

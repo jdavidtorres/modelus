@@ -8,6 +8,12 @@ if not catalogOk then
 end
 local CATALOG = catalogOk and ModelusCannedFoodCatalog or nil
 
+local function diagnostic(code)
+    if AutoEat and type(AutoEat.trace) == "function" then
+        pcall(AutoEat.trace, "can", code)
+    end
+end
+
 local function newPendingCan()
     local pending = { state = "PENDING" }
     function pending:getState() return self.state end
@@ -132,12 +138,14 @@ function AutoEatCans.onOpenStart(attempt, action)
     attempt.action = action
     local okData, recipeData = pcall(function() return action.logic:getRecipeData() end)
     if not okData or not recipeData then
+        diagnostic("can_start_failed")
         failAttempt(attempt)
         return
     end
     attempt.recipeData = recipeData
     local okStart = pcall(function() attempt.logic:startCraftAction(action) end)
     if not okStart then
+        diagnostic("can_start_failed")
         failAttempt(attempt)
         return
     end
@@ -146,6 +154,7 @@ end
 
 function AutoEatCans.onOpenCancel(attempt)
     if not attempt then return end
+    diagnostic("can_cancelled")
     attempt.cancelled = true
     attempt.completed = true
     attempt.pending:cancel()
@@ -162,13 +171,24 @@ function AutoEatCans.onOpenComplete(attempt)
     end
 
     if not attempt.recipeData then
+        diagnostic("can_output_invalid")
         failAttempt(attempt)
         return
     end
 
     local item = createdOutput(attempt.recipeData, attempt.expectedType)
-    if not item or not itemIsInContainer(attempt.player:getInventory(), item)
-            or not AutoEat.isAllowedFood(item, attempt.player, attempt.expectedType) then
+    if not item then
+        diagnostic("can_output_invalid")
+        failAttempt(attempt)
+        return
+    end
+    if not itemIsInContainer(attempt.player:getInventory(), item) then
+        diagnostic("can_output_not_carried")
+        failAttempt(attempt)
+        return
+    end
+    if not AutoEat.isAllowedFood(item, attempt.player, attempt.expectedType) then
+        diagnostic("can_output_ineligible")
         failAttempt(attempt)
         return
     end
@@ -178,35 +198,41 @@ function AutoEatCans.onOpenComplete(attempt)
         hunger = attempt.player:getStats():get(CharacterStat.HUNGER)
     end)
     if not okHunger or not hunger or hunger < AutoEat.HUNGER_THRESHOLD then
+        diagnostic((not okHunger or not hunger) and "can_hunger_unavailable" or "can_hunger_below")
         failAttempt(attempt)
         return
     end
 
     if not ISEatFoodAction or not attempt.pending:finish() then
+        diagnostic("can_dispatch_unavailable")
         failAttempt(attempt)
         return
     end
 
     attempt.completed = true
+    diagnostic("can_food_dispatch")
     AutoEat.queueEatAction(attempt.player, item, hunger)
     clearAttempt(attempt)
 end
 
 function AutoEatCans.queueOpenAction(player, canItem, definition)
-    if AutoEatCans.pending or not player or not canItem or not definition then return false end
+    if AutoEatCans.pending or not player or not canItem or not definition then
+        diagnostic(AutoEatCans.pending and "can_pending" or "can_unavailable")
+        return false
+    end
 
     local recipe = getScriptManager():getCraftRecipe(definition.recipeName)
-    if not recipe then return false end
+    if not recipe then diagnostic("can_recipe_missing"); return false end
 
     local logic = HandcraftLogic.new(player, nil, nil)
     local containers = ArrayList.new()
     addContainersRecursively(player:getInventory(), containers)
     logic:setContainers(containers)
     logic:setRecipeFromContextClick(recipe, canItem)
-    if not logic:canPerformCurrentRecipe() then return false end
+    if not logic:canPerformCurrentRecipe() then diagnostic("can_recipe_not_executable"); return false end
 
     local action = ISEntityUI.HandcraftStart(player, logic, false, false, 0)
-    if not action then return false end
+    if not action then diagnostic("can_action_missing"); return false end
 
     local pending = newPendingCan()
 
@@ -224,13 +250,17 @@ function AutoEatCans.queueOpenAction(player, canItem, definition)
     action:setOnComplete(AutoEatCans.onOpenComplete, attempt)
     action:setOnCancel(AutoEatCans.onOpenCancel, attempt)
     ISTimedActionQueue.add(action)
+    diagnostic("can_open_requested")
     return true
 end
 
 function AutoEatCans.queueBestCan(player, hunger)
-    if AutoEatCans.pending or not player or hunger < AutoEat.HUNGER_THRESHOLD then return false end
+    if AutoEatCans.pending or not player or hunger < AutoEat.HUNGER_THRESHOLD then
+        diagnostic(AutoEatCans.pending and "can_pending" or "can_unavailable")
+        return false
+    end
     local canItem, definition = findCan(player:getInventory())
-    if not canItem then return false end
+    if not canItem then diagnostic("can_not_found"); return false end
     return AutoEatCans.queueOpenAction(player, canItem, definition)
 end
 
@@ -238,6 +268,7 @@ function AutoEatCans.update(player)
     local attempt = AutoEatCans.pending
     if not attempt or not attempt.action or attempt.cancelled or attempt.completed then return end
     if ISTimedActionQueue.hasAction and not ISTimedActionQueue.hasAction(attempt.action) then
+        diagnostic("can_removed")
         attempt.cancelled = true
         attempt.completed = true
         attempt.pending:cancel()

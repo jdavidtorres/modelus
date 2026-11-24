@@ -53,6 +53,7 @@ end
 local eatClass, eatEnvironment = loadClass("shared/TimedActions/ISEatFoodAction.lua", "ISEatFoodAction", {
     MoodleType = { FOOD_EATEN = "food-eaten" },
 })
+eatClass.Type = "ISEatFoodAction"
 local drinkClass, drinkEnvironment = loadClass("shared/TimedActions/ISDrinkFluidAction.lua", "ISDrinkFluidAction", {
     MoodleType = { FOOD_EATEN = "food-eaten" },
 })
@@ -290,7 +291,7 @@ for _, enabled in ipairs({ false, true }) do
             .. " observes one automatic native fluid operation")
 end
 
-local function runIntegratedTidyCase(kind, enabled, rootItem, outcome, hands)
+local function runIntegratedTidyCase(kind, enabled, rootItem, outcome, hands, traceMode)
     local function deriveBase(parent)
         local base = {}
         function base:derive()
@@ -322,6 +323,9 @@ local function runIntegratedTidyCase(kind, enabled, rootItem, outcome, hands)
     local inventory = { items = {} }
     local function has(container, item) return container.items[item] == true end
     source.contains, inventory.contains = has, has
+    inventory.containsRecursive = function(_, candidate)
+        return has(inventory, candidate) or has(source, candidate)
+    end
     inventory.getFirstTagEvalRecurse = function() return nil end
     inventory.getFirstTypeEvalRecurse = function() return nil end
     local function move(item, destination)
@@ -446,6 +450,8 @@ local function runIntegratedTidyCase(kind, enabled, rootItem, outcome, hands)
         menu[name] = function() end
     end
     local environment
+    local traceLines = {}
+    local trace
     environment = {
         ISTimedActionQueue = queueApi, ISInventoryPaneContextMenu = menu,
         ModelusAutoTidy = { isEnabled = function() return enabled end },
@@ -480,8 +486,22 @@ local function runIntegratedTidyCase(kind, enabled, rootItem, outcome, hands)
             ReturnItemToContainer = function() end,
         },
         getSpecificPlayer = function(index) return index == 0 and player or nil end,
+        MoodleType = { FOOD_EATEN = "food-eaten" },
+        Events = { OnPlayerUpdate = { Add = function() end } },
+        AutoEat = {}, AutoEatCans = {},
         require = function(name)
             if name:match("^TimedActions/") or name == "ISUI/ISInventoryPaneContextMenu" then return end
+            if name == "auto-eat/AutoEatCans" then return environment.AutoEatCans end
+            if name == "auto-eat/AutoEatDiagnostics" then
+                if traceMode == "missing" then error("diagnostics unavailable") end
+                if traceMode == "throw" then
+                    return setmetatable({}, { __index = function() error("diagnostics broken") end })
+                end
+                local traceChunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-eat/AutoEatDiagnostics.lua"))
+                setfenv(traceChunk, environment)
+                trace = traceChunk()
+                return trace
+            end
             if name == "auto-tidy/AutoTidyOrigins" then return origins end
             if name == "auto-tidy/AutoTidyActions" then return environment.ModelusAutoTidyActions end
             if name == "auto-tidy/AutoTidyPolicy" then return policy end
@@ -491,7 +511,7 @@ local function runIntegratedTidyCase(kind, enabled, rootItem, outcome, hands)
         error = error, pcall = pcall, setmetatable = setmetatable, instanceof = function(value, className)
             return className == "Food" and value.isFood == true
         end,
-        print = function() end,
+        print = function(line) traceLines[#traceLines + 1] = line end,
     }
     setmetatable(environment, { __index = _G })
     environment.ModelusAutoTidyActions = {}
@@ -525,7 +545,19 @@ local function runIntegratedTidyCase(kind, enabled, rootItem, outcome, hands)
     expect(adapters.install(runtime), "actual Auto Tidy adapters install over native consumption callbacks")
 
     if kind == "food" then
-        menu.eatItem(item, rootItem and 0.5 or 1, 0, nil, nil)
+        local eatChunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-eat/AutoEat.lua"))
+        setfenv(eatChunk, environment)
+        eatChunk()
+        if trace then trace.player(player); trace.beginPoll() end
+        expect(environment.AutoEat.queueEatAction(player, item, rootItem and 0.5 or 0.9),
+            "actual Auto Eat dispatch accepts the native callback")
+        if trace then
+            trace.poll(player, "dispatch")
+            expect(traceLines[1] and traceLines[1]:find("action_observed", 1, true),
+                "native queue reveals the unique new exact food action with Auto Tidy on or off")
+        else
+            expect(#traceLines == 0, "unavailable diagnostics leave native dispatch unlogged")
+        end
     else
         menu.onDrinkFluid(item, 1, player, nil, item)
     end
@@ -561,8 +593,13 @@ local function runIntegratedTidyCase(kind, enabled, rootItem, outcome, hands)
             and item.home:contains(item) and nativeReturns == 1,
             "cancelled fluid is not synthetically completed and its surviving container returns once")
         return
-    elseif outcome == "disappeared" then
+    elseif outcome == "disappeared" or outcome == "partial" then
         table.remove(actionQueue.queue, 1)
+        if outcome == "partial" then item.getHungChange = function() return -0.1 end end
+        for _ = 1, 5 do trace.poll(player, "hunger_below") end
+        expect(traceLines[2] and traceLines[2]:find(
+            outcome == "partial" and "effect_partial_compatible" or "effect_inconclusive", 1, true),
+            "disappeared action is distinguished from a compatible partial item delta")
         local unrelated = {
             character = player, isValidStart = function() return true end,
             begin = function(self) self.started = true end,
@@ -651,11 +688,20 @@ end
 for _, kind in ipairs({ "food", "fluid" }) do
     for _, enabled in ipairs({ false, true }) do
         runIntegratedTidyCase(kind, enabled, false)
+        if kind == "food" then runIntegratedTidyCase(kind, enabled, true) end
+    end
+end
+for _, mode in ipairs({ "missing", "throw" }) do
+    for _, enabled in ipairs({ false, true }) do
+        for _, rootItem in ipairs({ false, true }) do
+            runIntegratedTidyCase("food", enabled, rootItem, nil, nil, mode)
+        end
     end
 end
 runIntegratedTidyCase("food", true, true)
 runIntegratedTidyCase("fluid", true, false, "cancel-fluid")
 runIntegratedTidyCase("food", true, false, "disappeared")
+runIntegratedTidyCase("food", true, false, "partial")
 runIntegratedTidyCase("food", true, false, nil, true)
 runIntegratedTidyCase("fluid", true, false, nil, true)
 

@@ -14,6 +14,8 @@ local function countOccurrences(text, needle)
 end
 
 local productionFiles = {
+    "mods/modelus/common/media/lua/client/weight-reducer/CoffeeWeight.lua",
+    "mods/modelus/common/media/lua/client/hiking-backpack-reduction/HikingBackpackReduction.lua",
     "mods/modelus/common/media/lua/server/ammo-loot-drop-box/AmmoLootDropBox.lua",
     "mods/modelus/common/media/lua/server/ammo-loot-drop/AmmoLootDrop.lua",
     "mods/modelus/common/media/lua/server/ammo-loot-drop-carton/AmmoLootDropCarton.lua",
@@ -22,6 +24,7 @@ local productionFiles = {
     "mods/modelus/common/media/lua/client/change-bandage/ChangeBandage.lua",
     "mods/modelus/common/media/lua/client/casual-reloading/CasualReloading.lua",
     "mods/modelus/common/media/lua/client/auto-eat/AutoEat.lua",
+    "mods/modelus/common/media/lua/client/auto-eat/AutoEatDiagnostics.lua",
     "mods/modelus/common/media/lua/client/better-condition/BetterCondition.lua",
     "mods/modelus/common/media/lua/shared/modelus-core/Numbers.lua",
     "mods/modelus/common/media/lua/client/auto-eat/AutoEatCans.lua",
@@ -134,7 +137,7 @@ for _, path in ipairs(productionFiles) do
         expect(not source:find("Events", 1, true), "core module does not register events: " .. path)
     end
 end
-expect(#productionFiles == 55, "manifest accounts for all 55 active Lua production files")
+expect(#productionFiles == 58, "manifest accounts for all 58 active Lua production files")
 
 for _, path in ipairs({
     "tests/lua/modelus_core_selection_test.lua",

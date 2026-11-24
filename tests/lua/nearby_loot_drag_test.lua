@@ -22,6 +22,7 @@ function player:isDead() return false end
 function player:getVehicle() return nil end
 local forbiddenCalls = { factory = 0, walk = 0, drop = 0, bulk = 0, tidyAbort = 0, activate = 0, selectContainer = 0 }
 local itemA, itemB, sourceA, sourceB, destination = {}, {}, {}, {}, {}
+local expectedPairs = {}
 local mutationCalls = { AddItem = 0, setItems = 0, remove = 0, clone = 0, worldItem = 0 }
 for _, container in ipairs({ sourceA, sourceB, destination }) do
     function container:AddItem() mutationCalls.AddItem = mutationCalls.AddItem + 1 end
@@ -56,7 +57,10 @@ env = setmetatable({
     ModelusNearbyLootModel = {
         validateRow = function(actor, row, snapshot)
             return valid and actor == player and (snapshot == nil or snapshot == "snapshot")
-                and row.item:getID() == row.itemId and row.source == row.root
+                and row.item:getID() == row.itemId
+                and (not expectedPairs[row.item] and row.source == row.root
+                    or expectedPairs[row.item] and row.source == expectedPairs[row.item][1]
+                        and row.root == expectedPairs[row.item][2])
         end,
     },
     ModelusAutoLootSources = { collectSnapshot = function(actor, refresh)
@@ -597,4 +601,187 @@ expect(env2.ISInventoryPaneContextMenu.onPutItems() == "put"
     and env2.ISInventoryPane.transferAll({}) == "transfer-all"
     and pageCalls.put == 1 and pageCalls.transferAll == 1,
     "inactive physical mode delegates ordinary explicit native behavior unchanged")
+do
+    local floorOrigin={}
+    local floorOriginal={container=floorOrigin}
+    function floorOriginal:getID() return 818 end
+    function floorOriginal:getContainer() return self.container end
+    local floorRow={item=floorOriginal,itemId=818,source=floorOrigin,root=floorOrigin,kind="floor"}
+    local nestedSource={}
+    local nestedOriginal={container=nestedSource}
+    function nestedOriginal:getID() return 819 end
+    function nestedOriginal:getContainer() return self.container end
+    local nestedRow={item=nestedOriginal,itemId=819,source=nestedSource,root=floorOrigin,kind="floor"}
+    expectedPairs[nestedOriginal]={nestedSource,floorOrigin}
+    local floorState={active=true,player=player,rowsByItem={[floorOriginal]=floorRow,[nestedOriginal]=nestedRow}}
+    page.modelusNearbyLootState=floorState
+    page.inventoryPane.modelusNearbyLootState=floorState
+    local function rejectedFloorPayload(label, target, original, origin)
+        original,origin=original or floorOriginal,origin or floorOrigin
+        local payload={original}
+        local resets=0
+        local helper={items={[original]=true},itemNotOK={[original]=true},
+            reset=function(self)
+                resets=resets+1
+                self.items,self.itemNotOK={},{}
+            end}
+        local focus={draggedItems=helper,inventoryPage=page,parent=page,dragging=payload}
+        env2.ISMouseDrag.dragging,env2.ISMouseDrag.draggingFocus=payload,focus
+        local batch=transfer.captureDrag(page.inventoryPane,payload)
+        local queueBefore,snapshotBefore=queueCalls,snapshots
+        local factoryBefore,walkBefore,dropBefore=forbiddenCalls.factory,forbiddenCalls.walk,forbiddenCalls.drop
+        local finishBefore=pageCalls.finish
+        if target=="active-list" then
+            floorState.active=true
+            page.inventoryPane.isMouseOver=function() return true end
+            expect(integration.isAggregateDropTarget(page),"floor drag is over the active aggregate list")
+            integration.rejectDrag(page)
+        else
+            floorState.active=target=="active-icon"
+            squareOver=true
+            expect(env2.ISInventoryPage.dropItemsInContainer(page,square)==false,
+                "floor drag onto Nearby selector icon is rejected: "..label)
+            floorState.active=true
+        end
+        expect(batch and batch.records[original] and batch.records[original].kind=="floor"
+                and resets==1 and pageCalls.finish==finishBefore+1
+                and env2.ISMouseDrag.dragging==nil and env2.ISMouseDrag.draggingFocus==nil
+                and queueCalls==queueBefore and snapshots==snapshotBefore
+                and forbiddenCalls.factory==factoryBefore and forbiddenCalls.walk==walkBefore
+                and forbiddenCalls.drop==dropBefore and original:getContainer()==origin
+                and mutationCalls.AddItem==0 and mutationCalls.setItems==0 and mutationCalls.remove==0
+                and mutationCalls.clone==0 and mutationCalls.worldItem==0,
+            label.." consumes captured floor drag without native movement, discovery, or receiver invocation")
+    end
+    rejectedFloorPayload("active-list floor release","active-list")
+    rejectedFloorPayload("active-icon floor release","active-icon")
+    rejectedFloorPayload("inactive-icon floor release","inactive-icon")
+    rejectedFloorPayload("active-list nested release","active-list",nestedOriginal,nestedSource)
+    rejectedFloorPayload("active-icon nested release","active-icon",nestedOriginal,nestedSource)
+    previewHelper.items={floorOriginal}
+    previewHelper.itemNotOK={}
+    env2.ISInventoryPaneDraggedItems.update(previewHelper)
+    expect(previewHelper.itemNotOK[floorOriginal]==true,
+        "actual native drag preview marks a captured floor original disallowed over Nearby")
+    previewHelper.items={itemA,itemB}
+    previewHelper.itemNotOK={}
+    page.inventoryPane.isMouseOver=function() return false end
+    page.modelusNearbyLootState=nil
+    page.inventoryPane.modelusNearbyLootState=nil
+end
+do
+    local paneModule, fixture, dropCalls, finished = nil, nil, {}, 0
+    local function installPane(records, payload)
+        local localPlayer = { getVehicle = function() return nil end }
+        local pane = {
+            player = 0, selected = {}, items = {}, collapsed = {}, doController = false,
+            updateTooltip = function() end, dragging = true, draggingMarquis = false,
+            draggedItems = { reset = function(self) self.resetCount = (self.resetCount or 0) + 1 end },
+            inventoryPage = { selectedSqDrop = {}, render3DItems = {} },
+            refreshContainer = function() end, update = function() end,
+            renderdetails = function() end, setMode = function() end, canPutIn = function() end,
+            onMouseDown = function() end, onMouseUp = function() end,
+            onRightMouseUp = function() end, onContext = function() end,
+            onMouseDoubleClick = function() end, doGrabOnJoypadSelected = function() end,
+            doContextOnJoypadSelected = function() end, lootAll = function() end,
+        }
+        local state = { active = true, player = localPlayer, rowsByItem = {}, dirty = false }
+        for item, record in pairs(records) do state.rowsByItem[item] = record end
+        local lootPage = { inventoryPane = { selected = {} } }
+        local inventoryPage = { inventoryPane = { selected = {} } }
+        fixture.ISMouseDrag.dragging, fixture.ISMouseDrag.draggingFocus = payload, pane
+        fixture.page, fixture.pane = lootPage, pane
+        local installed = paneModule.install({ inventoryPane = pane }, state)
+        expect(type(pane.update) == "function" and pane.modelusNearbyLootState == state,
+            "Nearby pane fixture installs state and update wrapper: " .. tostring(installed))
+        pane.update(pane)
+        return pane, state
+    end
+    local function makeItem(source)
+        local value = { source = source }
+        function value:getContainer() return self.source end
+        function value:isFavorite() return false end
+        return value
+    end
+    local floorSource, corpseSource, furnitureSource, ringSource = {}, {}, {}, {}
+    local floorItem, corpseItem, furnitureItem, ringKey =
+        makeItem(floorSource), makeItem(corpseSource), makeItem(furnitureSource), makeItem(ringSource)
+    local function row(item, source, kind)
+        return { item = item, itemId = item, source = source, root = source, kind = kind }
+    end
+    local floorPayload = { floorItem }
+    local mixedPayload = { floorItem, corpseItem, furnitureItem, ringKey }
+    fixture = setmetatable({
+        ModelusNearbyLootModel = { collectRows = function() return { available=true, rows={} } end },
+        ModelusNearbyLootTransfer = {
+            getDragBatch = function(payload) return payload.batch end,
+            withBatch = function(_, callback) return callback() end,
+            finishDrag = function(payload) finished = finished + 1; return payload end,
+        },
+        ISMouseDrag = {},
+        ISInventoryPane = {
+            getActualItems = function(payload) return payload end,
+        },
+        ISInventoryPaneContextMenu = {
+            dropItem = function(item) dropCalls[#dropCalls + 1] = item end,
+        },
+        UIManager = { getUI = function() return { size=function() return 0 end } end },
+        getSpecificPlayer = function() return { getVehicle=function() return nil end } end,
+        getPlayerLoot = function() return fixture.page end,
+        getPlayerInventory = function() return { inventoryPane={ selected={} } } end,
+        getCore = function() return { isTutorial=function() return false end,
+            setIsSelectingAll=function() end } end,
+        isMouseButtonDown = function() return false end,
+        isCtrlKeyDown = function() return false end,
+        getMouseX = function() return 0 end, getMouseY = function() return 0 end,
+        instanceof = function() return false end, ipairs = ipairs, pairs = pairs,
+        type = type, pcall = pcall, tostring = tostring, select = select,
+        setmetatable = setmetatable, table = setmetatable({ wipe=function(t)
+            for key in pairs(t) do t[key] = nil end
+        end }, { __index=table }),
+        require = function(name)
+            if name == "modelus-core/Varargs" then
+                return { pack=function(...) return { n=select("#", ...), ... } end,
+                    unpack=function(values, first, last)
+                        return table.unpack(values, first or 1, last or values.n or #values)
+                    end }
+            end
+        end,
+    }, { __index = _G })
+    local paneChunk = assert(loadfile("mods/modelus/common/media/lua/client/nearby-loot/NearbyLootPane.lua"))
+    setfenv(paneChunk, fixture)
+    paneModule = paneChunk()
+    floorPayload.batch = { records = { [floorItem] = row(floorItem, floorSource, "floor") } }
+    local floorPane = installPane(floorPayload.batch.records, floorPayload)
+    expect(#dropCalls == 0 and floorItem:getContainer() == floorSource
+        and finished == 1 and floorPane.draggedItems.resetCount == 1,
+        "floor-only outside-UI release does not issue native drop and always consumes and cleans the gesture")
+    mixedPayload.batch = { records = {
+        [floorItem] = row(floorItem, floorSource, "floor"),
+        [corpseItem] = row(corpseItem, corpseSource, "corpse"),
+        [furnitureItem] = row(furnitureItem, furnitureSource, "furniture"),
+        [ringKey] = { item=ringKey, itemId=ringKey, source=ringSource, root=floorSource, kind="floor" },
+    } }
+    local mixedPane = installPane(mixedPayload.batch.records, mixedPayload)
+    expect(#dropCalls == 3 and dropCalls[1] == corpseItem and dropCalls[2] == furnitureItem and dropCalls[3] == ringKey
+        and floorItem:getContainer() == floorSource and finished == 2
+        and mixedPane.draggedItems.resetCount == 1,
+        "mixed outside-UI release drops only original corpse/furniture items and cleans the complete gesture")
+    local sourceFile=assert(io.open("mods/modelus/common/media/lua/client/nearby-loot/NearbyLootPane.lua","r"))
+    local baselineSource=sourceFile:read("*a")
+    sourceFile:close()
+    local substitutions
+    baselineSource,substitutions=baselineSource:gsub(
+        "record and not %(record%.kind == \"floor\" and record%.source == record%.root%) and item:getContainer%(%)[^\n]*",
+        "record and item:getContainer() == record.source and not item:isFavorite() then")
+    expect(substitutions == 1,
+        "pre-floor pane mutation restores the old per-source world-drop behavior")
+    local baselineChunk=assert(load(baselineSource,"NearbyLootPane-pre-floor-baseline"))
+    fixture.ModelusNearbyLootPane={}
+    setfenv(baselineChunk,fixture)
+    paneModule=baselineChunk()
+    installPane(floorPayload.batch.records,floorPayload)
+    expect(#dropCalls==4 and dropCalls[4]==floorItem and finished==3,
+        "pre-floor pane baseline red case redundantly drops an already-ground original")
+end
 return assertions

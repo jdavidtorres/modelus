@@ -261,7 +261,7 @@ local function update(pane)
         if not overUI and vehicleAllowsFloor then
             for _, item in ipairs(ISInventoryPane.getActualItems(payload)) do
                 local record = batch and batch.records[item]
-                if record and item:getContainer() == record.source and not item:isFavorite() then
+                if record and not (record.kind == "floor" and record.source == record.root) and item:getContainer() == record.source and not item:isFavorite() then
                     if instanceof(item, "Moveable") and not item:CanBeDroppedOnFloor() then
                         placementItem = placementItem or item
                     else
