@@ -15,7 +15,7 @@ MainScreen.render = function(self)
     local font = UIFont.Medium
 
     -- The text we want to draw
-local versionText = "Modelus v0.15.12"
+local versionText = "Modelus v0.15.13"
 
     -- Get dimensions
     local textHeight = textManager:getFontFromEnum(font):getLineHeight()

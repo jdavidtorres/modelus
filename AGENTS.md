@@ -14,6 +14,19 @@ Produce an implementation-ready plan that another agent can execute without rede
 
 A plan must describe **exactly what to change, where to change it, how to change it, and how to verify the result**.
 
+## Library-First Development
+
+The mod MUST maintain its own internal library as the foundation for interacting with Project Zomboid. This library serves as a bridge between the base game and the mod's features, encapsulating game-specific APIs, events, data access, reusable operations, and integration logic.
+
+- **Library ownership:** The library is an integral part of the mod and MUST NOT require independent installation or distribution.
+- **Separation of responsibilities:** The library handles how to interact with the game, while features define what the mod does.
+- **Library-first implementation:** Before implementing or modifying a feature, verify whether the internal library already provides the required capabilities. If a capability is missing, incomplete, or outdated, extend or fix the library first.
+- **Encapsulation:** Features MUST consume the library rather than directly interacting with game internals or duplicating game integration logic.
+- **Maintainability:** Game-specific changes and compatibility fixes MUST be addressed primarily within the library, minimizing their impact on existing features.
+- **Pragmatism:** Build library capabilities based on actual mod requirements. Avoid speculative abstractions and unnecessary complexity.
+
+The guiding principle is that features should depend on the internal library, and the internal library should manage the dependency on Project Zomboid.
+
 ### Mandatory Codebase Investigation
 
 Before writing a plan:
@@ -69,6 +82,8 @@ Instead, specify the exact implementation:
 For tests, identify the test file, target method, input scenarios, and expected assertions.
 
 Do not delegate unresolved design decisions to the Builder.
+
+Please don't add technical things in the README.md, this is just to promo.
 
 ### Scope and Dependencies
 
@@ -284,7 +299,7 @@ If you must proceed under a specific assumption about the requirement or design 
 ## Mod Implementation Language
 
 **Lua only. Always.**
-Implement all mod behavior, validation that runs in-game, UI, and event integration in Lua under `mods/modelus/common/media/lua/`. Do not choose Java or another language as an alternative, even when it appears more convenient. If existing behavior or tooling is outside Lua, treat it as legacy to migrate; do not add to or depend on it for new mod behavior.
+Implement all mod behavior, validation that runs in-game, UI, and event integration in Lua under `mods/modelus/common/media/lua/`. Do not choose Java or another language as an alternative, even when it appears more convenient. If existing behavior or tooling is outside Lua, treat it as legacy to migrate; do not add to or depend on it for new mod behavior. You can found Javacode in this mod but should be replaced using Lua and deleting the migrated function until no java code exist in this mod.
 
 ```
 mods/modelus/common/media/lua/    ← mod behavior, UI, and game integration

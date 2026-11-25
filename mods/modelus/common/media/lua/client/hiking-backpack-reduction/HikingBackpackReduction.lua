@@ -7,10 +7,22 @@ local supported = {
     ["Base.Bag_HikingBag_Travel"] = true,
     ["Base.Bag_BigHikingBag"] = true,
     ["Base.Bag_BigHikingBag_Travel"] = true,
+    ["Base.Bag_FannyPackFront"] = true,
+    ["Base.Bag_FannyPackBack"] = true,
+    ["Base.Bag_FannyPackFront_Hide"] = true,
+    ["Base.Bag_FannyPackBack_Hide"] = true,
+    ["Base.Bag_FannyPackFront_Tarp"] = true,
+    ["Base.Bag_FannyPackBack_Tarp"] = true,
 }
 local capacities = {
     ["Base.Bag_NormalHikingBag"] = 50,
     ["Base.Bag_HikingBag_Travel"] = 50,
+    ["Base.Bag_FannyPackFront"] = 50,
+    ["Base.Bag_FannyPackBack"] = 50,
+    ["Base.Bag_FannyPackFront_Hide"] = 50,
+    ["Base.Bag_FannyPackBack_Hide"] = 50,
+    ["Base.Bag_FannyPackFront_Tarp"] = 50,
+    ["Base.Bag_FannyPackBack_Tarp"] = 50,
 }
 local warnings, counter, needsInitial = {}, 0, true
 

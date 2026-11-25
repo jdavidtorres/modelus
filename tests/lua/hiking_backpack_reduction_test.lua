@@ -338,4 +338,55 @@ nestedCapacity.setPlayer(nestedCapacity.player(nestedCapacity.container({nestedH
 nestedCapacity.start()
 expect(nestedTravel:getInventory().capacity == 50 and nestedTravel:getInventory().capacityWrites == 1
     and nestedHolder:getInventory().capacityWrites == 0, "nested aliased travel bag changes once")
+local waist = fixture()
+local waistTypes = {
+    {"Base.Bag_FannyPackFront", "Base.Bag_FannyPackBack", 85},
+    {"Base.Bag_FannyPackFront_Hide", "Base.Bag_FannyPackBack_Hide", 65},
+    {"Base.Bag_FannyPackFront_Tarp", "Base.Bag_FannyPackBack_Tarp", 60},
+}
+local waistItems, waistBags = {}, {}
+for _, pair in ipairs(waistTypes) do
+    for index = 1, 2 do
+        local pack = waist.bag(pair[index], pair[3])
+        pack:getInventory().capacity = 1
+        waistBags[#waistBags + 1] = pack
+    end
+end
+local waistHolder = waist.bag("Base.OtherBag", 75, {waistBags[2], waistBags[4], waistBags[6], waistBags[2]})
+waistItems[1], waistItems[2], waistItems[3], waistItems[4] = waistBags[1], waistBags[3], waistBags[5], waistHolder
+local foreign = waist.bag("Other.Bag_FannyPackFront", 85)
+local outside = waist.bag("Base.Bag_FannyPackFront", 85)
+foreign:getInventory().capacity, outside:getInventory().capacity = 1, 1
+waistItems[5] = foreign
+local waistPlayer = waist.player(waist.container(waistItems))
+waist.setPlayer(waistPlayer)
+waist.start()
+for _, pack in ipairs(waistBags) do
+    expect(pack.reduction == 100 and pack:getInventory().reduction == 100 and pack.writes == 1
+        and pack:getInventory().capacity == 50 and pack:getInventory().capacityWrites == 1,
+        "each carried waist pack is normalized once including nested aliases")
+end
+waist.update(waistPlayer, 30)
+for _, pack in ipairs(waistBags) do
+    expect(pack.writes == 1 and pack:getInventory().capacityWrites == 1, "waist pack normalization is idempotent")
+end
+expect(foreign.reduction == 85 and foreign:getInventory().capacity == 1 and foreign.writes == 0
+    and outside.reduction == 85 and outside:getInventory().capacity == 1 and outside.writes == 0
+    and waistHolder.reduction == 75 and waistHolder:getInventory().capacityWrites == 0,
+    "other modules and outside inventory remain unchanged")
+for _, pair in ipairs(waistTypes) do
+    for index = 1, 2 do
+        local opposite = waist.bag(pair[3 - index], pair[3])
+        opposite:getInventory().capacity = 1
+        waistItems[#waistItems + 1] = opposite
+        waist.update(waistPlayer, 29)
+        expect(opposite.reduction == pair[3] and opposite:getInventory().capacity == 1
+            and opposite.writes == 0 and opposite:getInventory().capacityWrites == 0,
+            "replacement opposite orientation stays vanilla until update 30")
+        waist.update(waistPlayer, 1)
+        expect(opposite.reduction == 100 and opposite:getInventory().reduction == 100
+            and opposite:getInventory().capacity == 50 and opposite.writes == 1
+            and opposite:getInventory().capacityWrites == 1, "replacement normalized on update 30")
+    end
+end
 return assertions

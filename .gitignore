@@ -50,3 +50,5 @@ out/
 java/gradlew.bat
 java/gradlew
 *.jar
+/.opencode/work/
+/.idea/
