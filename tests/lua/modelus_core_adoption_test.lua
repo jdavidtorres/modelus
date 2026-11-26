@@ -14,6 +14,9 @@ local function countOccurrences(text, needle)
 end
 
 local productionFiles = {
+    "mods/modelus/common/media/lua/client/modelus-core/CarryThreshold.lua",
+    "mods/modelus/common/media/lua/client/strength-carry-bonus/StrengthCarryBonus.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/CarriedContainerReconciler.lua",
     "mods/modelus/common/media/lua/client/weight-reducer/CoffeeWeight.lua",
     "mods/modelus/common/media/lua/client/hiking-backpack-reduction/HikingBackpackReduction.lua",
     "mods/modelus/common/media/lua/server/ammo-loot-drop-box/AmmoLootDropBox.lua",
@@ -74,6 +77,8 @@ local productionFiles = {
     "mods/modelus/common/media/lua/client/auto-loot/AutoLootDiagnostics.lua",
 }
 local coreFiles = {
+    "mods/modelus/common/media/lua/client/modelus-core/CarryThreshold.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/CarriedContainerReconciler.lua",
     "mods/modelus/common/media/lua/shared/modelus-core/Tables.lua",
     "mods/modelus/common/media/lua/shared/modelus-core/Diagnostics.lua",
     "mods/modelus/common/media/lua/shared/modelus-core/Varargs.lua",
@@ -137,7 +142,14 @@ for _, path in ipairs(productionFiles) do
         expect(not source:find("Events", 1, true), "core module does not register events: " .. path)
     end
 end
-expect(#productionFiles == 58, "manifest accounts for all 58 active Lua production files")
+expect(#productionFiles == 61, "manifest accounts for all 61 active Lua production files")
+
+local featureFile = assert(io.open("mods/modelus/common/media/lua/client/hiking-backpack-reduction/HikingBackpackReduction.lua", "r"))
+local featureSource = featureFile:read("*a")
+featureFile:close()
+for _, forbidden in ipairs({"Events", "instanceof", ":setWeightReduction", ":setCapacity", ":getInventory"}) do
+    expect(not featureSource:find(forbidden, 1, true), "feature leaves game integration to core: " .. forbidden)
+end
 
 for _, path in ipairs({
     "tests/lua/modelus_core_selection_test.lua",

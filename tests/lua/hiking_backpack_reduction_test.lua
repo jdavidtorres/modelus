@@ -34,6 +34,7 @@ local function fixture(disabled)
     local function bag(fullType, value, children)
         local inner = container(children or {})
         inner.reduction = value
+        if fullType == "Base.Bag_Satchel" or fullType == "Base.Bag_SatchelPhoto" then inner.capacity = 12 end
         if fullType == "Base.Bag_BigHikingBag" or fullType == "Base.Bag_BigHikingBag_Travel" then inner.capacity = 22 end
         local item = {container=true, reduction=value, writes=0}
         function item:getFullType() return fullType end
@@ -50,8 +51,20 @@ local function fixture(disabled)
         inner.setWeight, inner.getModData = unexpected, unexpected
         return item
     end
+    local function ring(fullType, children)
+        local item = bag(fullType, 0, children)
+        local inner = item:getInventory()
+        inner.capacity = 1
+        item.reductionAccesses = 0
+        local function poison()
+            item.reductionAccesses = item.reductionAccesses + 1
+            error("unexpected reduction access")
+        end
+        item.getWeightReduction, item.setWeightReduction, inner.getWeightReduction = poison, poison, poison
+        return item
+    end
     return {
-        callbacks=callbacks, logs=logs, bag=bag, container=container,
+        callbacks=callbacks, logs=logs, bag=bag, ring=ring, container=container,
         setPlayer=function(value) player=value end,
         setClient=function(value) client=value end,
         setServer=function(value) server=value end,
@@ -389,4 +402,118 @@ for _, pair in ipairs(waistTypes) do
             and opposite:getInventory().capacityWrites == 1, "replacement normalized on update 30")
     end
 end
+local satchels = fixture()
+local satchel = satchels.bag("Base.Bag_Satchel", 65)
+local photo = satchels.bag("Base.Bag_SatchelPhoto", 65)
+local outsideSatchel = satchels.bag("Base.Bag_Satchel", 65)
+local controlsSatchel = {
+    satchels.bag("Base.Wallet_Female", 65),
+    satchels.bag("Base.Handbag", 65),
+    satchels.bag("Base.Bag_Satchel_Medical", 65),
+}
+local satchelPlayer = satchels.player(satchels.container({satchel, photo, controlsSatchel[1], controlsSatchel[2], controlsSatchel[3]}))
+satchels.setPlayer(satchelPlayer)
+satchels.start()
+satchels.update(satchelPlayer, 30)
+expect(satchel.reduction == 100 and satchel:getInventory().reduction == 100 and satchel.writes == 1
+    and satchel:getInventory().capacity == 12 and satchel:getInventory().capacityWrites == 0,
+    "satchel reduction normalized once without capacity change")
+expect(photo.reduction == 65 and photo:getInventory().reduction == 65 and photo.writes == 0
+    and photo:getInventory().capacity == 12 and photo:getInventory().capacityWrites == 0
+    and outsideSatchel.reduction == 65 and outsideSatchel.writes == 0,
+    "photo and uncarried satchel remain unchanged")
+for _, item in ipairs(controlsSatchel) do
+    expect(item.reduction == 65 and item.writes == 0 and item:getInventory().capacityWrites == 0,
+        "other item types remain unchanged")
+end
+
+local rings = fixture()
+local ringNames = {
+    "Base.KeyRing", "Base.KeyRing_CarDealer", "Base.KeyRing_Bass", "Base.KeyRing_BlueFox",
+    "Base.KeyRing_Bug", "Base.KeyRing_Clover", "Base.KeyRing_EagleFlag", "Base.KeyRing_EightBall",
+    "Base.KeyRing_Hotdog", "Base.KeyRing_Kitty", "Base.KeyRing_Nolans", "Base.KeyRing_Panther",
+    "Base.KeyRing_PineTree", "Base.KeyRing_PrayingHands", "Base.KeyRing_RabbitFoot",
+    "Base.KeyRing_RainbowStar", "Base.KeyRing_RubberDuck", "Base.KeyRing_SecurityPass",
+    "Base.KeyRing_Sexy", "Base.KeyRing_Spiffos", "Base.KeyRing_StinkyFace", "Base.KeyRing_WestMaple",
+    "Base.KeyRing_Racing12", "Base.KeyRing_Racing34", "Base.KeyRing_Racing58",
+    "Base.KeyRing_Forged", "Base.KeyRing_Forged_Gold", "Base.KeyRing_Forged_Silver",
+}
+local key = {}
+local ringItems, positives = {}, {}
+for i, name in ipairs(ringNames) do
+    positives[i] = rings.ring(name, {key})
+    if i ~= 2 then ringItems[#ringItems + 1] = positives[i] end
+end
+local holder = rings.bag("Base.OtherBag", 75, {positives[2], positives[2]})
+local large = rings.ring("Base.KeyRing_Large")
+large:getInventory().capacity = 2
+local foreign, future = rings.ring("Other.KeyRing"), rings.ring("Base.KeyRing_Future")
+local above, loaded, offTree = rings.ring("Base.KeyRing"), rings.ring("Base.KeyRing"), rings.ring("Base.KeyRing")
+above:getInventory().capacity, loaded:getInventory().capacity = 11, 10
+local nonRing = {getFullType=function() return "Base.KeyRing" end}
+for _, item in ipairs({holder, large, foreign, future, above, loaded, nonRing, positives[1]}) do
+    ringItems[#ringItems + 1] = item
+end
+local ringPlayer = rings.player(rings.container(ringItems))
+rings.setPlayer(ringPlayer)
+rings.start()
+for _, item in ipairs(positives) do
+    local inner = item:getInventory()
+    expect(inner.capacity == 10 and inner.capacityWrites == 1 and inner:getItems():get(0) == key
+        and item.reductionAccesses == 0, "ordinary ring capacity only, once, with contents preserved")
+end
+expect(large:getInventory().capacity == 2 and large:getInventory().capacityWrites == 0
+    and foreign:getInventory().capacityWrites == 0 and future:getInventory().capacityWrites == 0
+    and above:getInventory().capacity == 11 and above:getInventory().capacityWrites == 0
+    and loaded:getInventory().capacityWrites == 0 and offTree:getInventory().capacityWrites == 0,
+    "large, foreign, future, higher, loaded and outside items are not written")
+rings.update(ringPlayer, 30)
+for _, item in ipairs(positives) do
+    expect(item:getInventory().capacityWrites == 1 and item.reductionAccesses == 0, "ring scan is idempotent")
+end
+ringItems[#ringItems + 1] = offTree
+rings.update(ringPlayer, 29)
+expect(offTree:getInventory().capacity == 1 and offTree:getInventory().capacityWrites == 0, "acquired ring waits")
+rings.update(ringPlayer, 1)
+expect(offTree:getInventory().capacity == 10 and offTree:getInventory().capacityWrites == 1, "acquired ring scanned at 30")
+
+local ringFallback = fixture()
+ringFallback.start()
+local fallbackRing = ringFallback.ring("Base.KeyRing")
+local fallbackPlayer = ringFallback.player(ringFallback.container({fallbackRing}))
+ringFallback.setPlayer(fallbackPlayer)
+ringFallback.update(fallbackPlayer, 1)
+expect(fallbackRing:getInventory().capacity == 10, "ring first eligible update fallback")
+
+local ringControls = fixture()
+local controlledRing = ringControls.ring("Base.KeyRing")
+local ringControlledPlayer = ringControls.player(ringControls.container({controlledRing}))
+ringControls.setPlayer(ringControlledPlayer)
+ringControls.setClient(true); ringControls.start(); ringControls.update(ringControlledPlayer, 31)
+ringControls.setClient(false); ringControls.setServer(true); ringControls.start(); ringControls.update(ringControlledPlayer, 31)
+ringControls.setServer(false); ringControlledPlayer.dead = true; ringControls.update(ringControlledPlayer, 31)
+ringControlledPlayer.dead = false; ringControls.update(nil, 31)
+ringControls.update(ringControls.player(ringControls.container({})), 31)
+expect(controlledRing:getInventory().capacityWrites == 0, "ring player guards prevent writes")
+ringControls.update(ringControlledPlayer, 1)
+expect(controlledRing:getInventory().capacity == 10, "eligible ring player scans")
+
+local ringErrors = fixture()
+local brokenRing, siblingRing = ringErrors.ring("Base.KeyRing_Bass", {key}), ringErrors.ring("Base.KeyRing_Bug", {key})
+local brokenRingInner = brokenRing:getInventory()
+local ringSetter = brokenRingInner.setCapacity
+brokenRingInner.setCapacity = function(self) self.capacityWrites = self.capacityWrites + 1; error("private") end
+local errorPlayer = ringErrors.player(ringErrors.container({brokenRing, siblingRing}))
+ringErrors.setPlayer(errorPlayer)
+ringErrors.start()
+ringErrors.update(errorPlayer, 30)
+expect(brokenRingInner.capacity == 1 and brokenRingInner.capacityWrites == 2
+    and siblingRing:getInventory().capacity == 10 and #ringErrors.logs == 1
+    and ringErrors.logs[1]:find("capacity_write Base.KeyRing_Bass", 1, true)
+    and not ringErrors.logs[1]:find("private", 1, true)
+    and brokenRing.reductionAccesses == 0 and siblingRing.reductionAccesses == 0
+    and brokenRingInner:getItems():get(0) == key, "ring setter failure is isolated and sanitized")
+brokenRingInner.setCapacity = ringSetter
+ringErrors.update(errorPlayer, 30)
+expect(brokenRingInner.capacity == 10 and brokenRingInner.capacityWrites == 3, "ring setter recovers at interval")
 return assertions

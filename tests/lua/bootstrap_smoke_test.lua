@@ -33,7 +33,7 @@ local expectedLines = {
     "[Modelus] free-hotwiring:   active",
     "[Modelus] casual-reloading: active",
     "[Modelus] equipped-container-coupling: active (hotbar couples items inside equipped containers)",
-    "[Modelus] strength-carry-bonus: active (+5 kg carry capacity per Strength level)",
+    "[Modelus] strength-carry-bonus: configured (+5 kg per Strength level; single-player)",
     "[Modelus] ammo-hud-counter:     active (shows ammo near cursor while aiming)",
     "[Modelus] auto-consolidate:     active (combines partial drainable quantities)",
     "[Modelus] auto-tailoring: registered (worn clothing only)",

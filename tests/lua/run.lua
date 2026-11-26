@@ -18,6 +18,9 @@ local nativeSetfenv = setfenv
 local loaderChunk = assert(loadfile("tests/lua/support/modelus_core_loader.lua"))
 local CoreLoader = loaderChunk()
 local coreConsumers = {
+    ["client/modelus-core/CarryThreshold.lua"] = true,
+    ["client/strength-carry-bonus/StrengthCarryBonus.lua"] = true,
+    ["client/modelus-core/CarriedContainerReconciler.lua"] = true,
     ["client/weight-reducer/CoffeeWeight.lua"] = true,
     ["client/hiking-backpack-reduction/HikingBackpackReduction.lua"] = true,
     ["client/auto-loot/AutoLootSources.lua"] = true,
@@ -73,6 +76,10 @@ end
 
 local root = "."
 local syntaxFiles = {
+    "mods/modelus/common/media/lua/client/modelus-core/CarryThreshold.lua",
+    "mods/modelus/common/media/lua/client/strength-carry-bonus/StrengthCarryBonus.lua",
+    "tests/lua/strength_carry_bonus_runtime_test.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/CarriedContainerReconciler.lua",
     "mods/modelus/common/media/lua/client/weight-reducer/CoffeeWeight.lua",
     "tests/lua/coffee_weight_runtime_test.lua",
     "mods/modelus/common/media/lua/client/hiking-backpack-reduction/HikingBackpackReduction.lua",
@@ -193,6 +200,7 @@ for _, path in ipairs(syntaxFiles) do
 end
 
 local suites = {
+    "tests/lua/strength_carry_bonus_runtime_test.lua",
     "tests/lua/coffee_weight_runtime_test.lua",
     "tests/lua/hiking_backpack_reduction_test.lua",
     "tests/lua/change_bandage_runtime_test.lua",

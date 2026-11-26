@@ -2,6 +2,8 @@ local Loader = {}
 local installed = setmetatable({}, { __mode = "k" })
 
 local paths = {
+    ["modelus-core/CarryThreshold"] = "mods/modelus/common/media/lua/client/modelus-core/CarryThreshold.lua",
+    ["modelus-core/CarriedContainerReconciler"] = "mods/modelus/common/media/lua/client/modelus-core/CarriedContainerReconciler.lua",
     ["modelus-core/Tables"] = "mods/modelus/common/media/lua/shared/modelus-core/Tables.lua",
     ["modelus-core/Diagnostics"] = "mods/modelus/common/media/lua/shared/modelus-core/Diagnostics.lua",
     ["modelus-core/Varargs"] = "mods/modelus/common/media/lua/shared/modelus-core/Varargs.lua",
