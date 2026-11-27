@@ -14,6 +14,11 @@ local function countOccurrences(text, needle)
 end
 
 local productionFiles = {
+    "mods/modelus/common/media/lua/client/modelus-core/VehicleRadial.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/InventoryTransfers.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/InventoryCategories.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/LootContainers.lua",
+    "mods/modelus/common/media/lua/client/auto-tidy/AutoTidyCategoryRouting.lua",
     "mods/modelus/common/media/lua/client/modelus-core/CarryThreshold.lua",
     "mods/modelus/common/media/lua/client/strength-carry-bonus/StrengthCarryBonus.lua",
     "mods/modelus/common/media/lua/client/modelus-core/CarriedContainerReconciler.lua",
@@ -77,6 +82,10 @@ local productionFiles = {
     "mods/modelus/common/media/lua/client/auto-loot/AutoLootDiagnostics.lua",
 }
 local coreFiles = {
+    "mods/modelus/common/media/lua/client/modelus-core/VehicleRadial.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/InventoryTransfers.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/InventoryCategories.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/LootContainers.lua",
     "mods/modelus/common/media/lua/client/modelus-core/CarryThreshold.lua",
     "mods/modelus/common/media/lua/client/modelus-core/CarriedContainerReconciler.lua",
     "mods/modelus/common/media/lua/shared/modelus-core/Tables.lua",
@@ -142,7 +151,20 @@ for _, path in ipairs(productionFiles) do
         expect(not source:find("Events", 1, true), "core module does not register events: " .. path)
     end
 end
-expect(#productionFiles == 61, "manifest accounts for all 61 active Lua production files")
+expect(#productionFiles == 66, "manifest accounts for all 66 active Lua production files")
+expect(countOccurrences(coreMapBlock, '["shared/modelus-core/Inventory.lua"]') == 1,
+    "shared Inventory fixture uses the core loader exactly once")
+for _, path in ipairs({
+    "mods/modelus/common/media/lua/client/modelus-core/VehicleRadial.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/InventoryTransfers.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/InventoryCategories.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/LootContainers.lua",
+}) do
+    local file = assert(io.open(path, "r"))
+    local source = file:read("*a")
+    file:close()
+    expect(not source:find("Events", 1, true), "new client core module does not register events: " .. path)
+end
 
 local featureFile = assert(io.open("mods/modelus/common/media/lua/client/hiking-backpack-reduction/HikingBackpackReduction.lua", "r"))
 local featureSource = featureFile:read("*a")
@@ -152,6 +174,11 @@ for _, forbidden in ipairs({"Events", "instanceof", ":setWeightReduction", ":set
 end
 
 for _, path in ipairs({
+    "tests/lua/free_hotwiring_runtime_test.lua",
+    "tests/lua/auto_tidy_category_routing_test.lua",
+    "tests/lua/auto_tidy_category_routing_vanilla_test.lua",
+    "tests/lua/auto_automation_release_integration_test.lua",
+    "tests/lua/auto_loot_container_optout_test.lua",
     "tests/lua/modelus_core_selection_test.lua",
     "tests/lua/modelus_core_inventory_test.lua",
     "tests/lua/ammo_counter_runtime_test.lua",

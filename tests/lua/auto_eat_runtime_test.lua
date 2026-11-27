@@ -496,10 +496,16 @@ local function test_can_fallback_precedence()
 end
 
 local function test_poll_thresholds_and_guards()
-    local below = newScenario({ items = { makeFood("Base.Crisps", { name = "Chips" }) }, hungerLevel = 0.499 })
-    below.poll(180)
-    expect(#below.queued == 0 and #below.opened == 0, "below hunger threshold does nothing")
-    for _, boundary in ipairs({ { 0.50, 0.5 }, { 0.599, 0.5 }, { 0.60, 1 } }) do
+    for _, hunger in ipairs({ 0.15, 0.249, 0.25 }) do
+        local below = newScenario({ items = { makeFood("Base.Crisps", { name = "Chips" }) }, hungerLevel = hunger, canResult = true })
+        below.poll(180)
+        expect(#below.queued == 0 and #below.opened == 0, "at or below hunger threshold does nothing")
+        local noReady = newScenario({ items = {}, hungerLevel = hunger, canResult = true })
+        noReady.poll(180)
+        expect(#noReady.queued == 0 and #noReady.opened == 0,
+            "at or below threshold does not request canned food when no ready food exists")
+    end
+    for _, boundary in ipairs({ { 0.2500000298023224, 0.5 }, { 0.45, 0.5 }, { 0.50, 0.5 }, { 0.599, 0.5 }, { 0.60, 1 }, { 0.9, 1 } }) do
         local scenario = newScenario({ items = { makeFood("Base.Crisps", { name = "Chips" }) }, hungerLevel = boundary[1] })
         scenario.poll(179)
         expect(#scenario.queued == 0, "first 179 updates do not queue at " .. boundary[1])
@@ -507,6 +513,21 @@ local function test_poll_thresholds_and_guards()
         expect(#scenario.queued == 1 and scenario.queued[1].portion == boundary[2],
             "callback 180 queues correct portion at " .. boundary[1])
     end
+    local canOnly = newScenario({ items = {}, hungerLevel = 0.2500000298023224, canResult = true })
+    canOnly.poll(180)
+    expect(#canOnly.opened == 1 and canOnly.opened[1].hunger == 0.2500000298023224,
+        "first eligible poll forwards live hunger to the canned-food fallback")
+    local options = { items = { makeFood("Base.Crisps") }, hungerLevel = 0.25 }
+    local crossing = newScenario(options)
+    crossing.poll(180)
+    options.hungerLevel = 0.2500000298023224
+    crossing.poll(179)
+    expect(#crossing.queued == 0, "crossing waits for next poll")
+    crossing.poll(1)
+    expect(#crossing.queued == 1 and crossing.queued[1].portion == 0.5, "crossing queues half portion")
+    options.hungerLevel = 0.25
+    crossing.poll(180)
+    expect(#crossing.queued == 1 and #crossing.opened == 0, "return to boundary stops later requests")
     for _, flags in ipairs({ { busy = true }, { attacking = true }, { strafing = true }, { running = true }, { playerNum = 1 } }) do
         local scenario = newScenario({ items = { makeFood("Base.Crisps", { name = "Chips" }) }, canResult = true })
         if flags.playerNum == 1 then scenario.player.getPlayerNum = function() return 1 end end
@@ -523,7 +544,7 @@ end
 local function test_trace_gates_and_bounds()
     local cases = {
         { { hungerThrows = true }, "hunger_unavailable" },
-        { { hungerLevel = 0.499 }, "hunger_below" },
+        { { hungerLevel = 0.25 }, "hunger_below" },
         { { fullnessThrows = true }, "fullness_unavailable" },
         { { fullness = 3 }, "fullness_limit" },
         { { queueThrows = true }, "queue_unavailable" },
@@ -572,14 +593,14 @@ local function test_trace_gates_and_bounds()
 end
 
 local function test_trace_fail_open()
-    for _, hunger in ipairs({ 0.499, 0.50, 0.599, 0.60 }) do
+    for _, hunger in ipairs({ 0.15, 0.249, 0.25, 0.2500000298023224, 0.45, 0.50, 0.599, 0.60 }) do
         for _, mode in ipairs({ "active", "traceMissing", "traceDisabled", "traceThrows", "sinkThrows", "readerThrows" }) do
             local food = makeFood("Base.Crisps")
             local scenario = newScenario({ items = { food }, hungerLevel = hunger, [mode] = true })
             scenario.poll(179)
             expect(#scenario.submitted == 0, mode .. " preserves 180-update cadence")
             scenario.poll(1)
-            if hunger < 0.50 then
+            if hunger <= 0.25 then
                 expect(#scenario.submitted == 0 and #scenario.opened == 0, mode .. " preserves hunger gate")
             else
                 expect(#scenario.submitted == 1 and scenario.submitted[1].item == food
@@ -707,7 +728,7 @@ local function test_trace_anomalies_privacy_and_budget()
             local item = makeFood("Base.Crisps")
             local fixture = newScenario({ items = { item }, hungerLevel = value, [mode] = true })
             local ok = pcall(fixture.poll, 180)
-            local below = value < 0.50
+            local below = value <= 0.25
             expect(ok and #fixture.submitted == (below and 0 or 1),
                 mode .. " preserves anomalous hunger predicate")
             if mode == "active" then

@@ -34,6 +34,15 @@ function ItemSelection.getSelectedItem()
     return items[1]
 end
 
+function ItemSelection.getSingleContextItem(items)
+    local ok, result = pcall(function()
+        local actual = ISInventoryPane.getActualItems(items)
+        if #actual ~= 1 or not instanceof(actual[1], "InventoryItem") then return nil end
+        return actual[1]
+    end)
+    if ok then return result end
+end
+
 function ItemSelection.getEquippedItem()
     if not getPlayer then return nil end
     local player = getPlayer()

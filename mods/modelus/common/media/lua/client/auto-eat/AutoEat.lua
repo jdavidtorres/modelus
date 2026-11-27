@@ -31,7 +31,7 @@ require "auto-eat/AutoEatCans"
 require "ISUI/ISInventoryPaneContextMenu"
 
 -- B42 hunger is a normalized stat in [0, 1]. Higher means hungrier.
-AutoEat.HUNGER_THRESHOLD = 0.50
+AutoEat.HUNGER_THRESHOLD = 0.25
 
 -- When hunger >= this, eat a full portion; otherwise eat a conservative 50%.
 AutoEat.FULL_EAT_THRESHOLD = 0.60
@@ -369,7 +369,7 @@ local function onPlayerUpdate(player)
     local okH = pcall(function() hunger = player:getStats():get(CharacterStat.HUNGER) end)
     if not okH then trace("poll", player, "hunger_unavailable"); return end
     trace("reading", "hunger", hunger)
-    if hunger < AutoEat.HUNGER_THRESHOLD then trace("poll", player, "hunger_below"); return end
+    if hunger <= AutoEat.HUNGER_THRESHOLD then trace("poll", player, "hunger_below"); return end
 
     local fullness
     local okFullness = pcall(function()

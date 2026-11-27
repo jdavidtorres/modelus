@@ -54,6 +54,10 @@ try {
         $translations.ContextMenu_ModelusAutoLootStop -ne "Auto Loot: stop collecting") {
         throw "Auto Loot translations are missing or changed."
     }
+    if ($translations.ContextMenu_ModelusAutoTidyCategories -ne "Auto Tidy: Categories" -or
+        $translations.ContextMenu_ModelusAutoLootAllowContainer -ne "Allow Auto Loot from this container") {
+        throw "Joint Auto Tidy and Auto Loot translations are missing or changed."
+    }
     Write-Host "All isolated deployment validation tests passed."
 } finally {
     if (Test-Path -LiteralPath $tempRoot) {

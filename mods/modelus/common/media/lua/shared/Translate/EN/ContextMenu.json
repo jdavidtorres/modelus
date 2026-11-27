@@ -2,6 +2,8 @@
   "ContextMenu_ModelusAutoLootStart": "Auto Loot: collect",
   "ContextMenu_ModelusAutoLootStop": "Auto Loot: stop collecting",
   "ContextMenu_ModelusAutoTidy": "Auto Tidy",
+  "ContextMenu_ModelusAutoTidyCategories": "Auto Tidy: Categories",
+  "ContextMenu_ModelusAutoLootAllowContainer": "Allow Auto Loot from this container",
   "ContextMenu_ModelusNearbyLoot": "Nearby containers",
   "ContextMenu_ModelusChangeBandage": "Change bandage"
 }

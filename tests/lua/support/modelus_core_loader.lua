@@ -2,6 +2,10 @@ local Loader = {}
 local installed = setmetatable({}, { __mode = "k" })
 
 local paths = {
+    ["modelus-core/VehicleRadial"] = "mods/modelus/common/media/lua/client/modelus-core/VehicleRadial.lua",
+    ["modelus-core/InventoryTransfers"] = "mods/modelus/common/media/lua/client/modelus-core/InventoryTransfers.lua",
+    ["modelus-core/InventoryCategories"] = "mods/modelus/common/media/lua/client/modelus-core/InventoryCategories.lua",
+    ["modelus-core/LootContainers"] = "mods/modelus/common/media/lua/client/modelus-core/LootContainers.lua",
     ["modelus-core/CarryThreshold"] = "mods/modelus/common/media/lua/client/modelus-core/CarryThreshold.lua",
     ["modelus-core/CarriedContainerReconciler"] = "mods/modelus/common/media/lua/client/modelus-core/CarriedContainerReconciler.lua",
     ["modelus-core/Tables"] = "mods/modelus/common/media/lua/shared/modelus-core/Tables.lua",

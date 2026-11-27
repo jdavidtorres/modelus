@@ -139,7 +139,8 @@ local env = setmetatable({ require = function() end, ModelusAutoLootSources = so
     ModelusAutoLootDiagnostics = diagnosticEnv.ModelusAutoLootDiagnostics,
     ModelusAutoLootPolicy = policyEnv.ModelusAutoLootPolicy, Events = events, ISInventoryPage = nativePage,
     ISInventoryTransferAction = base, ISTimedActionQueue = queue, isClient = function() return false end,
-    instanceof = function(value, class) return class == "Food" and value.flags.food
+    instanceof = function(value, class) return class == "IsoObject" and value == rootObject
+        or class == "Food" and value.flags.food
         or class == "InventoryContainer" and value.inventory ~= nil
         or class == "InventoryItem" and value.fullType ~= nil end,
     getPlayerInventory = function(playerNum)
@@ -221,6 +222,33 @@ expect(auto.canCollect(player, child, bagContents, root), "nested candidate vali
 expect(auto.canCollect(player, child), "legacy two-argument canCollect derives and validates the actual nested source/root")
 expect(not auto.canCollect(player, child, root, root), "caller cannot substitute root as nested candidate source")
 expect(not auto.canCollect(player, child, bagContents, bagContents), "caller cannot substitute nested container for captured physical root")
+do
+    local lootContainers = env.require("modelus-core/LootContainers")
+    local namespace = "Modelus.AutoLoot.DisabledV1"
+    local data = {}
+    function root:getVehiclePart() return nil end
+    function root:getParent() return rootObject end
+    function root:getType() return "crate" end
+    function rootObject:getSquare() return square end
+    function rootObject:getObjectIndex() return 0 end
+    function rootObject:getContainerIndex(value)
+        for index, current in ipairs(discoverableRoots) do if current == value then return index - 1 end end
+        return -1
+    end
+    function rootObject:getModData() return data end
+    function rootObject:hasModData() return true end
+    expect(lootContainers.writeDisabled(root, namespace, true), "fixture disables native root")
+    local reads = 0
+    local originalItems = root.getItems
+    root.getItems = function(self) reads = reads + 1; return originalItems(self) end
+    expect(#auto.selectCandidates(player, root) == 0 and reads == 0, "disabled root is rejected before walking")
+    expect(not auto.canCollect(player, apple, root, root) and not auto.canCollect(player, child, bagContents, root),
+        "disabled root rejects direct and nested candidates")
+    expect(lootContainers.writeDisabled(root, namespace, false) and auto.canCollect(player, child, bagContents, root),
+        "reenabling restores nested eligibility")
+    root.getItems = originalItems
+    root.getVehiclePart, root.getParent, root.getType = nil, nil, nil
+end
 expect(not auto.canCollect(player, newItem("Base.Apple")), "detached item cannot pass guarded two-argument validation")
 for _, flags in ipairs({ { owned = true }, { equipped = true }, { unwanted = true }, { broken = true },
         { food = true, rotten = true } }) do
@@ -456,6 +484,112 @@ expect(identityAction.didNativeStop == true, "native stop cleanup remains inheri
 local nativeDenied, _, _, _, nativeDeniedItem = freshRaceAction()
 nativeDenied.nativeValid = false
 expect(not nativeDenied:isValid(), "native base isValid rejection is retained after mod guards accept")
+
+do
+    local storage = {}
+    local lootContainers = env.require("modelus-core/LootContainers")
+    function rootObject:getSquare() return square end
+    function rootObject:getObjectIndex() return 0 end
+    function rootObject:getContainerIndex(value)
+        for index, current in ipairs(discoverableRoots) do if current == value then return index - 1 end end
+        return -1
+    end
+    function rootObject:getModData() return storage end
+    function rootObject:hasModData() return true end
+    for _, phase in ipairs({ "before-start", "after-start" }) do
+        storage = {}
+        local action, raceRoot, _, _, item = freshRaceAction()
+        function raceRoot:getVehiclePart() return nil end
+        function raceRoot:getParent() return rootObject end
+        function raceRoot:getType() return "crate" end
+        nativeCounters.starts, nativeCounters.transfers, nativeCounters.stops = 0, 0, 0
+        if phase == "after-start" then
+            action:start()
+            expect(nativeCounters.starts == 1, "enabled root delegates native start")
+        end
+        expect(lootContainers.writeDisabled(raceRoot, "Modelus.AutoLoot.DisabledV1", true), "disable captured root")
+        if phase == "before-start" then
+            expect(not action:isValid(), "disabled root invalidates queued action")
+            action:start()
+            expect(nativeCounters.starts == 0, "disabled root suppresses native start")
+        else
+            action:transferItem(item)
+            expect(nativeCounters.transfers == 0, "disabled root suppresses native transfer")
+        end
+        removeDiscoveredRoot(raceRoot)
+    end
+end
+
+do
+    local originalRoots, originalQueued = discoverableRoots, #queued
+    local disabledRoot, enabledRoot = container({}), container({})
+    local disabledItem, enabledItem = newItem("Base.Apple"), newItem("Base.Apple")
+    disabledItem.container, enabledItem.container = disabledRoot, enabledRoot
+    local nested, nestedBag, nestedItem = container({}), newItem("Base.Bag"), newItem("Base.Apple")
+    nestedBag.inventory, nestedBag.container = nested, disabledRoot
+    nested.parentItem, nestedItem.container, nested.items = nestedBag, nested, { nestedItem }
+    disabledRoot.items, enabledRoot.items = { disabledItem, nestedBag }, { enabledItem }
+    discoverableRoots = { disabledRoot, enabledRoot }
+    local stored = {}
+    function rootObject:getSquare() return square end
+    function rootObject:getObjectIndex() return 0 end
+    function rootObject:getContainerIndex(value)
+        for index, entry in ipairs(discoverableRoots) do if entry == value then return index - 1 end end
+        return -1
+    end
+    function rootObject:getModData() if self.unreadable then error("unreadable") end return stored end
+    function rootObject:hasModData() return true end
+    for _, value in ipairs(discoverableRoots) do
+        function value:getVehiclePart() return nil end
+        function value:getParent() return rootObject end
+        function value:getType() return "crate" end
+    end
+    local lootContainers = env.require("modelus-core/LootContainers")
+    local namespace = "Modelus.AutoLoot.DisabledV1"
+    expect(lootContainers.writeDisabled(disabledRoot, namespace, true), "first root disabled")
+    local initBefore, floorBefore = nativeCounters.init, nativeCounters.floorGet
+    local snapshot = env.ModelusAutoLootSources.collectSnapshot(player, false)
+    expect(snapshot.rootSet[disabledRoot] and snapshot.rootSet[enabledRoot]
+        and nativeCounters.init == initBefore and nativeCounters.floorGet == floorBefore,
+        "read-only discovery retains both roots without initialization")
+    expect(not auto.canCollect(player, disabledItem, disabledRoot, disabledRoot)
+        and not auto.canCollect(player, nestedItem, nested, disabledRoot)
+        and auto.canCollect(player, enabledItem, enabledRoot, enabledRoot),
+        "same allowlisted type is denied only in disabled physical root")
+    auto._ticks = auto.POLL_INTERVAL - 1
+    events.OnPlayerUpdate.callback(player)
+    expect(#queued == originalQueued + 1 and queued[#queued].item == enabledItem,
+        "poll skips disabled root and queues next eligible root")
+    nestedBag.container, disabledRoot.items, enabledRoot.items = enabledRoot, { disabledItem }, { enabledItem, nestedBag }
+    expect(auto.canCollect(player, nestedItem, nested, enabledRoot), "moved bag uses its current enabled root")
+    nestedBag.container, disabledRoot.items, enabledRoot.items = disabledRoot, { disabledItem, nestedBag }, { enabledItem }
+    expect(lootContainers.writeDisabled(disabledRoot, namespace, false)
+        and auto.canCollect(player, nestedItem, nested, disabledRoot), "reenabling restores pickup")
+    rootObject.unreadable = true
+    expect(not auto.canCollect(player, disabledItem, disabledRoot, disabledRoot),
+        "unreadable supported owner fails closed")
+    local unaffected = {
+        getSquare = function() return square end, getObjectIndex = function() return 1 end,
+        getContainerIndex = function(_, value) return value == enabledRoot and 0 or -1 end,
+        getContainerCount = function() return 1 end,
+        getContainerByIndex = function(_, index) if index == 0 then return enabledRoot end end,
+        getModData = function() return {} end, hasModData = function() return false end,
+    }
+    local originalInstanceof = env.instanceof
+    env.instanceof = function(value, class)
+        if value == unaffected and class == "IsoObject" then return true end
+        return originalInstanceof(value, class)
+    end
+    enabledRoot.getParent = function() return unaffected end
+    square.objects[#square.objects + 1] = unaffected
+    expect(auto.canCollect(player, enabledItem, enabledRoot, enabledRoot),
+        "unreadable preference does not prevent pickup from a different supported owner")
+    table.remove(square.objects)
+    env.instanceof = originalInstanceof
+    rootObject.unreadable = false
+    while #queued > originalQueued do table.remove(queued) end
+    discoverableRoots = originalRoots
+end
 
 local orderedItems = {}
 root.items = {}

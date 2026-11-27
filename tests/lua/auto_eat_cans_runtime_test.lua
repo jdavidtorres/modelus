@@ -26,6 +26,7 @@ local logic = {
     stopCraftAction = function() end
 }
 local eaten = {}
+local lastHunger
 local diagnostics = {}
 local environment = {
     AutoEatCans = {},
@@ -44,10 +45,10 @@ local environment = {
     getScriptManager = function() return { getCraftRecipe = function(_, name) return name end } end,
     instanceof = function(value, className) return className == "InventoryContainer" and value.containerItem end,
     ISTimedActionQueue = { add = function() end, hasAction = function() return true end },
-    AutoEat = { HUNGER_THRESHOLD = 0.5,
+    AutoEat = { HUNGER_THRESHOLD = 0.25,
         trace = function(_, code) diagnostics[#diagnostics + 1] = code end,
         isAllowedFood = function(_, _, expected) return expected == "Base.OpenBeans" end,
-        queueEatAction = function(_, item) eaten[#eaten + 1] = item end },
+        queueEatAction = function(_, item, hunger) eaten[#eaten + 1] = item; lastHunger = hunger end },
     CharacterStat = { HUNGER = "hunger" },
     ISEatFoodAction = {},
     print = function() end,
@@ -78,6 +79,13 @@ local function begin(outputItems)
     action.onStart(action.attempt, action)
     return action.attempt
 end
+
+expect(not cans.queueBestCan(player, 0.25), "can opening is rejected at equality")
+local setup = begin({})
+action.onCancel(setup)
+items = { canned("Base.TinnedBeans", "OpenCannedFood") }
+expect(cans.queueBestCan(player, 0.2500000298023224), "can opening is accepted above threshold")
+action.onCancel(action.attempt)
 
 items = { canned("Base.TinnedBeans", "DifferentRecipe") }
 expect(not cans.queueBestCan(player, 0.9), "can with mismatched native opening recipe is rejected")
@@ -137,10 +145,18 @@ cans.pending = nil
 items = { invalid }
 local lowHunger = begin({ invalid })
 local originalStats = player.getStats
-player.getStats = function() return { get = function() return 0.49 end } end
+player.getStats = function() return { get = function() return 0.25 end } end
 action.onComplete(lowHunger)
 expect(lowHunger.pending:getState() == "FAILED" and diagnostics[#diagnostics] == "can_hunger_below",
     "completion hunger gate remains authoritative")
+player.getStats = originalStats
+cans.pending = nil
+items = { invalid }
+local aboveHunger = begin({ invalid })
+player.getStats = function() return { get = function() return 0.2500000298023224 end } end
+action.onComplete(aboveHunger)
+expect(aboveHunger.pending:getState() == "SUCCEEDED" and eaten[#eaten] == invalid
+    and lastHunger == 0.2500000298023224, "completion passes exact item and current hunger above threshold")
 player.getStats = originalStats
 cans.pending = nil
 local removed = begin({})

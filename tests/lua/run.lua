@@ -18,6 +18,12 @@ local nativeSetfenv = setfenv
 local loaderChunk = assert(loadfile("tests/lua/support/modelus_core_loader.lua"))
 local CoreLoader = loaderChunk()
 local coreConsumers = {
+    ["client/modelus-core/VehicleRadial.lua"] = true,
+    ["client/modelus-core/InventoryTransfers.lua"] = true,
+    ["client/modelus-core/InventoryCategories.lua"] = true,
+    ["client/modelus-core/LootContainers.lua"] = true,
+    ["client/auto-tidy/AutoTidyCategoryRouting.lua"] = true,
+    ["shared/modelus-core/Inventory.lua"] = true,
     ["client/modelus-core/CarryThreshold.lua"] = true,
     ["client/strength-carry-bonus/StrengthCarryBonus.lua"] = true,
     ["client/modelus-core/CarriedContainerReconciler.lua"] = true,
@@ -76,6 +82,16 @@ end
 
 local root = "."
 local syntaxFiles = {
+    "mods/modelus/common/media/lua/client/modelus-core/VehicleRadial.lua",
+    "tests/lua/free_hotwiring_runtime_test.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/InventoryTransfers.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/InventoryCategories.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/LootContainers.lua",
+    "mods/modelus/common/media/lua/client/auto-tidy/AutoTidyCategoryRouting.lua",
+    "tests/lua/auto_tidy_category_routing_test.lua",
+    "tests/lua/auto_tidy_category_routing_vanilla_test.lua",
+    "tests/lua/auto_automation_release_integration_test.lua",
+    "tests/lua/auto_loot_container_optout_test.lua",
     "mods/modelus/common/media/lua/client/modelus-core/CarryThreshold.lua",
     "mods/modelus/common/media/lua/client/strength-carry-bonus/StrengthCarryBonus.lua",
     "tests/lua/strength_carry_bonus_runtime_test.lua",
@@ -200,6 +216,11 @@ for _, path in ipairs(syntaxFiles) do
 end
 
 local suites = {
+    "tests/lua/free_hotwiring_runtime_test.lua",
+    "tests/lua/auto_tidy_category_routing_test.lua",
+    "tests/lua/auto_tidy_category_routing_vanilla_test.lua",
+    "tests/lua/auto_automation_release_integration_test.lua",
+    "tests/lua/auto_loot_container_optout_test.lua",
     "tests/lua/strength_carry_bonus_runtime_test.lua",
     "tests/lua/coffee_weight_runtime_test.lua",
     "tests/lua/hiking_backpack_reduction_test.lua",

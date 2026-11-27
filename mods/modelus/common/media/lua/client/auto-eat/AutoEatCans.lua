@@ -197,7 +197,7 @@ function AutoEatCans.onOpenComplete(attempt)
     local okHunger = pcall(function()
         hunger = attempt.player:getStats():get(CharacterStat.HUNGER)
     end)
-    if not okHunger or not hunger or hunger < AutoEat.HUNGER_THRESHOLD then
+    if not okHunger or not hunger or hunger <= AutoEat.HUNGER_THRESHOLD then
         diagnostic((not okHunger or not hunger) and "can_hunger_unavailable" or "can_hunger_below")
         failAttempt(attempt)
         return
@@ -255,7 +255,7 @@ function AutoEatCans.queueOpenAction(player, canItem, definition)
 end
 
 function AutoEatCans.queueBestCan(player, hunger)
-    if AutoEatCans.pending or not player or hunger < AutoEat.HUNGER_THRESHOLD then
+    if AutoEatCans.pending or not player or hunger <= AutoEat.HUNGER_THRESHOLD then
         diagnostic(AutoEatCans.pending and "can_pending" or "can_unavailable")
         return false
     end

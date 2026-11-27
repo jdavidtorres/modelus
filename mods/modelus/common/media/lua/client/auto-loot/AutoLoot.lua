@@ -1,4 +1,6 @@
 local CoreDiagnostics = require "modelus-core/Diagnostics"
+local LootContainers = require "modelus-core/LootContainers"
+local CONTAINER_NAMESPACE = "Modelus.AutoLoot.DisabledV1"
 require "TimedActions/ISInventoryTransferAction"
 require "ISUI/ISInventoryPaneContextMenu"
 require "item-identification/ItemIdentification"
@@ -92,11 +94,12 @@ function ModelusAutoLoot.isEligible(player, source, item, allowedTypes, snapshot
         return false
     end
     snapshot = snapshot or Sources.collectSnapshot(player, false)
-    local actualSource = Sources.validateCandidate(player, item, source, nil, snapshot)
+    local actualSource, root = Sources.validateCandidate(player, item, source, nil, snapshot)
     if actualSource ~= source then
         Diagnostics.observe("item", { typeObserved = false, reason = "source_validation" })
         return false
     end
+    if LootContainers.readDisabled(root, CONTAINER_NAMESPACE) then return false end
 
     local observedMethod = "getFullType"
     local observedFullType = false
@@ -186,6 +189,7 @@ function ModelusAutoLoot.selectCandidates(player, source, snapshot)
     if ModelusAutoLoot.isPlayerUnavailable(player) then return {} end
     snapshot = snapshot or Sources.collectSnapshot(player, false)
     if not snapshot or not snapshot.rootSet[source] then return {} end
+    if LootContainers.readDisabled(source, CONTAINER_NAMESPACE) then return {} end
     local allowed = ModelusAutoLoot.loadAllowlist(player)
     local values, stack, visitedItems, visitedContainers, classKnown = {}, { source }, {}, {}, {}
     while #stack > 0 do
@@ -318,7 +322,59 @@ local function contextMatchesSelected(contextItems, selectedItem)
     return #actualItems == 1 and actualItems[1] == selectedItem
 end
 
+local function toggleContainer(root, isCurrent)
+    if type(isCurrent) ~= "function" or not isCurrent() then return end
+    local disabled, editable = LootContainers.readDisabled(root, CONTAINER_NAMESPACE)
+    if editable then LootContainers.writeDisabled(root, CONTAINER_NAMESPACE, not disabled) end
+end
+
+local function addContainerOption(playerNum, context, root, isCurrent, title)
+    local disabled, editable = LootContainers.readDisabled(root, CONTAINER_NAMESPACE)
+    if not editable then return false end
+    local label = getText("ContextMenu_ModelusAutoLootAllowContainer")
+    if title then label = label .. ": " .. title end
+    local option = context:addOption(label, root, toggleContainer, isCurrent)
+    context:setOptionChecked(option, not disabled)
+    return true
+end
+
+local function onLootItemContext(playerNum, context, items)
+    local root = LootContainers.getDisplayedRoot(playerNum)
+    if root and LootContainers.itemsMatchRoot(root, items) then
+        addContainerOption(playerNum, context, root, function() return LootContainers.getDisplayedRoot(playerNum) == root end)
+    end
+end
+
+local function onEmptyLootContext(playerNum, context, isLoot)
+    if isLoot ~= true then return end
+    local root = LootContainers.getDisplayedRoot(playerNum)
+    if root then
+        addContainerOption(playerNum, context, root, function() return LootContainers.getDisplayedRoot(playerNum) == root end)
+    end
+end
+
+local function onWorldLootContext(playerNum, context, objects, test)
+    LootContainers.appendWorldOptions(playerNum, context, objects, test, CONTAINER_NAMESPACE, addContainerOption)
+end
+
+local function installEmptyLootContext()
+    pcall(function()
+        local name = "OnFillInventoryContextMenuNoItems"
+        local event = Events[name]
+        if not event or type(event.Add) ~= "function" then
+            if not LuaEventManager or type(LuaEventManager.AddEvent) ~= "function" then return end
+            LuaEventManager.AddEvent(name)
+            event = Events[name]
+        end
+        if event and type(event.Add) == "function" and ModelusAutoLoot.emptyLootEvent ~= event then
+            event.Add(onEmptyLootContext)
+            ModelusAutoLoot.emptyLootEvent = event
+        end
+    end)
+end
+
 local function onFillInventoryObjectContextMenu(playerNum, context, items)
+    onLootItemContext(playerNum, context, items)
     if playerNum ~= 0 then return end
 
     local selectedItem = ItemSelection.getSelectedItem()
@@ -471,5 +527,20 @@ end
 
 Events.OnFillInventoryObjectContextMenu.Add(onFillInventoryObjectContextMenu)
 Events.OnPlayerUpdate.Add(onPlayerUpdate)
+installEmptyLootContext()
+pcall(require, "ISUI/ISInventoryPage")
+pcall(require, "ISUI/ISInventoryPane")
+LootContainers.installIconContext(CONTAINER_NAMESPACE, addContainerOption)
+if LootContainers.installOccupiedWhitespaceContext(CONTAINER_NAMESPACE, addContainerOption)
+        and Events.OnPreFillInventoryObjectContextMenu
+        and ModelusAutoLoot.preFillEvent ~= Events.OnPreFillInventoryObjectContextMenu then
+    Events.OnPreFillInventoryObjectContextMenu.Add(LootContainers.recordOccupiedPreFill)
+    ModelusAutoLoot.preFillEvent = Events.OnPreFillInventoryObjectContextMenu
+end
+if LootContainers.installWorldContext() and Events.OnFillWorldObjectContextMenu
+        and ModelusAutoLoot.worldEvent ~= Events.OnFillWorldObjectContextMenu then
+    Events.OnFillWorldObjectContextMenu.Add(onWorldLootContext)
+    ModelusAutoLoot.worldEvent = Events.OnFillWorldObjectContextMenu
+end
 
 CoreDiagnostics.writeLine("[Modelus][AutoLoot] loaded; Lua runtime active")

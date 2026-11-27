@@ -32,6 +32,16 @@ panel capacity displays can differ (typically 48 and 50 respectively) because
 the tooltip accounts for the shell. Unlike the preceding non-persistent
 WeightReducer behavior, reduction and changed capacity persist on the backpack instance.
 
+The same carried-item behavior applies to all six vanilla waist packs:
+`Base.Bag_FannyPackFront`, `Base.Bag_FannyPackBack`,
+`Base.Bag_FannyPackFront_Hide`, `Base.Bag_FannyPackBack_Hide`,
+`Base.Bag_FannyPackFront_Tarp`, and `Base.Bag_FannyPackBack_Tarp`.
+Their inner capacity increases from 1 to 50 and weight reduction becomes 100.
+The native tooltip typically displays 49 while the inventory panel displays 50,
+because the tooltip accounts for the shell. Changes persist on each instance
+after dropping it, saving and reloading, or disabling Modelus. Changing front/back
+orientation creates a new instance that is normalized on a subsequent scan.
+
 Back up your save before the first load with this feature. Dropping the bag,
 saving and reloading, or disabling Modelus does not restore its previous
 reduction or capacity. Restoring a pre-feature backup also loses progress made after that

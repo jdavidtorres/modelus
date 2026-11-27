@@ -8,6 +8,10 @@ Auto.installed = Auto.installed or false
 
 local Runtime = require "auto-tidy/AutoTidyRuntime"
 local Adapters = require "auto-tidy/AutoTidyAdapters"
+local Routing
+local function contextClear(player)
+    return Runtime.transactions[player] == nil and Runtime.context == nil
+end
 local traceOk, Trace = pcall(require, "auto-tidy/AutoTidyDiagnostics")
 if not traceOk or type(Trace) ~= "table" or type(Trace.emit) ~= "function"
         or type(Trace.id) ~= "function" or type(Trace.item) ~= "function"
@@ -26,11 +30,13 @@ end
 
 function Auto.setEnabled(player, enabled)
     if not player or type(enabled) ~= "boolean" then return false end
+    local changed = Auto.isEnabled(player) ~= enabled
     local modData = player:getModData()
     modData[Auto.MOD_DATA_KEY] = enabled
     Trace.emit("install", { setting="auto-tidy", enabled=enabled, player=player })
     if type(player.transmitModData) == "function" then player:transmitModData() end
     if not enabled then Runtime.abort(player, "disabled") end
+    if changed and Routing then Routing.reset(player) end
     return true
 end
 
@@ -43,6 +49,7 @@ function Auto.onFillInventoryObjectContextMenu(playerNum, context, items)
         Auto.setEnabled(player, not Auto.isEnabled(player))
     end)
     context:setOptionChecked(option, enabled)
+    if Routing then Routing.addContextMenu(player, context, items) end
 end
 
 function Auto.install()
@@ -62,13 +69,30 @@ function Auto.install()
             runtime=Runtime.installed, adapters=Adapters.installed })
         return false
     end
-    if Events and Events.OnPlayerUpdate then Events.OnPlayerUpdate.Add(function(player) Runtime.update(player) end) end
+    local routeOk, route = pcall(require, "auto-tidy/AutoTidyCategoryRouting")
+    local installOk, available = false, false
+    if routeOk and type(route) == "table" and type(route.canInstall) == "function" then
+        installOk, available = pcall(route.canInstall)
+    end
+    if installOk and available == true then
+        Routing = route
+    else
+        pcall(CoreDiagnostics.writeLine, "[Modelus][AutoTidy] Category routing unavailable")
+    end
+    if Events and Events.OnPlayerUpdate then Events.OnPlayerUpdate.Add(function(player)
+        Runtime.update(player)
+        if Routing then Routing.update(player, Auto.isEnabled, contextClear) end
+    end) end
+    if Events and Events.OnGameStart then Events.OnGameStart.Add(function()
+        if Routing then Routing.reset(nil) end
+    end) end
     if Events and Events.OnPlayerDeath then
         Events.OnPlayerDeath.Add(function(player)
             Runtime.abort(player, "death")
             local transaction = Runtime.transactions[player]
             if transaction then Trace.finish(transaction, "death") end
             Runtime.transactions[player] = nil
+            if Routing and player == getSpecificPlayer(0) then Routing.reset(player) end
         end)
     end
     if Events and Events.OnFillInventoryObjectContextMenu then
