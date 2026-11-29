@@ -55,6 +55,26 @@ function Inventory.equippedContainers(player)
     return result
 end
 
+function Inventory.equippedActionItems(player)
+    local result, seen = {}, {}
+    for _, entry in ipairs(Inventory.equippedContainers(player)) do
+        for _, item in ipairs(Inventory.directItems(entry.container)) do
+            local ok, owner = call(item, "getContainer")
+            if item and ok and owner == entry.container and not seen[item] then
+                seen[item] = true
+                result[#result + 1] = {item=item, source=entry.container, bag=entry.item}
+            end
+        end
+    end
+    return result
+end
+
+function Inventory.hasEquippedActionOrigin(player, origin)
+    if type(origin) ~= "table" or not origin.item or not origin.bag or not origin.source then return false end
+    return Inventory.equippedContainer(player, origin.bag) == origin.source
+        and Inventory.containsDirect(origin.source, origin.item) == true
+end
+
 function Inventory.isKeyRing(item)
     local ok, result = pcall(function()
         return instanceof(item, "InventoryContainer") == true and item:isKeyRing() == true

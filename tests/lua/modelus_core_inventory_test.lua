@@ -124,4 +124,79 @@ local rawNestedOk, rawNestedError = pcall(Inventory.walkDistinct,
 expect(not rawNestedOk and rawNestedError == rawNestedFailure,
     "distinct nested getter error propagates unchanged")
 
+local rootItems, firstItems, secondItems = {}, {}, {}
+local playerRoot = {getItems=function() return list(rootItems) end}
+local firstSource = {getItems=function() return list(firstItems) end}
+local secondSource = {getItems=function() return list(secondItems) end}
+local firstBag = {class="InventoryContainer", getContainer=function() return playerRoot end,
+    getInventory=function() return firstSource end}
+local secondBag = {class="InventoryContainer", getContainer=function() return playerRoot end,
+    getInventory=function() return secondSource end}
+firstSource.getContainingItem = function() return firstBag end
+secondSource.getContainingItem = function() return secondBag end
+local equipped = {[firstBag]=true, [secondBag]=true}
+local player = {getInventory=function() return playerRoot end,
+    isEquipped=function(_, item) return equipped[item] == true end}
+rootItems[1], rootItems[2] = firstBag, secondBag
+local looseReads = 0
+local looseBag = {class="InventoryContainer", getContainer=function() return playerRoot end,
+    getInventory=function() looseReads = looseReads + 1; return {} end}
+rootItems[3] = looseBag
+local direct = {getContainer=function() return firstSource end}
+local other = {getContainer=function() return secondSource end}
+local innerReads = 0
+local innerBag = {class="InventoryContainer", getContainer=function() return firstSource end,
+    getInventory=function() innerReads = innerReads + 1; return {} end}
+local invalid = {getContainer=function() error("unreadable") end}
+firstItems[1], firstItems[2], firstItems[3], firstItems[4] = direct, innerBag, direct, invalid
+secondItems[1] = other
+local origins = Inventory.equippedActionItems(player)
+expect(#origins == 3 and origins[1].item == direct and origins[2].item == innerBag
+    and origins[3].item == other, "equipped direct items preserve order and deduplicate by identity")
+expect(innerReads == 0, "enumeration never opens a nested bag")
+expect(looseReads == 0, "enumeration never opens an unequipped bag")
+expect(Inventory.hasEquippedActionOrigin(player, origins[1]), "captured direct origin is valid")
+expect(not Inventory.hasEquippedActionOrigin(player, {item=direct, bag=innerBag, source=firstSource}),
+    "nested bag cannot forge an equipped source")
+equipped[firstBag] = false
+expect(not Inventory.hasEquippedActionOrigin(player, origins[1]), "unequipped origin is rejected")
+equipped[firstBag] = true
+direct.getContainer = function() return secondSource end
+expect(not Inventory.hasEquippedActionOrigin(player, origins[1]), "changed item owner is rejected")
+direct.getContainer = function() return firstSource end
+firstSource.getContainingItem = function() return secondBag end
+expect(not Inventory.hasEquippedActionOrigin(player, origins[1]), "changed source backlink is rejected")
+firstSource.getContainingItem = function() return firstBag end
+firstItems[1], firstItems[3] = nil, nil
+expect(not Inventory.hasEquippedActionOrigin(player, origins[1]), "missing direct membership is rejected")
+expect(not Inventory.hasEquippedActionOrigin({}, origins[1]), "missing player inventory is rejected")
+expect(not Inventory.hasEquippedActionOrigin(player, {}), "malformed origin is rejected")
+expect(innerReads == 0, "origin checks never open a nested bag")
+
+firstItems[1], firstItems[2], firstItems[3] = direct, innerBag, nil
+local sameType = {getContainer=function() return firstSource end}
+firstItems[3] = sameType
+local keyringReads = 0
+local looseKeyring = {class="InventoryContainer", getContainer=function() return playerRoot end,
+    getInventory=function() keyringReads = keyringReads + 1; return {} end}
+rootItems[4] = looseKeyring
+origins = Inventory.equippedActionItems(player)
+expect(#origins == 4 and origins[1].item == direct and origins[3].item == sameType
+    and origins[4].item == other, "different direct identities remain distinct in source order")
+expect(keyringReads == 0 and looseReads == 0 and innerReads == 0,
+    "loose keyring, loose bag and inner bag inventories are never read")
+local originalRoot = rootItems
+rootItems = {secondBag, looseBag, looseKeyring}
+expect(not Inventory.hasEquippedActionOrigin(player, origins[1]), "bag removed from root invalidates origin")
+rootItems = originalRoot
+firstBag.getContainer = function() return secondSource end
+expect(not Inventory.hasEquippedActionOrigin(player, origins[1]), "bag owner change invalidates origin")
+firstBag.getContainer = function() return playerRoot end
+firstItems[1] = nil
+direct.getContainer = function() return secondSource end
+secondItems[2] = direct
+expect(not Inventory.hasEquippedActionOrigin(player, origins[1]), "moving item to another equipped bag invalidates captured origin")
+expect(not Inventory.hasEquippedActionOrigin(player, {item=direct, bag=innerBag, source=secondSource}),
+    "forged nested bag owner cannot validate another equipped source")
+
 return assertions

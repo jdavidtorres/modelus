@@ -1,4 +1,5 @@
 local Numbers = require "modelus-core/Numbers"
+local Inventory = require "modelus-core/Inventory"
 local Transfers = {}
 local guardedClass
 
@@ -112,6 +113,42 @@ function Transfers.newGuardedSingle(player, item, source, destination, eligible)
         return route
     end)
     if ok then return action end
+end
+
+function Transfers.runEquippedAction(player, origin, stillEligible, continuation)
+    if type(stillEligible) ~= "function" or type(continuation) ~= "function"
+            or type(origin) ~= "table" then return false end
+    local root = Inventory.root(player)
+    local function playerReady()
+        return Inventory.isLocalSinglePlayer(player) and Inventory.root(player) == root and root ~= nil
+            and player:isDead() == false and player:isAsleep() == false
+    end
+    local function eligible()
+        return playerReady() and Inventory.hasEquippedActionOrigin(player, origin) and stillEligible() == true
+    end
+    local ok, allowed = pcall(eligible)
+    if not ok or allowed ~= true then return false end
+    local action = Transfers.newGuardedSingle(player, origin.item, origin.source, root, eligible)
+    if not action or type(action.setOnComplete) ~= "function"
+            or type(action.beginAddingActions) ~= "function" or type(action.endAddingActions) ~= "function" then
+        return false
+    end
+    local called = false
+    action:setOnComplete(function()
+        if called then return end
+        called = true
+        local valid, result = pcall(function()
+            return action.modelusSkipped ~= true and playerReady()
+                and Inventory.containsDirect(root, origin.item) and stillEligible() == true
+        end)
+        if not valid or result ~= true then return end
+        action:beginAddingActions()
+        local success, failure = pcall(continuation)
+        action:endAddingActions()
+        if not success then error(failure) end
+    end)
+    local submitted, queue = Transfers.enqueue(action, eligible)
+    return submitted == true and queue ~= nil and queue ~= false
 end
 
 return Transfers
