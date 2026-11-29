@@ -14,6 +14,11 @@ local function countOccurrences(text, needle)
 end
 
 local productionFiles = {
+    "mods/modelus/common/media/lua/client/modelus-core/ContainerDefinitionTuning.lua",
+    "mods/modelus/common/media/lua/client/alice-gear-tuning/AliceGearTuning.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/EquippedHotbarActions.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/EquippedWorldItemActions.lua",
+    "mods/modelus/common/media/lua/client/equipped-actions/EquippedActions.lua",
     "mods/modelus/common/media/lua/client/modelus-core/VehicleRadial.lua",
     "mods/modelus/common/media/lua/client/modelus-core/InventoryTransfers.lua",
     "mods/modelus/common/media/lua/client/modelus-core/InventoryCategories.lua",
@@ -82,6 +87,9 @@ local productionFiles = {
     "mods/modelus/common/media/lua/client/auto-loot/AutoLootDiagnostics.lua",
 }
 local coreFiles = {
+    "mods/modelus/common/media/lua/client/modelus-core/ContainerDefinitionTuning.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/EquippedHotbarActions.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/EquippedWorldItemActions.lua",
     "mods/modelus/common/media/lua/client/modelus-core/VehicleRadial.lua",
     "mods/modelus/common/media/lua/client/modelus-core/InventoryTransfers.lua",
     "mods/modelus/common/media/lua/client/modelus-core/InventoryCategories.lua",
@@ -151,7 +159,7 @@ for _, path in ipairs(productionFiles) do
         expect(not source:find("Events", 1, true), "core module does not register events: " .. path)
     end
 end
-expect(#productionFiles == 66, "manifest accounts for all 66 active Lua production files")
+expect(#productionFiles == 71, "manifest accounts for all 71 active Lua production files")
 expect(countOccurrences(coreMapBlock, '["shared/modelus-core/Inventory.lua"]') == 1,
     "shared Inventory fixture uses the core loader exactly once")
 for _, path in ipairs({
@@ -172,8 +180,17 @@ featureFile:close()
 for _, forbidden in ipairs({"Events", "instanceof", ":setWeightReduction", ":setCapacity", ":getInventory"}) do
     expect(not featureSource:find(forbidden, 1, true), "feature leaves game integration to core: " .. forbidden)
 end
+local aliceFile = assert(io.open("mods/modelus/common/media/lua/client/alice-gear-tuning/AliceGearTuning.lua", "r"))
+local aliceSource = aliceFile:read("*a")
+aliceFile:close()
+for _, forbidden in ipairs({"Events", "instanceof", ":setWeightReduction", ":setCapacity", ":getInventory", ":DoParam", "getScriptManager", ":getFullType"}) do
+    expect(not aliceSource:find(forbidden, 1, true), "ALICE feature leaves integration to core: " .. forbidden)
+end
 
 for _, path in ipairs({
+    "tests/lua/alice_gear_tuning_test.lua",
+    "tests/lua/equipped_action_access_test.lua",
+    "tests/lua/equipped_action_access_vanilla_test.lua",
     "tests/lua/free_hotwiring_runtime_test.lua",
     "tests/lua/auto_tidy_category_routing_test.lua",
     "tests/lua/auto_tidy_category_routing_vanilla_test.lua",

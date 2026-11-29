@@ -2,6 +2,9 @@ local Loader = {}
 local installed = setmetatable({}, { __mode = "k" })
 
 local paths = {
+    ["modelus-core/ContainerDefinitionTuning"] = "mods/modelus/common/media/lua/client/modelus-core/ContainerDefinitionTuning.lua",
+    ["modelus-core/EquippedHotbarActions"] = "mods/modelus/common/media/lua/client/modelus-core/EquippedHotbarActions.lua",
+    ["modelus-core/EquippedWorldItemActions"] = "mods/modelus/common/media/lua/client/modelus-core/EquippedWorldItemActions.lua",
     ["modelus-core/VehicleRadial"] = "mods/modelus/common/media/lua/client/modelus-core/VehicleRadial.lua",
     ["modelus-core/InventoryTransfers"] = "mods/modelus/common/media/lua/client/modelus-core/InventoryTransfers.lua",
     ["modelus-core/InventoryCategories"] = "mods/modelus/common/media/lua/client/modelus-core/InventoryCategories.lua",

@@ -18,6 +18,11 @@ local nativeSetfenv = setfenv
 local loaderChunk = assert(loadfile("tests/lua/support/modelus_core_loader.lua"))
 local CoreLoader = loaderChunk()
 local coreConsumers = {
+    ["client/modelus-core/ContainerDefinitionTuning.lua"] = true,
+    ["client/alice-gear-tuning/AliceGearTuning.lua"] = true,
+    ["client/modelus-core/EquippedHotbarActions.lua"] = true,
+    ["client/modelus-core/EquippedWorldItemActions.lua"] = true,
+    ["client/equipped-actions/EquippedActions.lua"] = true,
     ["client/modelus-core/VehicleRadial.lua"] = true,
     ["client/modelus-core/InventoryTransfers.lua"] = true,
     ["client/modelus-core/InventoryCategories.lua"] = true,
@@ -82,6 +87,14 @@ end
 
 local root = "."
 local syntaxFiles = {
+    "mods/modelus/common/media/lua/client/modelus-core/ContainerDefinitionTuning.lua",
+    "mods/modelus/common/media/lua/client/alice-gear-tuning/AliceGearTuning.lua",
+    "tests/lua/alice_gear_tuning_test.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/EquippedHotbarActions.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/EquippedWorldItemActions.lua",
+    "mods/modelus/common/media/lua/client/equipped-actions/EquippedActions.lua",
+    "tests/lua/equipped_action_access_test.lua",
+    "tests/lua/equipped_action_access_vanilla_test.lua",
     "mods/modelus/common/media/lua/client/modelus-core/VehicleRadial.lua",
     "tests/lua/free_hotwiring_runtime_test.lua",
     "mods/modelus/common/media/lua/client/modelus-core/InventoryTransfers.lua",
@@ -216,6 +229,9 @@ for _, path in ipairs(syntaxFiles) do
 end
 
 local suites = {
+    "tests/lua/alice_gear_tuning_test.lua",
+    "tests/lua/equipped_action_access_test.lua",
+    "tests/lua/equipped_action_access_vanilla_test.lua",
     "tests/lua/free_hotwiring_runtime_test.lua",
     "tests/lua/auto_tidy_category_routing_test.lua",
     "tests/lua/auto_tidy_category_routing_vanilla_test.lua",
