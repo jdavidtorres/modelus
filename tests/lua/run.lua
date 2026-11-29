@@ -18,6 +18,8 @@ local nativeSetfenv = setfenv
 local loaderChunk = assert(loadfile("tests/lua/support/modelus_core_loader.lua"))
 local CoreLoader = loaderChunk()
 local coreConsumers = {
+    ["client/modelus-core/EvolvedRecipePreparation.lua"] = true,
+    ["client/auto-cook/AutoCook.lua"] = true,
     ["client/modelus-core/ContainerDefinitionTuning.lua"] = true,
     ["client/alice-gear-tuning/AliceGearTuning.lua"] = true,
     ["client/modelus-core/EquippedHotbarActions.lua"] = true,
@@ -32,6 +34,7 @@ local coreConsumers = {
     ["client/modelus-core/CarryThreshold.lua"] = true,
     ["client/strength-carry-bonus/StrengthCarryBonus.lua"] = true,
     ["client/modelus-core/CarriedContainerReconciler.lua"] = true,
+    ["client/modelus-core/WeaponMaintenance.lua"] = true,
     ["client/weight-reducer/CoffeeWeight.lua"] = true,
     ["client/hiking-backpack-reduction/HikingBackpackReduction.lua"] = true,
     ["client/auto-loot/AutoLootSources.lua"] = true,
@@ -91,10 +94,15 @@ end
 
 local root = "."
 local syntaxFiles = {
+    "mods/modelus/common/media/lua/client/modelus-core/EvolvedRecipePreparation.lua",
+    "mods/modelus/common/media/lua/client/auto-cook/AutoCook.lua",
+    "tests/lua/auto_cook_runtime_test.lua",
+    "tests/lua/auto_cook_vanilla_test.lua",
     "mods/modelus/common/media/lua/client/modelus-core/ContainerDefinitionTuning.lua",
     "mods/modelus/common/media/lua/client/alice-gear-tuning/AliceGearTuning.lua",
     "tests/lua/alice_gear_tuning_test.lua",
     "mods/modelus/common/media/lua/client/modelus-core/EquippedHotbarActions.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/WeaponMaintenance.lua",
     "mods/modelus/common/media/lua/client/modelus-core/EquippedWorldItemActions.lua",
     "mods/modelus/common/media/lua/client/equipped-actions/EquippedActions.lua",
     "tests/lua/equipped_action_access_test.lua",
@@ -224,6 +232,7 @@ local syntaxFiles = {
     "mods/modelus/common/media/lua/client/improvised-suppressor/ImprovisedSuppressor.lua",
     "mods/modelus/common/media/lua/client/improvised-suppressor/ImprovisedSuppressorAction.lua",
     "tests/lua/improvised_suppressor_runtime_test.lua",
+    "tests/lua/better_condition_vanilla_test.lua",
     "tests/lua/improvised_suppressor_vanilla_test.lua"
 }
 
@@ -239,6 +248,8 @@ for _, path in ipairs(syntaxFiles) do
 end
 
 local suites = {
+    "tests/lua/auto_cook_runtime_test.lua",
+    "tests/lua/auto_cook_vanilla_test.lua",
     "tests/lua/alice_gear_tuning_test.lua",
     "tests/lua/equipped_action_access_test.lua",
     "tests/lua/equipped_action_access_vanilla_test.lua",
@@ -254,6 +265,7 @@ local suites = {
     "tests/lua/change_bandage_vanilla_test.lua",
     "tests/lua/ammo_counter_runtime_test.lua",
     "tests/lua/legacy_client_modules_test.lua",
+    "tests/lua/better_condition_vanilla_test.lua",
     "tests/lua/ammo_loot_drop_test.lua",
     "tests/lua/bootstrap_smoke_test.lua",
     "tests/lua/ammo_converter_runtime_test.lua",

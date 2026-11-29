@@ -1153,10 +1153,10 @@ local function newFailureEnv(options)
                 if outcome == "raise" or outcome == "raise_before" then
                     error("injected " .. label .. " failure")
                 end
-                if outcome == "silent" then return true end
+                if outcome == "silent" then return end
                 tracker.hook[#tracker.hook + 1] = callback
                 if outcome == "raise_after" then error("injected " .. label .. " after mutation") end
-                return true
+                return
             end,
             Remove = function(callback)
                 local label = callback == stockHook and "attack.remove_stock" or "attack.remove_dispatcher"
@@ -1165,21 +1165,24 @@ local function newFailureEnv(options)
                 if outcome == "raise" or outcome == "raise_before" then
                     error("injected " .. label .. " failure")
                 end
-                if outcome == "silent" then return true end
+                if outcome == "silent" then return end
                 for index, value in ipairs(tracker.hook) do
                     if value == callback then
                         table.remove(tracker.hook, index)
                         if outcome == "raise_after" then
                             error("injected " .. label .. " after mutation")
                         end
-                        return true
+                        return
                     end
                 end
                 if outcome == "raise_after" then error("injected " .. label .. " after mutation") end
-                return false
+                return
             end,
         },
     }
+    if options.falseHookLookup then
+        env.Hook = setmetatable({}, { __index = function() error(false, 0) end })
+    end
     local function newEvent(eventName, list, addPolicy, removePolicy)
         return {
             Add = function(callback)
@@ -1297,6 +1300,136 @@ local function hasLog(tracker, phase, operation, result, detail)
     return false
 end
 
+-- Each failing event Add gets exactly one rollback Remove, even if either
+-- operation throws before or after changing the registry.
+(function()
+for _, stage in ipairs({ "menu", "prefill" }) do
+    for _, addFailure in ipairs({ "raise_before", "raise_after" }) do
+        for _, removeFailure in ipairs({ "raise_before", "raise_after" }) do
+            local options = {}
+            options[stage .. "AddPolicy"] = function() return addFailure end
+            options[stage .. "RemovePolicy"] = function() return removeFailure end
+            local tracker = newFailureEnv(options)
+            local label = stage .. " " .. addFailure .. " rollback " .. removeFailure
+            local expected = stage == "menu" and { "menu.add", "menu.remove" }
+                or { "menu.add", "prefill.add", "prefill.remove", "menu.remove" }
+            expectOperations(tracker, expected, label)
+            expect(not tracker.feature.installed and tracker.library.isIntegrationLatched(),
+                label .. ": inactive and latched")
+            expect(hasLog(tracker, "install", stage .. ".add", "registry_unknown", "injected"),
+                label .. ": Add error logged")
+            expect(hasLog(tracker, "rollback", stage .. ".remove", "registry_unknown", "injected"),
+                label .. ": Remove error logged separately")
+            local retained = tracker[stage][1]
+            if retained then
+                local context = { addOption = function() error("inactive menu callback") end }
+                retained(0, context, {})
+                expect(true, label .. ": retained callback is inert")
+            end
+            local before = #tracker.operations
+            expect(not tracker.feature.install() and #tracker.operations == before,
+                label .. ": no retry")
+            expect(operationCount(tracker, "attack.remove_stock") == 0,
+                label .. ": attack registry untouched")
+        end
+    end
+end
+
+for _, failure in ipairs({ "raise_before", "raise_after" }) do
+    local tracker = newFailureEnv({
+        prefillAddPolicy = function() return "raise_before" end,
+        menuRemovePolicy = function() return failure end,
+    })
+    expectOperations(tracker, { "menu.add", "prefill.add", "prefill.remove", "menu.remove" },
+        "menu cleanup after prefill failure " .. failure)
+    expect(hasLog(tracker, "rollback", "menu.remove", "registry_unknown", "injected"),
+        "menu cleanup failure after prefill failure is recorded")
+    local before = #tracker.operations
+    expect(not tracker.feature.install() and #tracker.operations == before,
+        "menu cleanup failure after prefill failure is latched")
+end
+
+for _, stage in ipairs({ "menu", "prefill" }) do
+    for _, failure in ipairs({ "raise_before", "raise_after" }) do
+        local tracker = newFailureEnv({})
+        local stale = tracker[stage][1]
+        tracker[stage .. "RemovePolicy"] = function() return failure end
+        expect(not tracker.feature.deactivate() and not tracker.feature.installed,
+            stage .. " uninstall " .. failure .. ": inactive")
+        expect(hasLog(tracker, "uninstall", stage .. ".remove", "registry_unknown", "injected"),
+            stage .. " uninstall " .. failure .. ": failure logged")
+        local context = { addOption = function() error("inactive stale menu") end }
+        stale(0, context, {})
+        local before = #tracker.operations
+        tracker.feature.deactivate()
+        expect(not tracker.feature.install() and #tracker.operations == before,
+            stage .. " uninstall " .. failure .. ": no retry")
+    end
+end
+
+for _, failure in ipairs({ "raise_before", "raise_after" }) do
+    local tracker = newFailureEnv({
+        hookAddPolicy = function(callback)
+            if callback ~= nil then return "raise_after" end
+        end,
+        hookRemovePolicy = (function()
+            local count = 0
+            return function()
+                count = count + 1
+                if count == 2 then return failure end
+                return "ok"
+            end
+        end)(),
+    })
+    local stock, other = countStock(tracker)
+    expect(stock == 0 and other == (failure == "raise_before" and 1 or 0),
+        "rollback dispatcher Remove " .. failure .. ": observed registry")
+    expect(operationCount(tracker, "attack.add_stock") == 0
+        and hasLog(tracker, "rollback", "attack.remove_dispatcher", "registry_unknown"),
+        "rollback dispatcher Remove " .. failure .. ": no stock Add and logged")
+    local before = #tracker.operations
+    expect(not tracker.feature.install() and #tracker.operations == before,
+        "rollback dispatcher Remove " .. failure .. ": latched")
+end
+
+-- Classification failures must report the specific identity read and delegate
+-- untouched arguments exactly once without reaching queue or audio.
+for _, operation in ipairs({ "classify.player", "classify.weapon_type", "classify.canon",
+        "classify.part_type", "classify.marker" }) do
+    local tracker = newFailureEnv({})
+    local character = { classes = { "IsoPlayer" } }
+    local part = newItem({ classes = { "InventoryItem", "WeaponPart" },
+        fullType = "Base.ChokeTubeImproved", partType = "Canon" })
+    part:getModData()["ModelusImprovisedSuppressorV1"] = true
+    local weapon = { getFullType = function() return "Base.Pistol" end,
+        getWeaponPart = function() return part end }
+    local failure = "injected " .. operation
+    if operation == "classify.player" then
+        tracker.env.instanceof = function() error(failure) end
+    elseif operation == "classify.weapon_type" then
+        weapon.getFullType = function() error(failure) end
+    elseif operation == "classify.canon" then
+        weapon.getWeaponPart = function() error(failure) end
+    elseif operation == "classify.part_type" then
+        part.getPartType = function() error(failure) end
+    else
+        part.hasModData = function() error(failure) end
+    end
+    tracker.env.ISTimedActionQueue.clear = function() error("unexpected queue clear") end
+    local dispatcher = tracker.hook[1]
+    local result = dispatcher(character, 0.72, weapon)
+    expect(result == "fixture-stock-return" and tracker.stockCalls == 1
+        and tracker.stockArguments[1] == character and tracker.stockArguments[2] == 0.72
+        and tracker.stockArguments[3] == weapon, operation .. ": exact delegation")
+    local outcome = operation == "classify.marker" and "unreadable" or "exception"
+    local detail = operation == "classify.marker" and "error=n/a" or failure
+    expect(hasLog(tracker, "shot", operation, outcome, detail), operation .. ": captured warning")
+    local before = #tracker.logs
+    dispatcher(character, 0.72, weapon)
+    expect(#tracker.logs == before and tracker.stockCalls == 2, operation .. ": warning rate limited")
+end
+end)()
+
 do
     local tracker = newFailureEnv({})
     expect(tracker.feature.installed == true, "clean startup locally activates the feature")
@@ -1345,6 +1478,16 @@ do
     tracker.actionModule.canShoot = function() return true end
     expect(tracker.feature.install() == true,
         "a preparation-only failure may retry after its missing dependency is restored")
+end
+
+do
+    local tracker = newFailureEnv({ falseHookLookup = true })
+    expect(not tracker.feature.installed and not tracker.library.isIntegrationLatched(),
+        "a failed hook lookup is preparation-only")
+    expect(hasLog(tracker, "install", "attack.resolve", "missing_dependency", "error=false"),
+        "a false-valued lookup exception is retained in diagnostics")
+    expectOperations(tracker, { "menu.add", "prefill.add", "prefill.remove", "menu.remove" },
+        "false-valued hook lookup failure")
 end
 
 do

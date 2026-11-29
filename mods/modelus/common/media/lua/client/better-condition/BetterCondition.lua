@@ -1,31 +1,3 @@
-local CoreDiagnostics = require "modelus-core/Diagnostics"
--- BetterCondition.lua
--- Restores weapon condition to conditionMax whenever the player equips a HandWeapon.
--- Hook: wrap of ISEquipWeaponAction:complete()
--- Scope: client only — condition display and player interaction are client-side.
+local WeaponMaintenance = require "modelus-core/WeaponMaintenance"
 
-local function logDebug(msg)
-    return CoreDiagnostics.debug("BetterCondition", msg)
-end
-
--- Preserve a reference to the original complete() before wrapping.
-local _originalComplete = ISEquipWeaponAction.complete
-
-ISEquipWeaponAction.complete = function(self)
-    local result = _originalComplete(self)
-
-    if result and self.item and instanceof(self.item, "HandWeapon") then
-        local conditionBefore = self.item:getCondition()
-        local conditionMax    = self.item:getConditionMax()
-
-        self.item:setCondition(conditionMax)
-
-        logDebug(
-            "Restored condition on equip: item=" .. tostring(self.item:getName()) ..
-            " before=" .. tostring(conditionBefore) ..
-            " after=" .. tostring(conditionMax)
-        )
-    end
-
-    return result
-end
+WeaponMaintenance.install()

@@ -1,7 +1,7 @@
 local CoreDiagnostics = require "modelus-core/Diagnostics"
 local function modelusBootstrap()
     CoreDiagnostics.writeLine("[Modelus] Lua bootstrap started")
-    CoreDiagnostics.writeLine("[Modelus] better-condition: active (restores condition on equip)")
+    CoreDiagnostics.writeLine("[Modelus] better-condition:   registered (condition on equip and melee zombie hits)")
     CoreDiagnostics.writeLine("[Modelus] ammo-converter:   active (auto-converts ammo on idle)")
     CoreDiagnostics.writeLine("[Modelus] weight-reducer:   registered (partial carried-item reduction; see reducer diagnostics)")
     CoreDiagnostics.writeLine("[Modelus] ammo-loot-drop:   active")

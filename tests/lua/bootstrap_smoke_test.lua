@@ -20,7 +20,7 @@ expect(bootAdds == 1 and type(bootCallback) == "function", "bootstrap registers 
 bootCallback()
 local expectedLines = {
     "[Modelus] Lua bootstrap started",
-    "[Modelus] better-condition: active (restores condition on equip)",
+    "[Modelus] better-condition:   registered (condition on equip and melee zombie hits)",
     "[Modelus] ammo-converter:   active (auto-converts ammo on idle)",
     "[Modelus] weight-reducer:   registered (partial carried-item reduction; see reducer diagnostics)",
     "[Modelus] ammo-loot-drop:   active",

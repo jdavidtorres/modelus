@@ -285,12 +285,14 @@ end
 local function resolveEventFunction(eventName, methodName, operation, phase)
     local eventOk, event = pcall(function() return Events[eventName] end)
     if not eventOk or not event then
-        logIntegrationFailure(phase, operation, "missing_dependency", eventOk and nil or event)
+        if eventOk then event = nil end
+        logIntegrationFailure(phase, operation, "missing_dependency", event)
         return nil
     end
     local methodOk, method = pcall(function() return event[methodName] end)
     if not methodOk or type(method) ~= "function" then
-        logIntegrationFailure(phase, operation, "missing_dependency", methodOk and nil or method)
+        if methodOk then method = nil end
+        logIntegrationFailure(phase, operation, "missing_dependency", method)
         return nil
     end
     return event, method
@@ -489,8 +491,9 @@ local function resolveStockActionModule()
     local hookOk, original = pcall(function() return actionModule.attackHook end)
     local canShootOk, canShoot = pcall(function() return actionModule.canShoot end)
     if not hookOk or not canShootOk or type(original) ~= "function" or type(canShoot) ~= "function" then
-        logIntegrationFailure("install", "attack.resolve", "missing_dependency",
-            not hookOk and original or (not canShootOk and canShoot or nil))
+        local err
+        if not hookOk then err = original elseif not canShootOk then err = canShoot end
+        logIntegrationFailure("install", "attack.resolve", "missing_dependency", err)
         return nil
     end
     return actionModule, original
@@ -499,14 +502,16 @@ end
 local function resolveAttackApi()
     local hookOk, hookApi = pcall(function() return Hook.Attack end)
     if not hookOk or not hookApi then
-        logIntegrationFailure("install", "attack.resolve", "missing_dependency", hookOk and nil or hookApi)
+        if hookOk then hookApi = nil end
+        logIntegrationFailure("install", "attack.resolve", "missing_dependency", hookApi)
         return nil
     end
     local addOk, add = pcall(function() return hookApi.Add end)
     local removeOk, remove = pcall(function() return hookApi.Remove end)
     if not addOk or not removeOk or type(add) ~= "function" or type(remove) ~= "function" then
-        logIntegrationFailure("install", "attack.resolve", "missing_dependency",
-            not addOk and add or (not removeOk and remove or nil))
+        local err
+        if not addOk then err = add elseif not removeOk then err = remove end
+        logIntegrationFailure("install", "attack.resolve", "missing_dependency", err)
         return nil
     end
     return hookApi, add, remove
@@ -530,8 +535,8 @@ function FirearmSuppressorB42.restoreStockAttackHook(phase)
     local addOk, add = pcall(function() return hookApi.Add end)
     if not addOk or type(add) ~= "function" then
         latchIntegration()
-        logIntegrationFailure(phase or "rollback", "attack.add_stock", "missing_dependency",
-            addOk and nil or add)
+        if addOk then add = nil end
+        logIntegrationFailure(phase or "rollback", "attack.add_stock", "missing_dependency", add)
         return false
     end
     local added, err = pcall(function() add(original) end)
@@ -650,8 +655,8 @@ function FirearmSuppressorB42.uninstallAttackDispatcher()
     local removeOk, remove = pcall(function() return hookApi and hookApi.Remove end)
     if not removeOk or type(remove) ~= "function" then
         latchIntegration()
-        logIntegrationFailure("uninstall", "attack.remove_dispatcher", "missing_dependency",
-            removeOk and nil or remove)
+        if removeOk then remove = nil end
+        logIntegrationFailure("uninstall", "attack.remove_dispatcher", "missing_dependency", remove)
         return false
     end
     local removed, err = pcall(function() remove(dispatcher) end)

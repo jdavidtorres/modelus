@@ -111,12 +111,11 @@ env.getScriptManager = function()
 end
 env.Hook = {
     Attack = {
-        Add = function(callback) attackCallbacks[#attackCallbacks + 1] = callback; return true end,
+        Add = function(callback) attackCallbacks[#attackCallbacks + 1] = callback end,
         Remove = function(callback)
             for index, value in ipairs(attackCallbacks) do
-                if value == callback then table.remove(attackCallbacks, index); return true end
+                if value == callback then table.remove(attackCallbacks, index); return end
             end
-            return false
         end,
     },
 }
@@ -391,6 +390,15 @@ compareWithStock("unmarked M16 Auto", {
 compareWithStock("unmarked M16 Single", {
     weapon = { fullType = "Base.AssaultRifle", fireMode = "Single", swingSound = "M16Shoot" },
 })
+scriptSounds["M16ShootFullAuto"] = {}
+compareWithStock("unmarked M16 Auto with loop", {
+    weapon = { fullType = "Base.AssaultRifle", fireMode = "Auto", swingSound = "M16Shoot" },
+})
+compareWithStock("unmarked M16 Auto already playing", {
+    weapon = { fullType = "Base.AssaultRifle", fireMode = "Auto", swingSound = "M16Shoot" },
+    character = { loopAlreadyPlaying = true },
+})
+scriptSounds["M16ShootFullAuto"] = nil
 
 for _, handleOptions in ipairs({ { handle = 0 }, { returnNilHandle = true } }) do
     compareWithStock("marked non-Auto with absent audio handle", {
@@ -416,6 +424,9 @@ compareWithStock("selectable Safe precedes unlimited ammo", {
     weapon = { fullType = "Base.Pistol", marked = true, selectFire = true, fireMode = "Safe" },
     character = { unlimitedAmmo = true },
 })
+compareWithStock("selectable Safe without unlimited ammo", {
+    weapon = { fullType = "Base.Pistol", marked = true, selectFire = true, fireMode = "Safe" },
+})
 compareWithStock("started attack", {
     weapon = { fullType = "Base.Pistol", marked = true },
     character = { attackStarted = true },
@@ -440,6 +451,47 @@ compareWithStock("marked shove inside vehicle", {
     weapon = { fullType = "Base.Pistol", marked = true },
     character = { shove = true, vehicle = {} },
 })
+compareWithStock("marked shove with nonzero charge", {
+    weapon = { fullType = "Base.Pistol", marked = true },
+    character = { shove = true },
+    delta = 0.6,
+})
+compareWithStock("marked melee on foot with charge", {
+    weapon = { fullType = "Base.Pistol", marked = true, ranged = false },
+    delta = 0.6,
+})
+compareWithStock("marked melee in vehicle", {
+    weapon = { fullType = "Base.Pistol", marked = true, ranged = false },
+    character = { vehicle = {} },
+})
+for _, scenario in ipairs({
+    { label = "live ranged", weapon = { marked = true }, clears = 1, attacks = 1, delta = 0 },
+    { label = "started", weapon = { marked = true }, character = { attackStarted = true }, clears = 1, attacks = 0 },
+    { label = "unauthorized", weapon = { marked = true }, character = { authorized = false }, clears = 1, attacks = 0 },
+    { label = "shove nil charge", weapon = { marked = true }, character = { shove = true }, clears = 2, attacks = 1, delta = 0 },
+    { label = "shove charged in vehicle", weapon = { marked = true }, character = { shove = true, vehicle = {} },
+        charge = 0.6, clears = 2, attacks = 1, delta = 0.6 },
+    { label = "marked melee foot", weapon = { marked = true, ranged = false }, charge = 0.6,
+        clears = 2, attacks = 1, delta = 0.6 },
+    { label = "marked melee vehicle", weapon = { marked = true, ranged = false }, character = { vehicle = {} },
+        clears = 1, attacks = 0 },
+    { label = "unmarked melee foot", weapon = { ranged = false }, clears = 2, attacks = 1, delta = 0 },
+    { label = "unmarked melee vehicle", weapon = { ranged = false }, character = { vehicle = {} },
+        clears = 1, attacks = 0 },
+}) do
+    local character, weapon = makeFixture({ weapon = scenario.weapon, character = scenario.character })
+    local trace = invokeWithTrace(attackCallbacks[1], character, scenario.charge, weapon)
+    local clears, attacks = 0, 0
+    for _, entry in ipairs(trace) do
+        if entry[1] == "queue.clear" then clears = clears + 1 end
+        if entry[1] == "character.DoAttack" then
+            attacks = attacks + 1
+            expect(entry[2] == scenario.delta, scenario.label .. ": exact attack charge")
+        end
+    end
+    expect(clears == scenario.clears and attacks == scenario.attacks,
+        scenario.label .. ": explicit queue-clear and attack counts")
+end
 compareWithStock("unmarked melee on foot with charge", {
     weapon = { fullType = "Base.Pistol", ranged = false },
     delta = 0.6,

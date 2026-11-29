@@ -7,5 +7,6 @@
   "ContextMenu_ModelusNearbyLoot": "Nearby containers",
   "ContextMenu_ModelusChangeBandage": "Change bandage",
   "ContextMenu_ModelusEquippedActionItem": "%1 (%2)",
-  "ContextMenu_ModelusMakeImprovisedSuppressor": "Make improvised suppressor"
+  "ContextMenu_ModelusMakeImprovisedSuppressor": "Make improvised suppressor",
+  "ContextMenu_ModelusAutoCookRecipe": "Auto Cook: %1"
 }
