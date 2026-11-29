@@ -33,6 +33,12 @@ local function record(trace, ...)
     if not trace then return end
     trace[#trace + 1] = { ... }
 end
+local function loggedLine(lines, needle, after)
+    for index = after or 1, #lines do
+        if lines[index]:find(needle, 1, true) then return lines[index], index end
+    end
+    return nil
+end
 local function newItem(options)
     options = options or {}
     local item = {
@@ -819,6 +825,68 @@ expect(#autoFallbackCharacter.shots == 1 and #autoFallbackCharacter.gains == 0
     and autoFallbackCharacter.worldSounds[1].radius == 100,
     "forced marked Auto without a loop keeps the native one-shot fallback and raw radius")
 
+local warningStart = #diagnosticLines + 1
+local noisyFailure = string.rep("x", 1400) .. "\nsecond line"
+local gainFailureCharacter = newCharacter({ root = root, failSetVolume = noisyFailure })
+local gainFailureOk = pcall(dispatcher, gainFailureCharacter, 0, makeMarkedWeapon("Base.Pistol", 100, 30))
+expect(gainFailureOk and gainFailureCharacter.playedSoundCalls == 1
+    and #gainFailureCharacter.worldSounds == 1 and gainFailureCharacter.attacks == 1,
+    "a gain exception does not replay or interrupt the native shot progression")
+local gainWarning, gainWarningIndex = loggedLine(diagnosticLines, "operation=audio.set_gain", warningStart)
+expect(gainWarning ~= nil and gainWarning:find("[Modelus][Suppressor] [WARN]", 1, true)
+    and gainWarning:find("build=42.22.2 phase=shot", 1, true)
+    and gainWarning:find("result=exception", 1, true),
+    "gain errors use the normal warning sink with build, phase, operation and result")
+expect(#gainWarning <= 1024 and not gainWarning:find("[\r\n]"),
+    "shot diagnostics remain one line and at most 1024 bytes")
+expect(gainWarning:find(string.rep("x", 20), 1, true) ~= nil
+    and not gainWarning:find("stock restored", 1, true)
+    and not gainWarning:find("callback count", 1, true),
+    "bounded shot diagnostics retain useful error detail without claiming registry success")
+local nextGainFailure = newCharacter({ root = root, failSetVolume = "another failure" })
+dispatcher(nextGainFailure, 0, makeMarkedWeapon("Base.Pistol", 100, 30))
+local repeatedWarning, repeatedWarningIndex = loggedLine(diagnosticLines, "operation=audio.set_gain",
+    gainWarningIndex + 1)
+expect(repeatedWarning == nil and nextGainFailure.attacks == 1,
+    "shot warnings are rate-limited per operation without changing progression")
+
+local originalInstanceof = env.instanceof
+local badPlayer = newCharacter({ root = root })
+local unprintable = setmetatable({}, { __tostring = function() error("tostring must not escape") end })
+env.instanceof = function(value, className)
+    if value == badPlayer then error(unprintable, 0) end
+    return originalInstanceof(value, className)
+end
+local playerErrorStart = #diagnosticLines + 1
+originalCalls = 0
+dispatcher(badPlayer, 0, makeMarkedWeapon("Base.Pistol", 100, 30))
+env.instanceof = originalInstanceof
+local playerWarning = loggedLine(diagnosticLines, "operation=classify.player", playerErrorStart)
+expect(playerWarning ~= nil and playerWarning:find("result=exception", 1, true)
+    and playerWarning:find("error=<unprintable>", 1, true) and originalCalls == 1,
+    "an unprintable classification exception is reported and delegates to stock")
+
+local unreadableWeapon = makeMarkedWeapon("Base.Pistol", 100, 30)
+unreadableWeapon.parts[1].hasModData = function() error("marker read failed") end
+local markerErrorStart = #diagnosticLines + 1
+originalCalls = 0
+dispatcher(newCharacter({ root = root }), 0, unreadableWeapon)
+local markerWarning = loggedLine(diagnosticLines, "operation=classify.marker", markerErrorStart)
+expect(markerWarning ~= nil and markerWarning:find("result=unreadable", 1, true)
+    and markerWarning:find("error=n/a", 1, true) and originalCalls == 1,
+    "an unreadable marker is reported without inventing a hidden error and delegates to stock")
+
+local sinkCharacter = newCharacter({ root = root })
+local sinkWeapon = makeMarkedWeapon("Base.Pistol", 100, 30)
+sinkWeapon.getFullType = function() error("type read failed") end
+local oldSink = env.print
+env.print = function() error("diagnostic sink failure") end
+originalCalls = 0
+local sinkOk = pcall(dispatcher, sinkCharacter, 0, sinkWeapon)
+env.print = oldSink
+expect(sinkOk and originalCalls == 1 and #sinkCharacter.worldSounds == 0,
+    "a throwing diagnostics sink cannot alter fallback control flow")
+
 -- ------------------------------------------------------------- conversion ---
 
 local SuppressorAction = env.require("improvised-suppressor/ImprovisedSuppressorAction")
@@ -957,6 +1025,7 @@ menuHandler(0, menuContext, { menuChoke })
 expect(#menuContext.options == 1, "the option is offered for an eligible loose choke")
 expect(menuContext.options[1].name == "ContextMenu_ModelusMakeImprovisedSuppressor",
     "the option uses the modelus translation key")
+local staleMenuSelection = menuContext.options[1].onSelect
 
 local queuedBefore = #queuedActions
 menuContext.options[1].onSelect(menuContext.options[1].target, menuContext.options[1].param1)
@@ -1045,7 +1114,11 @@ local function newFailureEnv(options)
     end
     tracker.stockHook = stockHook
     if tracker.seedStockHook then tracker.hook[1] = stockHook end
-    local actionModule = { attackHook = stockHook, canShoot = function() return true end }
+    local actionModule = { attackHook = stockHook }
+    if options.missingCanShoot ~= true then
+        actionModule.canShoot = function() return true end
+    end
+    tracker.actionModule = actionModule
     local env = {}
     setmetatable(env, { __index = _G })
     env.instanceof = function(value, className)
@@ -1055,9 +1128,11 @@ local function newFailureEnv(options)
         end
         return false
     end
-    env.getCore = function() return { getGameAndBuildVersion = function() return "42.22.2" end } end
-    env.isClient = function() return false end
-    env.isServer = function() return false end
+    env.getCore = function()
+        return { getGameAndBuildVersion = function() return options.buildVersion or "42.22.2" end }
+    end
+    env.isClient = function() return options.isClient == true end
+    env.isServer = function() return options.isServer == true end
     env.getSpecificPlayer = function() return nil end
     env.getDebug = function() return false end
     env.print = function(line) tracker.logs[#tracker.logs + 1] = line end
@@ -1078,6 +1153,7 @@ local function newFailureEnv(options)
                 if outcome == "raise" or outcome == "raise_before" then
                     error("injected " .. label .. " failure")
                 end
+                if outcome == "silent" then return true end
                 tracker.hook[#tracker.hook + 1] = callback
                 if outcome == "raise_after" then error("injected " .. label .. " after mutation") end
                 return true
@@ -1089,8 +1165,15 @@ local function newFailureEnv(options)
                 if outcome == "raise" or outcome == "raise_before" then
                     error("injected " .. label .. " failure")
                 end
+                if outcome == "silent" then return true end
                 for index, value in ipairs(tracker.hook) do
-                    if value == callback then table.remove(tracker.hook, index); return true end
+                    if value == callback then
+                        table.remove(tracker.hook, index)
+                        if outcome == "raise_after" then
+                            error("injected " .. label .. " after mutation")
+                        end
+                        return true
+                    end
                 end
                 if outcome == "raise_after" then error("injected " .. label .. " after mutation") end
                 return false
@@ -1194,12 +1277,20 @@ local function operationCount(tracker, operation)
     return count
 end
 
+local function expectOperations(tracker, expected, label)
+    expect(#tracker.operations == #expected, label .. ": registry operation count")
+    for index, operation in ipairs(expected) do
+        expect(tracker.operations[index] == operation,
+            label .. ": operation " .. index .. " is " .. operation)
+    end
+end
+
 local function hasLog(tracker, phase, operation, result, detail)
     for _, line in ipairs(tracker.logs) do
         if line:find("phase=" .. phase, 1, true)
                 and line:find("operation=" .. operation, 1, true)
                 and line:find("result=" .. result, 1, true)
-                and (detail == nil or line:find("error=" .. detail, 1, true)) then
+                and (detail == nil or line:find(detail, 1, true)) then
             return true
         end
     end
@@ -1212,11 +1303,18 @@ do
     local stock, other = countStock(tracker)
     expect(stock == 0 and other == 1 and #tracker.prefill == 1 and #tracker.menu == 1,
         "clean startup replaces one stock callback and installs one handler per event")
+    expectOperations(tracker,
+        { "menu.add", "prefill.add", "attack.remove_stock", "attack.add_dispatcher" },
+        "clean install")
     local dispatcher = tracker.hook[1]
     local operationCountBeforeRepeat = #tracker.operations
     expect(tracker.feature.install() == true and #tracker.operations == operationCountBeforeRepeat,
         "a repeated clean install performs no duplicate registry operations")
     expect(tracker.feature.deactivate() == true, "clean deactivation completes")
+    expectOperations(tracker, {
+        "menu.add", "prefill.add", "attack.remove_stock", "attack.add_dispatcher",
+        "attack.remove_dispatcher", "attack.add_stock", "prefill.remove", "menu.remove",
+    }, "clean uninstall")
     stock, other = countStock(tracker)
     expect(stock == 1 and other == 0 and #tracker.prefill == 0 and #tracker.menu == 0,
         "clean deactivation restores one stock callback and removes both handlers")
@@ -1227,12 +1325,35 @@ do
         "a stale dispatcher delegates once to stock with intact arguments and return value")
 end
 
+for _, unsupported in ipairs({ { buildVersion = "42.22.1" }, { isClient = true }, { isServer = true } }) do
+    local tracker = newFailureEnv(unsupported)
+    expect(tracker.feature.installed ~= true and #tracker.operations == 0,
+        "unsupported build or network context performs no registry operation")
+end
+
+do
+    local tracker = newFailureEnv({ missingCanShoot = true })
+    local attackMutation = false
+    for _, operation in ipairs(tracker.operations) do
+        if operation:match("^attack%.") then attackMutation = true end
+    end
+    expect(tracker.feature.installed ~= true and not tracker.library.isIntegrationLatched()
+        and not attackMutation,
+        "a missing attack dependency is a preparation failure with no attack mutation")
+    expect(#tracker.menu == 0 and #tracker.prefill == 0,
+        "earlier stages are cleaned after attack preparation fails")
+    tracker.actionModule.canShoot = function() return true end
+    expect(tracker.feature.install() == true,
+        "a preparation-only failure may retry after its missing dependency is restored")
+end
+
 do
     local tracker = newFailureEnv({ menuAddPolicy = function() return "raise_after" end })
     expect(tracker.feature.installed ~= true, "a menu Add exception leaves local activation disabled")
     expect(#tracker.menu == 0 and operationCount(tracker, "menu.add") == 1
         and operationCount(tracker, "menu.remove") == 1,
         "a throwing menu Add is followed by one Remove of the exact callback")
+    expectOperations(tracker, { "menu.add", "menu.remove" }, "menu Add rollback")
     expect(operationCount(tracker, "prefill.add") == 0 and operationCount(tracker, "attack.remove_stock") == 0,
         "menu failure does not mutate prefill or attack registries")
     local operations = #tracker.operations
@@ -1251,6 +1372,8 @@ do
         and operationCount(tracker, "menu.remove") == 1
         and operationCount(tracker, "attack.remove_stock") == 0,
         "prefill rollback removes the callback once and never touches the attack registry")
+    expectOperations(tracker, { "menu.add", "prefill.add", "prefill.remove", "menu.remove" },
+        "prefill Add rollback")
     expect(hasLog(tracker, "install", "prefill.add", "registry_unknown"),
         "prefill Add exception is logged")
     local operations = #tracker.operations
@@ -1259,9 +1382,10 @@ do
 end
 
 do
+    local failed = false
     local tracker = newFailureEnv({
-        hookRemovePolicy = function(callback)
-            if callback == tracker.stockHook then return "raise_before" end
+        hookRemovePolicy = function()
+            if not failed then failed = true; return "raise_before" end
             return "ok"
         end,
     })
@@ -1272,30 +1396,41 @@ do
         "stock Remove failure before mutation is not followed by an Add or dispatcher install")
     expect(operationCount(tracker, "prefill.remove") == 1 and operationCount(tracker, "menu.remove") == 1,
         "earlier successful stages are cleaned up in reverse order")
+    expectOperations(tracker,
+        { "menu.add", "prefill.add", "attack.remove_stock", "prefill.remove", "menu.remove" },
+        "stock Remove failure")
     expect(hasLog(tracker, "install", "attack.remove_stock", "registry_unknown"),
         "stock Remove exception is recorded")
 end
 
 do
-    local tracker
-    tracker = newFailureEnv({
-        hookRemovePolicy = function(callback)
-            if callback == tracker.stockHook then return "raise_after" end
+    local failed = false
+    local tracker = newFailureEnv({
+        hookRemovePolicy = function()
+            if not failed then failed = true; return "raise_after" end
             return "ok"
         end,
     })
     local stock, other = countStock(tracker)
     expect(tracker.feature.installed ~= true and stock == 0 and other == 0,
-        "stock Remove throwing after mutation is reported without fabricating restoration")
+        "stock Remove throwing after mutation is reported without fabricating restoration"
+            .. " (active=" .. tostring(tracker.feature.installed)
+            .. ", stock=" .. stock .. ", other=" .. other
+            .. ", ops=" .. table.concat(tracker.operations, ",") .. ")")
     expect(operationCount(tracker, "attack.add_stock") == 0
         and hasLog(tracker, "install", "attack.remove_stock", "registry_unknown"),
         "no stock callback is blindly re-added after an ambiguous Remove")
+    expectOperations(tracker,
+        { "menu.add", "prefill.add", "attack.remove_stock", "prefill.remove", "menu.remove" },
+        "stock Remove after mutation")
 end
 
 for _, failureMode in ipairs({ "raise_before", "raise_after" }) do
+    local addCount = 0
     local tracker = newFailureEnv({
-        hookAddPolicy = function(callback)
-            if callback ~= tracker.stockHook then return failureMode end
+        hookAddPolicy = function()
+            addCount = addCount + 1
+            if addCount == 1 then return failureMode end
             return "ok"
         end,
     })
@@ -1308,17 +1443,24 @@ for _, failureMode in ipairs({ "raise_before", "raise_after" }) do
     expect(operationCount(tracker, "attack.add_dispatcher") == 1
         and hasLog(tracker, "install", "attack.add_dispatcher", "registry_unknown"),
         "dispatcher Add " .. failureMode .. " is logged without retry")
+    expectOperations(tracker, {
+        "menu.add", "prefill.add", "attack.remove_stock", "attack.add_dispatcher",
+        "attack.remove_dispatcher", "attack.add_stock", "prefill.remove", "menu.remove",
+    }, "dispatcher Add " .. failureMode .. " rollback")
 end
 
 do
-    local tracker
-    tracker = newFailureEnv({
-        hookAddPolicy = function(callback)
-            if callback ~= tracker.stockHook then return "raise_after" end
+    local removeCount = 0
+    local addCount = 0
+    local tracker = newFailureEnv({
+        hookAddPolicy = function()
+            addCount = addCount + 1
+            if addCount == 1 then return "raise_after" end
             return "ok"
         end,
-        hookRemovePolicy = function(callback)
-            if callback ~= tracker.stockHook then return "raise_before" end
+        hookRemovePolicy = function()
+            removeCount = removeCount + 1
+            if removeCount == 2 then return "raise_before" end
             return "ok"
         end,
     })
@@ -1328,6 +1470,10 @@ do
     expect(operationCount(tracker, "attack.add_stock") == 0
         and hasLog(tracker, "rollback", "attack.remove_dispatcher", "registry_unknown"),
         "failed dispatcher cleanup is logged and suppresses stock restoration")
+    expectOperations(tracker, {
+        "menu.add", "prefill.add", "attack.remove_stock", "attack.add_dispatcher",
+        "attack.remove_dispatcher", "prefill.remove", "menu.remove",
+    }, "dispatcher cleanup failure")
     local stale = tracker.hook[1]
     expect(stale(nil, 0.8, nil) == "fixture-stock-return" and tracker.stockCalls == 1,
         "a dispatcher left in the hook after rollback is inactive and delegates to stock")
@@ -1337,11 +1483,13 @@ do
 end
 
 do
-    local tracker
-    tracker = newFailureEnv({
-        hookAddPolicy = function(callback)
-            if callback ~= tracker.stockHook then return "raise_after" end
-            return "raise_before"
+    local addCount = 0
+    local tracker = newFailureEnv({
+        hookAddPolicy = function()
+            addCount = addCount + 1
+            if addCount == 1 then return "raise_after" end
+            if addCount == 2 then return "raise_before" end
+            return "ok"
         end,
     })
     local stock, other = countStock(tracker)
@@ -1350,6 +1498,10 @@ do
     expect(operationCount(tracker, "attack.add_stock") == 1
         and hasLog(tracker, "rollback", "attack.add_stock", "registry_unknown"),
         "stock restoration failure has its own rollback record")
+    expectOperations(tracker, {
+        "menu.add", "prefill.add", "attack.remove_stock", "attack.add_dispatcher",
+        "attack.remove_dispatcher", "attack.add_stock", "prefill.remove", "menu.remove",
+    }, "stock restoration failure")
     local operations = #tracker.operations
     expect(tracker.feature.install() == false and #tracker.operations == operations,
         "stock restoration failure prevents another registry sequence")
@@ -1367,26 +1519,37 @@ do
     expect(operationCount(tracker, "attack.add_stock") == 0
         and hasLog(tracker, "uninstall", "attack.remove_dispatcher", "registry_unknown"),
         "a throwing dispatcher Remove suppresses stock Add and is logged")
+    expectOperations(tracker, {
+        "menu.add", "prefill.add", "attack.remove_stock", "attack.add_dispatcher",
+        "attack.remove_dispatcher", "prefill.remove", "menu.remove",
+    }, "attack uninstall failure")
     local stock, other = countStock(tracker)
-    expect(stock == 1 and other == 0,
-        "a Remove that throws after mutation records the observed registry result without retry")
+    expect(stock == 0 and other == 0,
+        "a Remove that throws after mutation records the observed empty registry without retry")
     local operations = #tracker.operations
     tracker.feature.deactivate()
     expect(#tracker.operations == operations, "failed attack uninstall is not retried")
 end
 
 do
-    local tracker = newFailureEnv({})
-    tracker.hookAddPolicy = function(callback)
-        if callback == tracker.stockHook then return "raise_before" end
-        return "ok"
-    end
+    local addCount = 0
+    local tracker = newFailureEnv({
+        hookAddPolicy = function()
+            addCount = addCount + 1
+            if addCount == 2 then return "raise_before" end
+            return "ok"
+        end,
+    })
     expect(tracker.feature.deactivate() == false,
         "a failed stock Add makes the clean uninstall return failure")
     expect(operationCount(tracker, "attack.remove_dispatcher") == 1
         and operationCount(tracker, "attack.add_stock") == 1
         and hasLog(tracker, "uninstall", "attack.add_stock", "registry_unknown"),
         "stock Add failure during uninstall is logged exactly once")
+    expectOperations(tracker, {
+        "menu.add", "prefill.add", "attack.remove_stock", "attack.add_dispatcher",
+        "attack.remove_dispatcher", "attack.add_stock", "prefill.remove", "menu.remove",
+    }, "stock Add uninstall failure")
 end
 
 do
@@ -1397,6 +1560,10 @@ do
         "prefill cleanup failure disables menu and shot behavior")
     expect(#tracker.prefill == 1 and #tracker.menu == 0,
         "a failed prefill Remove may leave only its inert callback registered")
+    expectOperations(tracker, {
+        "menu.add", "prefill.add", "attack.remove_stock", "attack.add_dispatcher",
+        "attack.remove_dispatcher", "attack.add_stock", "prefill.remove", "menu.remove",
+    }, "prefill Remove failure")
     expect(hasLog(tracker, "uninstall", "prefill.remove", "registry_unknown"),
         "prefill Remove exception is recorded")
     local operations = #tracker.operations
@@ -1412,6 +1579,44 @@ do
         "menu cleanup failure disables local feature activation")
     expect(#tracker.menu == 0 and hasLog(tracker, "uninstall", "menu.remove", "registry_unknown"),
         "menu Remove after mutation is logged without asserting registry membership")
+    expectOperations(tracker, {
+        "menu.add", "prefill.add", "attack.remove_stock", "attack.add_dispatcher",
+        "attack.remove_dispatcher", "attack.add_stock", "prefill.remove", "menu.remove",
+    }, "menu Remove failure")
 end
+
+do
+    local tracker = newFailureEnv({
+        hookRemovePolicy = function() return "silent" end,
+    })
+    local stock, other = countStock(tracker)
+    expect(tracker.feature.installed == true and stock == 1 and other == 1,
+        "a silently ignored Remove demonstrates that normal returns cannot prove registry membership")
+    expectOperations(tracker,
+        { "menu.add", "prefill.add", "attack.remove_stock", "attack.add_dispatcher" },
+        "silent registry no-op")
+    expect(not hasLog(tracker, "install", "attack.remove_stock", "registry_unknown")
+        and not hasLog(tracker, "install", "attack.resolve", "missing_dependency"),
+        "an unobservable silent no-op creates no fabricated diagnostic")
+end
+
+local prefillCountBeforeDeactivate = #prefillHandlers
+expect(feature.deactivate() == true and not feature.installed,
+    "the primary feature deactivates cleanly after runtime coverage")
+local queuedBeforeStaleSelection = #queuedActions
+staleMenuSelection(menuChoke, 0)
+menuContext.options = {}
+menuHandler(0, menuContext, { menuChoke })
+expect(#queuedActions == queuedBeforeStaleSelection and #menuContext.options == 0,
+    "stale menu and selection closures remain inert after deactivation")
+looseMarked.maxRange = nil
+looseMarked.spreadModifier = nil
+prefillHandler(0, {}, {})
+expect(looseMarked.maxRange == nil and looseMarked.spreadModifier == nil
+    and prefillCountBeforeDeactivate == 1,
+    "a stale prefill callback cannot rehydrate after deactivation")
+originalCalls = 0
+expect(dispatcher(shotCharacter, 0, shotWeapon) == originalReturn and originalCalls == 1,
+    "a stale attack dispatcher delegates to the original after deactivation")
 
 return assertions

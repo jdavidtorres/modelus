@@ -15,7 +15,6 @@ local state = {
     attackInstalled = false,
     attackDispatcher = nil,
     attackOriginal = nil,
-    attackActionModule = nil,
     integrationLatched = false,
     shotWarnings = {},
 }
@@ -286,8 +285,7 @@ end
 local function resolveEventFunction(eventName, methodName, operation, phase)
     local eventOk, event = pcall(function() return Events[eventName] end)
     if not eventOk or not event then
-        logIntegrationFailure(phase, operation, eventOk and "missing_dependency" or "missing_dependency",
-            eventOk and nil or event)
+        logIntegrationFailure(phase, operation, "missing_dependency", eventOk and nil or event)
         return nil
     end
     local methodOk, method = pcall(function() return event[methodName] end)
@@ -319,7 +317,7 @@ function FirearmSuppressorB42.addMenuHandler(handler)
     local event, add = resolveEventFunction("OnFillInventoryObjectContextMenu", "Add", "menu.add", "install")
     if not event then return false end
     local _, remove = resolveEventFunction("OnFillInventoryObjectContextMenu", "Remove",
-        "menu.remove", "rollback")
+        "menu.remove", "install")
     if not remove then return false end
     local added, err = pcall(function() add(handler) end)
     if not added then
@@ -360,7 +358,7 @@ function FirearmSuppressorB42.installPrefillRehydration(policy)
         "prefill.add", "install")
     if not event then return false end
     local _, remove = resolveEventFunction("OnPreFillInventoryObjectContextMenu", "Remove",
-        "prefill.remove", "rollback")
+        "prefill.remove", "install")
     if not remove then return false end
     local handler
     handler = function(playerNum, context, items)
@@ -531,6 +529,7 @@ function FirearmSuppressorB42.restoreStockAttackHook(phase)
     if not original or not hookApi then return false end
     local addOk, add = pcall(function() return hookApi.Add end)
     if not addOk or type(add) ~= "function" then
+        latchIntegration()
         logIntegrationFailure(phase or "rollback", "attack.add_stock", "missing_dependency",
             addOk and nil or add)
         return false
@@ -592,11 +591,13 @@ function FirearmSuppressorB42.installAttackDispatcher(policy)
                 local radius = automatic and vanillaRadius
                     or scaleWorldRadius(vanillaRadius, policy.WORLD_RADIUS_MULTIPLIER)
                 if not automatic then
-                    local debugMessage = "shot vanillaRadius=" .. tostring(vanillaRadius)
-                        .. " radius=" .. tostring(radius)
-                        .. " gainApplied=" .. tostring(gainApplied)
-                        .. " requestedGain=" .. tostring(policy.SHOT_GAIN)
-                    pcall(Diagnostics.debug, "Suppressor", debugMessage)
+                    pcall(function()
+                        local debugMessage = "shot vanillaRadius=" .. tostring(vanillaRadius)
+                            .. " radius=" .. tostring(radius)
+                            .. " gainApplied=" .. tostring(gainApplied)
+                            .. " requestedGain=" .. tostring(policy.SHOT_GAIN)
+                        Diagnostics.debug("Suppressor", debugMessage)
+                    end)
                 end
                 character:addWorldSoundUnlessInvisible(radius, weapon:getSoundVolume(), true)
                 character:DoAttack(0)
@@ -615,7 +616,6 @@ function FirearmSuppressorB42.installAttackDispatcher(policy)
     end
 
     state.attackOriginal = original
-    state.attackActionModule = actionModule
     state.attackHookApi = hookApi
     local removed, err = pcall(function() remove(original) end)
     if not removed then
@@ -634,7 +634,6 @@ function FirearmSuppressorB42.installAttackDispatcher(policy)
         end
         FirearmSuppressorB42.restoreStockAttackHook("rollback")
         state.attackOriginal = nil
-        state.attackActionModule = nil
         state.attackHookApi = nil
         return false
     end
@@ -664,7 +663,6 @@ function FirearmSuppressorB42.uninstallAttackDispatcher()
     if not FirearmSuppressorB42.restoreStockAttackHook("uninstall") then return false end
     state.attackDispatcher = nil
     state.attackOriginal = nil
-    state.attackActionModule = nil
     state.attackHookApi = nil
     return true
 end
