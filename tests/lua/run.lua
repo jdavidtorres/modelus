@@ -70,6 +70,10 @@ local coreConsumers = {
     ["server/ammo-loot-drop/AmmoLootDrop.lua"] = true,
     ["server/ammo-loot-drop-box/AmmoLootDropBox.lua"] = true,
     ["server/ammo-loot-drop-carton/AmmoLootDropCarton.lua"] = true,
+    ["client/modelus-core/FirearmSuppressorB42.lua"] = true,
+    ["shared/improvised-suppressor/SuppressorPolicy.lua"] = true,
+    ["client/improvised-suppressor/ImprovisedSuppressor.lua"] = true,
+    ["client/improvised-suppressor/ImprovisedSuppressorAction.lua"] = true,
 }
 setfenv = function(chunk, environment)
     local info = debug.getinfo(chunk, "S")
@@ -214,7 +218,13 @@ local syntaxFiles = {
     "tests/lua/nearby_loot_drag_test.lua",
     "tests/lua/nearby_loot_runtime_test.lua",
     "tests/lua/nearby_loot_ui_test.lua",
-    "tests/lua/nearby_loot_vanilla_test.lua"
+    "tests/lua/nearby_loot_vanilla_test.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/FirearmSuppressorB42.lua",
+    "mods/modelus/common/media/lua/shared/improvised-suppressor/SuppressorPolicy.lua",
+    "mods/modelus/common/media/lua/client/improvised-suppressor/ImprovisedSuppressor.lua",
+    "mods/modelus/common/media/lua/client/improvised-suppressor/ImprovisedSuppressorAction.lua",
+    "tests/lua/improvised_suppressor_runtime_test.lua",
+    "tests/lua/improvised_suppressor_vanilla_test.lua"
 }
 
 local failures = 0
@@ -284,7 +294,9 @@ local suites = {
     "tests/lua/nearby_loot_runtime_test.lua",
     "tests/lua/nearby_loot_ui_test.lua",
     "tests/lua/nearby_loot_vanilla_test.lua",
-    "tests/lua/clothing_comfort_runtime_test.lua"
+    "tests/lua/clothing_comfort_runtime_test.lua",
+    "tests/lua/improvised_suppressor_runtime_test.lua",
+    "tests/lua/improvised_suppressor_vanilla_test.lua"
 }
 for _, path in ipairs(suites) do
     local chunk, loadError = loadfile(root .. "/" .. path)

@@ -6,5 +6,6 @@
   "ContextMenu_ModelusAutoLootAllowContainer": "Allow Auto Loot from this container",
   "ContextMenu_ModelusNearbyLoot": "Nearby containers",
   "ContextMenu_ModelusChangeBandage": "Change bandage",
-  "ContextMenu_ModelusEquippedActionItem": "%1 (%2)"
+  "ContextMenu_ModelusEquippedActionItem": "%1 (%2)",
+  "ContextMenu_ModelusMakeImprovisedSuppressor": "Make improvised suppressor"
 }

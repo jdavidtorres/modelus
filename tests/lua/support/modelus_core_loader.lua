@@ -18,6 +18,10 @@ local paths = {
     ["modelus-core/Lists"] = "mods/modelus/common/media/lua/shared/modelus-core/Lists.lua",
     ["modelus-core/ItemSelection"] = "mods/modelus/common/media/lua/shared/modelus-core/ItemSelection.lua",
     ["modelus-core/Inventory"] = "mods/modelus/common/media/lua/shared/modelus-core/Inventory.lua",
+    ["modelus-core/FirearmSuppressorB42"] = "mods/modelus/common/media/lua/client/modelus-core/FirearmSuppressorB42.lua",
+    ["improvised-suppressor/SuppressorPolicy"] = "mods/modelus/common/media/lua/shared/improvised-suppressor/SuppressorPolicy.lua",
+    ["improvised-suppressor/ImprovisedSuppressor"] = "mods/modelus/common/media/lua/client/improvised-suppressor/ImprovisedSuppressor.lua",
+    ["improvised-suppressor/ImprovisedSuppressorAction"] = "mods/modelus/common/media/lua/client/improvised-suppressor/ImprovisedSuppressorAction.lua",
 }
 
 function Loader.install(environment, fallbackRequire)
