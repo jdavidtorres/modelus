@@ -87,27 +87,103 @@ local productionFiles = {
     "mods/modelus/common/media/lua/client/auto-loot/AutoLoot.lua",
     "mods/modelus/common/media/lua/client/auto-loot/AutoLootSources.lua",
     "mods/modelus/common/media/lua/client/auto-loot/AutoLootDiagnostics.lua",
+    "mods/modelus/common/media/lua/client/auto-cook/AutoCook.lua",
+    "mods/modelus/common/media/lua/client/improvised-suppressor/ImprovisedSuppressor.lua",
+    "mods/modelus/common/media/lua/client/improvised-suppressor/ImprovisedSuppressorAction.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/EvolvedRecipePreparation.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/FirearmSuppressorB42.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/WeaponMaintenance.lua",
+    "mods/modelus/common/media/lua/shared/improvised-suppressor/SuppressorPolicy.lua",
 }
-local coreFiles = {
-    "mods/modelus/common/media/lua/client/modelus-core/ContainerDefinitionTuning.lua",
-    "mods/modelus/common/media/lua/client/modelus-core/EquippedHotbarActions.lua",
-    "mods/modelus/common/media/lua/client/modelus-core/EquippedWorldItemActions.lua",
-    "mods/modelus/common/media/lua/client/modelus-core/VehicleRadial.lua",
-    "mods/modelus/common/media/lua/client/modelus-core/InventoryTransfers.lua",
-    "mods/modelus/common/media/lua/client/modelus-core/TimedActionQueue.lua",
-    "mods/modelus/common/media/lua/client/modelus-core/FirearmActionSafety.lua",
-    "mods/modelus/common/media/lua/client/modelus-core/InventoryCategories.lua",
-    "mods/modelus/common/media/lua/client/modelus-core/LootContainers.lua",
-    "mods/modelus/common/media/lua/client/modelus-core/CarryThreshold.lua",
-    "mods/modelus/common/media/lua/client/modelus-core/CarriedContainerReconciler.lua",
-    "mods/modelus/common/media/lua/shared/modelus-core/Tables.lua",
-    "mods/modelus/common/media/lua/shared/modelus-core/Diagnostics.lua",
-    "mods/modelus/common/media/lua/shared/modelus-core/Varargs.lua",
-    "mods/modelus/common/media/lua/shared/modelus-core/Numbers.lua",
-    "mods/modelus/common/media/lua/shared/modelus-core/Lists.lua",
-    "mods/modelus/common/media/lua/shared/modelus-core/ItemSelection.lua",
-    "mods/modelus/common/media/lua/shared/modelus-core/Inventory.lua",
+local root = "mods/modelus/common/media/lua"
+local function scanProductionFiles()
+    local command
+    if package.config:sub(1, 1) == "\\" then
+        -- On native Windows, run from the repository root: lua tests/lua/run.lua
+        command = [[powershell.exe -NoLogo -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding; $root = Get-Item -LiteralPath 'mods/modelus/common/media/lua' -Force; if (-not $root.PSIsContainer -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid production root' }; $base = $root.FullName.TrimEnd([char]92, [char]47); function Walk($directory) { Get-ChildItem -LiteralPath $directory -Force | ForEach-Object { $entry = $_; if (-not ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { if ($entry.PSIsContainer) { Walk $entry.FullName } elseif ($entry.Name.EndsWith('.lua', [StringComparison]::Ordinal)) { $suffix = $entry.FullName.Substring($base.Length + 1).Replace([char]92, [char]47); [Console]::Write('mods/modelus/common/media/lua/' + $suffix + [char]0) } } } }; Walk $base; [Console]::Write('__MODELUS_LUA_SCAN_OK__' + [char]0)"]]
+    else
+        command = "[ -d 'mods/modelus/common/media/lua' ] && [ ! -L 'mods/modelus/common/media/lua' ] && find 'mods/modelus/common/media/lua' -type f -name '*.lua' -print0 && printf '%s\\000' '__MODELUS_LUA_SCAN_OK__'"
+    end
+    local ok, pipe = pcall(function() return io.popen(command, "r") end)
+    assert(ok and pipe, "production scan failed: environment cannot execute filesystem traversal")
+    local readOk, output = pcall(function() return pipe:read("*a") end)
+    pcall(function() pipe:close() end)
+    local marker = "__MODELUS_LUA_SCAN_OK__"
+    assert(readOk and output and output:sub(-#marker - 1) == marker .. "\0",
+        "production scan failed: environment cannot execute filesystem traversal or success marker is missing")
+    local files, pos, count = {}, 1, 0
+    while pos <= #output do
+        local last = output:find("\0", pos, true)
+        assert(last, "production scan failed: malformed output")
+        local path = output:sub(pos, last - 1)
+        pos = last + 1
+        if path == marker and pos == #output + 1 then break end
+        assert(path:sub(1, #root + 1) == root .. "/" and path:sub(-4) == ".lua"
+            and not files[path], "production scan failed: invalid or duplicate path: " .. path)
+        files[path], count = true, count + 1
+    end
+    assert(count > 0, "production scan failed: no production Lua files discovered")
+    return files, count
+end
+
+local function isCorePath(path)
+    return path:match("^client/modelus%-core/") or path:match("^shared/modelus%-core/")
+        or path:match("^server/modelus%-core/")
+end
+
+-- Exact native integration sites, retained behind their feature-triggered installers.
+local eventIntegrationExceptions = {
+    ["client/modelus-core/ContainerDefinitionTuning.lua"] = {
+        "Events.OnInitWorld.Add(onInitWorld)", "Events.OnGameStart.Add(onGameStart)",
+    }, -- World-init and game-start tuning.
+    ["client/modelus-core/CarriedContainerReconciler.lua"] = {
+        "Events.OnGameStart.Add(onGameStart)", "Events.OnPlayerUpdate.Add(onPlayerUpdate)",
+    }, -- Game-start and player-update reconciliation.
+    ["client/modelus-core/CarryThreshold.lua"] = {
+        "local ok, event = pcall(function() return Events.OnTick end)",
+        "ok = pcall(function() event.Add(onTick) end)",
+    }, -- OnTick lookup and indirect registration.
+    ["client/modelus-core/WeaponMaintenance.lua"] = {
+        "if Events == nil or Events.OnHitZombie == nil",
+        'or type(Events.OnHitZombie.Add) ~= "function" then',
+        'error("Events.OnHitZombie.Add unavailable")',
+        "Events.OnHitZombie.Add(callback)",
+    }, -- Guarded OnHitZombie installation.
+    ["client/modelus-core/FirearmSuppressorB42.lua"] = {
+        "local function resolveEventFunction(eventName, methodName, operation, phase)",
+        "local eventOk, event = pcall(function() return Events[eventName] end)",
+        "local function removeEventHandler(eventName, handler, phase, operation)",
+        'local event, remove = resolveEventFunction(eventName, "Remove", operation, phase)',
+        'local event, add = resolveEventFunction("OnFillInventoryObjectContextMenu", "Add", "menu.add", "install")',
+        'local _, remove = resolveEventFunction("OnFillInventoryObjectContextMenu", "Remove",',
+        'local removed = removeEventHandler("OnFillInventoryObjectContextMenu", handler, phase or "uninstall",',
+        'local event, add = resolveEventFunction("OnPreFillInventoryObjectContextMenu", "Add",',
+        'local _, remove = resolveEventFunction("OnPreFillInventoryObjectContextMenu", "Remove",',
+        'local removed = removeEventHandler("OnPreFillInventoryObjectContextMenu", handler,',
+    }, -- B42 menu event lookup, registration and rollback helpers.
 }
+local coreDependencyExceptions = {
+    -- Native recipe adapter prerequisites.
+    ["client/modelus-core/EvolvedRecipePreparation.lua"] = {
+        "ISUI/ISInventoryPaneContextMenu", "TimedActions/ISTimedActionQueue",
+        "TimedActions/ISInventoryTransferAction", "TimedActions/ISAddItemInRecipe",
+    },
+    -- Pure policy supplies the suppressor adapter's conversion markers.
+    ["client/modelus-core/FirearmSuppressorB42.lua"] = { "improvised-suppressor/SuppressorPolicy" },
+}
+
+local function checkExactSites(path, actual, exceptions, label)
+    local remaining = {}
+    for _, text in ipairs(exceptions[path] or {}) do remaining[text] = (remaining[text] or 0) + 1 end
+    for _, text in ipairs(actual) do
+        expect((remaining[text] or 0) > 0, label .. " unexpected in " .. path .. ": " .. text)
+        remaining[text] = remaining[text] - 1
+    end
+    for text, count in pairs(remaining) do
+        expect(count == 0, label .. " missing in " .. path .. ": " .. text)
+    end
+    exceptions[path] = nil
+end
 local runnerFile = assert(io.open("tests/lua/run.lua", "r"))
 local runner = runnerFile:read("*a")
 runnerFile:close()
@@ -136,6 +212,18 @@ local sources = {}
 for _, path in ipairs(productionFiles) do
     expect(not sources[path], "production manifest has no duplicate path: " .. path)
     sources[path] = true
+end
+local diskFiles, diskCount = scanProductionFiles()
+local unlisted, missing = {}, {}
+for path in pairs(diskFiles) do if not sources[path] then unlisted[#unlisted + 1] = path end end
+for path in pairs(sources) do if not diskFiles[path] then missing[#missing + 1] = path end end
+table.sort(unlisted)
+table.sort(missing)
+expect(#unlisted == 0 and #missing == 0,
+    "production manifest differs from disk; unlisted on disk: " .. table.concat(unlisted, ", ")
+        .. "; listed but not on disk: " .. table.concat(missing, ", "))
+print("production Lua inventory: " .. diskCount .. " files")
+for _, path in ipairs(productionFiles) do
     local file = assert(io.open(path, "r"), "active production path exists: " .. path)
     local source = file:read("*a")
     file:close()
@@ -159,26 +247,31 @@ for _, path in ipairs(productionFiles) do
         expect(countOccurrences(coreMapBlock, "[\"" .. relativePath .. "\"]") == 1,
             "core-consuming fixture path is routed through real loader exactly once: " .. relativePath)
     end
-    if path:find("/shared/modelus-core/", 1, true) then
-        expect(not source:find("Events", 1, true), "core module does not register events: " .. path)
+    local relativePath = path:sub(#root + 2)
+    if isCorePath(relativePath) then
+        local sites = {}
+        for line in source:gmatch("[^\n]+") do
+            if line:find("Events", 1, true)
+                or (relativePath == "client/modelus-core/FirearmSuppressorB42.lua"
+                    and (line:find("resolveEventFunction", 1, true) or line:find("removeEventHandler", 1, true)))
+                or (relativePath == "client/modelus-core/CarryThreshold.lua" and line:find("event.Add(", 1, true)) then
+                sites[#sites + 1] = line:match("^%s*(.-)%s*$")
+            end
+        end
+        checkExactSites(relativePath, sites, eventIntegrationExceptions, "core event integration")
+        local dependencies = {}
+        for dependency in source:gmatch("require%s*[\"']([^\"']+)[\"']") do
+            if dependency:sub(1, 13) ~= "modelus-core/" then
+                dependencies[#dependencies + 1] = dependency
+            end
+        end
+        checkExactSites(relativePath, dependencies, coreDependencyExceptions, "core dependency")
     end
 end
-expect(#productionFiles == 73, "manifest accounts for all 73 active Lua production files")
+for path in pairs(eventIntegrationExceptions) do expect(false, "core event integration unused exception: " .. path) end
+for path in pairs(coreDependencyExceptions) do error("core dependency unused exception: " .. path) end
 expect(countOccurrences(coreMapBlock, '["shared/modelus-core/Inventory.lua"]') == 1,
     "shared Inventory fixture uses the core loader exactly once")
-for _, path in ipairs({
-    "mods/modelus/common/media/lua/client/modelus-core/VehicleRadial.lua",
-    "mods/modelus/common/media/lua/client/modelus-core/InventoryTransfers.lua",
-    "mods/modelus/common/media/lua/client/modelus-core/TimedActionQueue.lua",
-    "mods/modelus/common/media/lua/client/modelus-core/FirearmActionSafety.lua",
-    "mods/modelus/common/media/lua/client/modelus-core/InventoryCategories.lua",
-    "mods/modelus/common/media/lua/client/modelus-core/LootContainers.lua",
-}) do
-    local file = assert(io.open(path, "r"))
-    local source = file:read("*a")
-    file:close()
-    expect(not source:find("Events", 1, true), "new client core module does not register events: " .. path)
-end
 
 local featureFile = assert(io.open("mods/modelus/common/media/lua/client/hiking-backpack-reduction/HikingBackpackReduction.lua", "r"))
 local featureSource = featureFile:read("*a")
@@ -233,13 +326,4 @@ for _, path in ipairs(migratedPackFiles) do
         "tagged varargs implementation is centralized: " .. path)
 end
 
-for _, path in ipairs(coreFiles) do
-    local file = assert(io.open(path, "r"))
-    local source = file:read("*a")
-    file:close()
-    for dependency in source:gmatch("require%s*[\"']([^\"']+)[\"']") do
-        expect(dependency:sub(1, 13) == "modelus-core/",
-            "core dependency stays within modelus-core: " .. path .. " -> " .. dependency)
-    end
-end
 return assertions
