@@ -121,15 +121,130 @@ local trackedWeapon = nil
 local localUpdates = 0
 local retryAt = 0
 local RETRY_UPDATES = 60
+local nativeEnqueueFailed = false
+local lastWarningReason = nil
+
+local function describe(value)
+    local ok, result = pcall(tostring, value)
+    return ok and result or "<unprintable>"
+end
+
+local function report(level, message)
+    pcall(CoreDiagnostics.log, "AutoReload", level, message)
+end
+
+local function canSafelyStartFirearmAction(player, weapon)
+    local ok, unsafe = pcall(function()
+        local slot = assert(ItemBodyLocation.AMMO_STRAP, "ammo strap location unavailable")
+        local strap = player:getWornItem(slot)
+        local magazine = weapon:getMagazineType()
+        if strap ~= nil or magazine ~= nil then return false end
+        local tags = {
+            assert(ItemTag.RELOAD_FAST_SHELLS, "shell tag unavailable"),
+            assert(ItemTag.RELOAD_FAST_BULLETS, "bullet tag unavailable"),
+            assert(ItemTag.RELOAD_FAST_MAGAZINES, "magazine tag unavailable")
+        }
+        local present = false
+        for _, tag in ipairs(tags) do
+            local value = player:hasEquippedTag(tag)
+            assert(type(value) == "boolean", "equipped tag read unavailable")
+            present = present or value
+        end
+        local worn = player:hasWornTag(tags[3])
+        assert(type(worn) == "boolean", "worn tag read unavailable")
+        return present or worn
+    end)
+    if not ok then return false, "reload-preflight-unavailable", describe(unsafe) end
+    if unsafe then return false, "unsafe-native-reload" end
+    return true
+end
+
+local function preflight(player, weapon, kind)
+    local safe, reason, detail = canSafelyStartFirearmAction(player, weapon)
+    if safe then lastWarningReason = nil; return true end
+    retryAt = localUpdates + RETRY_UPDATES
+    if reason ~= lastWarningReason then
+        local suffix = detail or "ammo-strap=missing magazine-type=none reload-fast-tag=present"
+        report("WARN", "reason=" .. reason .. " action=" .. kind .. " " .. suffix)
+        lastWarningReason = reason
+    end
+    return false
+end
+
+local function recoverFailedEnqueue(action, kind)
+    local character = action.character
+    local engineOK, engineError = pcall(function()
+        local actions = character:getCharacterActions()
+        local size = actions:size()
+        local found = false
+        for i = 0, size - 1 do
+            if actions:get(i) == action.action and action.action ~= nil then found = true end
+        end
+        if not found then return end
+        if size ~= 1 then error("failed action shares engine queue") end
+        local original = rawget(action, "stop")
+        rawset(action, "stop", function() end)
+        local ok, err = pcall(character.StopAllActionQueue, character)
+        rawset(action, "stop", original)
+        if not ok then error(err) end
+        character:clearVariable("isLoading")
+        character:clearVariable("WeaponReloadType")
+        if kind == "reload" then
+            action.gun:setJobDelta(0)
+        else
+            character:clearVariable("isRacking")
+            character:clearVariable("isUnloading")
+            character:clearVariable("RackAiming")
+        end
+    end)
+    local queueOK, queueError = pcall(function()
+        local queue = ISTimedActionQueue.getTimedActionQueue(character)
+        local index
+        for i, entry in ipairs(queue.queue) do if entry == action then index = i; break end end
+        if not index then
+            if queue.current == action then queue.current = nil end
+            return
+        end
+        if queue.current ~= action then queue:removeFromQueue(action); return end
+        local successor = queue.queue[index + 1]
+        if not successor then
+            queue:removeFromQueue(action)
+            if queue.current == action then queue.current = nil end
+            return
+        end
+        local actions = character:getCharacterActions()
+        if actions:size() == 0 then
+            queue:onCompleted(action)
+        elseif successor.action and actions:size() == 1 and actions:get(0) == successor.action then
+            queue:removeFromQueue(action)
+            queue.current = successor
+        else
+            queue:removeFromQueue(action)
+            if queue.current == action then queue.current = nil end
+            error("unsafe successor transition")
+        end
+    end)
+    if not engineOK then report("ERROR", "reason=native-enqueue-cleanup-failed action=" .. kind .. " " .. describe(engineError)) end
+    if not queueOK then report("ERROR", "reason=native-enqueue-cleanup-failed action=" .. kind .. " " .. describe(queueError)) end
+end
 
 local function clearPending()
     pendingAction = nil
     AutoReload.reloading = false
 end
 
-local function queueAction(action)
+local function queueAction(action, kind)
     pendingAction = action
-    ISTimedActionQueue.add(action)
+    local ok, err = pcall(ISTimedActionQueue.add, action)
+    if not ok then
+        clearPending()
+        retryAt = 0
+        nativeEnqueueFailed = true
+        local recovered, recoveryError = pcall(recoverFailedEnqueue, action, kind)
+        if not recovered then report("ERROR", "reason=native-enqueue-cleanup-failed action=" .. kind .. " " .. describe(recoveryError)) end
+        report("ERROR", "reason=native-enqueue-failed action=" .. kind .. " " .. describe(err))
+        return
+    end
     if ISTimedActionQueue.hasAction(action) then
         AutoReload.reloading = true
     else
@@ -150,14 +265,19 @@ local function onPlayerUpdate(player)
     if trackedPlayer ~= player or trackedWeapon ~= weapon then
         clearPending()
         retryAt = 0
+        nativeEnqueueFailed = false
+        lastWarningReason = nil
         trackedPlayer = player
         trackedWeapon = weapon
     end
     if player:isDead() or not isEquippedFirearm(player, weapon) then
         clearPending()
         retryAt = 0
+        nativeEnqueueFailed = false
+        lastWarningReason = nil
         return
     end
+    if nativeEnqueueFailed then return end
     if pendingAction then
         if ISTimedActionQueue.hasAction(pendingAction) then
             AutoReload.reloading = true
@@ -171,14 +291,16 @@ local function onPlayerUpdate(player)
 
     if weapon:isJammed() then
         if not ISReloadWeaponAction.canRack(weapon) then return end
-        queueAction(ModelusAutoUnjamAction:new(player, weapon))
+        if not preflight(player, weapon, "rack") then return end
+        queueAction(ModelusAutoUnjamAction:new(player, weapon), "rack")
         return
     end
 
     local ammoType = weapon:getAmmoType()
     if not ammoType or weapon:getCurrentAmmoCount() > 0 or player:isStrafing() then return end
     if not getAmmoItem(player, ammoType) then return end
-    queueAction(ISReloadWeaponAction:new(player, weapon))
+    if not preflight(player, weapon, "reload") then return end
+    queueAction(ISReloadWeaponAction:new(player, weapon), "reload")
 end
 
 -- ---------------------------------------------------------------------------
