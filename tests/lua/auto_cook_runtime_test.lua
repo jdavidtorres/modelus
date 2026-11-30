@@ -156,8 +156,8 @@ expect(queue.queue[1].usedItem == bacon and queue.queue[1].maxTime == 90, "varie
 options[1].callback()
 expect(#queue.queue == 1, "second click cannot reenter")
 local action = queue.queue[1]
-expect(action:complete(), "native completion observed")
 action:perform()
+expect(action:complete(), "native completion observed")
 env.Events.OnPlayerUpdate.handlers[1](player)
 expect(#queue.queue == 0 and base.extras:size() == 2, "native limit ends preparation")
 options = {}
@@ -953,6 +953,25 @@ expect(action:complete(), "current-contents choice completes")
 action:perform()
 env.Events.OnPlayerUpdate.handlers[1](player)
 expect(#queue.queue == 0 and base.extras:size() == 2, "current-contents run terminates at native limit")
+
+for _, performFirst in ipairs({ true, false }) do
+    base.extras.values = {}
+    options = {}
+    feature.onFillInventoryObjectContextMenu(0, context, { base })
+    options[1].callback()
+    local first = queue.queue[1]
+    expect(first and first.usedItem == steak, "order contract queues first ingredient")
+    if performFirst then first:perform() end
+    expect(first:complete(), "order contract completes first ingredient")
+    if not performFirst then first:perform() end
+    env.Events.OnPlayerUpdate.handlers[1](player)
+    local nextAction = queue.queue[1]
+    expect(nextAction and nextAction.usedItem == bacon, "both native orders queue the same next ingredient")
+    nextAction:perform()
+    expect(nextAction:complete(), "order contract completes second ingredient")
+    env.Events.OnPlayerUpdate.handlers[1](player)
+    expect(#queue.queue == 0 and base.extras:size() == 2, "both native orders finish identically")
+end
 
 base.extras.values = {}
 function recipe:getItemsCanBeUse()

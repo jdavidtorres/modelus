@@ -344,8 +344,8 @@ preparation.update(player)
 local autoAdd = manualQueue.queue[1]
 expect(#manualQueue.queue == 1 and autoAdd.baseItem == autoBase and autoAdd.maxTime == add.maxTime,
     "Auto Cook schedules native-duration add after both moves")
-expect(autoAdd:complete() and autoAdd.baseItem == autoResult, "Auto Cook observes native replacement completion")
 autoAdd:perform()
+expect(autoAdd:complete() and autoAdd.baseItem == autoResult, "Auto Cook observes native replacement completion")
 preparation.update(player)
 local autoReturn = manualQueue.queue[1]
 expect(#manualQueue.queue == 1 and autoReturn.item == autoIngredient and autoReturn.destContainer == nativeFridge,
@@ -608,10 +608,16 @@ local function recipeFlow(name, cap, replaces)
             and action.usedItem == ingredient and action.maxTime == 90,
             name .. " Auto Cook queues one native timed add in variety order")
         local previous = current
+        if index % 2 == 1 then action:perform() end
         expect(action:complete(), name .. " Auto Cook guarded native add completes")
         current = action.baseItem
-        action:perform()
+        if index % 2 == 0 then action:perform() end
         preparation.update(player)
+        if index < cap then
+            local expected = (index + 1) % 2 == 1 and first or second
+            expect(manualQueue.queue[1] and manualQueue.queue[1].usedItem == expected,
+                name .. " either completion order queues the same next ingredient")
+        end
         if index == 1 then
             expect((current ~= previous) == replaces, name .. " has expected native result identity")
         end

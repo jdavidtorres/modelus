@@ -6,6 +6,7 @@ require "TimedActions/ISAddItemInRecipe"
 local Inventory = require "modelus-core/Inventory"
 local Lists = require "modelus-core/Lists"
 local Transfers = require "modelus-core/InventoryTransfers"
+local Diagnostics = require "modelus-core/Diagnostics"
 local Preparation = {}
 
 local function reachable(player, square)
@@ -131,6 +132,19 @@ end
 
 local active
 
+local function stop(session, reason, pending)
+    if active ~= session then return end
+    Diagnostics.log("AutoCook", "WARN", "stop reason=" .. reason .. " phase=" .. tostring(session.phase)
+        .. " pending=" .. tostring(pending) .. " success=" .. tostring(session.success)
+        .. " completed=" .. tostring(session.completed) .. " performed=" .. tostring(session.performed))
+    active = nil
+end
+
+local function phase(session, nextPhase)
+    Diagnostics.log("AutoCook", "INFO", "phase " .. tostring(session.phase) .. " -> " .. nextPhase)
+    session.phase = nextPhase
+end
+
 local function ready(session)
     local player = session.player
     return active == session and Inventory.isLocalSinglePlayer(player)
@@ -210,8 +224,12 @@ end
 local function submit(session, action, guard)
     session.action, session.success = action, false
     local ok, submitted, queue = pcall(Transfers.enqueue, action, guard)
-    if not ok or submitted ~= true or (not queue and not session.success) then return false end
+    if not ok then session.failure = "enqueue-exception:" .. tostring(submitted); return false end
+    if submitted ~= true then session.failure = "enqueue-rejected"; return false end
+    if not queue and not session.success then session.failure = "enqueue-no-queue"; return false end
     local pending = Transfers.isPending(session.player, action)
+    if pending == nil then session.failure = "pending-unknown"; return false end
+    if pending == false and session.success ~= true then session.failure = "enqueue-not-pending"; return false end
     return pending == true or (pending == false and session.success == true)
 end
 
@@ -231,7 +249,7 @@ local function transfer(session, item, source, destination, inbound)
         return Inventory.containsDirect(session.root, session.base)
     end
     local action = Transfers.newGuardedSingle(session.player, item, source, destination, guard)
-    if not action then return false end
+    if not action then session.failure = "transfer-unavailable"; return false end
     action:setOnComplete(function()
         local ok, result = pcall(function()
             return active == session and session.action == action and action.modelusSkipped ~= true
@@ -245,8 +263,11 @@ end
 local function add(session)
     local player, base, ingredient = session.player, session.base, session.ingredient
     local action = ISAddItemInRecipe:new(player, session.recipe, base, ingredient)
-    if not action then return false end
+    if not action then session.failure = "add-unavailable"; return false end
     local nativeStart, nativeComplete, nativePerform = action.isValidStart, action.complete, action.perform
+    local function markSuccess()
+        if session.completed == true and session.performed == true then session.success = true end
+    end
     local function guard()
         return validReady(session) and session.action == action
             and action.character == player and action.recipe == session.recipe
@@ -267,6 +288,9 @@ local function add(session)
         local beforeExtra = count(base:getExtraItems(), session.fullType)
         local beforeSpice = instanceof(base, "Food") and count(base:getSpices(), session.fullType) or 0
         local completed, result = pcall(nativeComplete, self)
+        if not completed then
+            Diagnostics.log("AutoCook", "ERROR", "native complete phase=" .. tostring(session.phase) .. " error=" .. tostring(result))
+        end
         local checked, success = pcall(function()
             local dish = self.baseItem
             if not completed or result ~= true or not dish or not validReady(session)
@@ -278,29 +302,36 @@ local function add(session)
             return extra > beforeExtra or spice > beforeSpice
         end)
         session.completed = checked and success == true
+        markSuccess()
+        Diagnostics.log("AutoCook", "INFO", "add result performed=" .. tostring(session.performed)
+            .. " completed=" .. tostring(session.completed) .. " success=" .. tostring(session.success))
         if not self.baseItem then self.baseItem = base end
         return session.completed
     end
     action.perform = function(self)
         local ok, result = pcall(nativePerform, self)
-        if ok and active == session and session.action == self and session.completed then
-            session.success = true
-        end
+        if ok and active == session and session.action == self then session.performed = true end
+        markSuccess()
+        Diagnostics.log("AutoCook", "INFO", "add result performed=" .. tostring(session.performed)
+            .. " completed=" .. tostring(session.completed) .. " success=" .. tostring(session.success))
         if not ok then error(result) end
         return result
     end
-    session.completed = false
+    session.completed, session.performed = false, false
     session.action = action
     local ok, valid = pcall(guard)
-    if not ok or not valid then return false end
-    return submit(session, action, guard)
+    if not ok or not valid then session.failure = "add-guard-rejected"; return false end
+    local submitted = submit(session, action, guard)
+    if submitted then Diagnostics.log("AutoCook", "INFO", "add queued base=" .. tostring(base)
+        .. " ingredient=" .. tostring(ingredient)) end
+    return submitted
 end
 
 local function chooseNext(session)
     local row = rowFor(session)
-    if not row then return false end
+    if not row then session.failure = "no-recipe-row"; return false end
     local ok, choice = pcall(session.choose, row.candidates)
-    if not ok or not Lists.containsArray(row.candidates, choice) then return false end
+    if not ok or not Lists.containsArray(row.candidates, choice) then session.failure = "invalid-choice"; return false end
     session.ingredient, session.fullType = choice.item, choice.fullType
     session.ingredientOrigin, session.baseOrigin = choice.source, row.source
     local ingredientWorld = choice.source:getType() == "floor" and choice.item:getWorldItem()
@@ -309,31 +340,31 @@ local function chooseNext(session)
     session.baseFloorSquare = baseWorld and baseWorld:getSquare() or nil
     session.ingredientBinding = routeBinding(choice.source, session.root)
     session.baseBinding = routeBinding(row.source, session.root)
-    if not session.ingredientBinding or not session.baseBinding then return false end
+    if not session.ingredientBinding or not session.baseBinding then session.failure = "invalid-binding"; return false end
     session.originalBase = session.base
-    session.phase = "ingredientIn"
+    phase(session, "ingredientIn")
     return true
 end
 
 local function advance(session)
     while validReady(session) do
         if session.phase == "choose" then
-            if not chooseNext(session) then active = nil; return false end
+            if not chooseNext(session) then return false end
         elseif session.phase == "ingredientIn" then
-            session.phase = "baseIn"
+            phase(session, "baseIn")
             if session.ingredientOrigin ~= session.root then
                 return transfer(session, session.ingredient, session.ingredientOrigin, session.root, true)
             end
         elseif session.phase == "baseIn" then
-            session.phase = "add"
+            phase(session, "add")
             if session.baseOrigin ~= session.root then
                 return transfer(session, session.base, session.baseOrigin, session.root, true)
             end
         elseif session.phase == "add" then
-            session.phase = "ingredientReturn"
+            phase(session, "ingredientReturn")
             return add(session)
         elseif session.phase == "ingredientReturn" then
-            session.phase = "baseReturn"
+            phase(session, "baseReturn")
             local ingredient = session.ingredient
             if session.player:hasTrait(CharacterTrait.DISORGANIZED) ~= true
                     and session.ingredientOrigin ~= session.root then
@@ -344,65 +375,83 @@ local function advance(session)
                 else
                     local owner = ingredient:getContainer()
                     if ingredient:getWorldItem() or (owner and Inventory.containsDirect(owner, ingredient)) then
+                        session.failure = "ingredient-moved"
                         return false
                     end
                 end
             end
         elseif session.phase == "baseReturn" then
-            session.phase = "choose"
+            phase(session, "choose")
             if session.base == session.originalBase and session.baseOrigin ~= session.root
                     and session.player:hasTrait(CharacterTrait.DISORGANIZED) ~= true
                     and not (session.base:isFavorite() and not session.baseOrigin:isInCharacterInventory(session.player)) then
                 return transfer(session, session.base, session.root, session.baseOrigin, false)
             end
         else
+            session.failure = "unknown-phase"
             return false
         end
     end
+    session.failure = "not-ready"
     return false
 end
 
 function Preparation.start(player, base, recipe, source, choose)
-    if active or type(choose) ~= "function" or not Transfers.isIdle(player) then return false end
+    if active or type(choose) ~= "function" or not Transfers.isIdle(player) then
+        Diagnostics.log("AutoCook", "WARN", "start rejected reason=" .. (active and "active" or type(choose) ~= "function" and "invalid-selector" or "not-idle"))
+        return false
+    end
     local ok, result = pcall(function()
         local root, square = Inventory.root(player), player:getSquare()
-        if not root or not square then return false end
+        if not root or not square then Diagnostics.log("AutoCook", "WARN", "start rejected reason=missing-root-or-square"); return false end
         local session = { player = player, root = root, square = square, base = base,
             recipe = recipe, choose = choose, phase = "choose" }
         active = session
         local row = rowFor(session)
-        if not validReady(session) or not row or row.source ~= source then active = nil; return false end
-        if not advance(session) then active = nil; return false end
+        if not validReady(session) then stop(session, "start-not-ready", nil); return false end
+        if not row then stop(session, "start-no-recipe-row", nil); return false end
+        if row.source ~= source then stop(session, "start-source-changed", nil); return false end
+        if not advance(session) then stop(session, session.failure or "advance-failed", nil); return false end
+        Diagnostics.log("AutoCook", "INFO", "start accepted recipe=" .. tostring(recipe) .. " base=" .. tostring(base))
         return true
     end)
-    if not ok then active = nil; return false end
+    if not ok then
+        Diagnostics.log("AutoCook", "ERROR", "start exception=" .. tostring(result))
+        if active then stop(active, "exception", nil) end
+        return false
+    end
     return result == true
 end
 
 function Preparation.update(player)
     local session = active
     if not session or player ~= session.player then return end
-    local ok = pcall(function()
-        if not validReady(session) then active = nil; return end
+    local ok, err = pcall(function()
+        if not validReady(session) then stop(session, "not-ready", nil); return end
         local pending = Transfers.isPending(player, session.action)
         if pending == true then return end
-        if pending ~= false or not session.success or not Transfers.isIdle(player) then active = nil; return end
+        if pending == nil then stop(session, "pending-unknown", pending); return end
+        if not session.success then stop(session, "not-success", pending); return end
+        if not Transfers.isIdle(player) then stop(session, "not-idle", pending); return end
         if session.phase == "ingredientReturn" then
             local result = session.action.baseItem
-            if not Inventory.containsDirect(session.root, result) then active = nil; return end
+            if not Inventory.containsDirect(session.root, result) then stop(session, "result-outside-root", pending); return end
             session.base = result
         end
-        if not advance(session) then active = nil end
+        if not advance(session) then stop(session, session.failure or "advance-failed", pending) end
     end)
-    if not ok then active = nil end
+    if not ok then
+        Diagnostics.log("AutoCook", "ERROR", "update exception phase=" .. tostring(session.phase) .. " error=" .. tostring(err))
+        stop(session, "exception", nil)
+    end
 end
 
 function Preparation.cancel(player)
-    if active and active.player == player then active = nil end
+    if active and active.player == player then stop(active, "cancel", nil) end
 end
 
 function Preparation.reset()
-    active = nil
+    if active then stop(active, "reset", nil) end
 end
 
 return Preparation
