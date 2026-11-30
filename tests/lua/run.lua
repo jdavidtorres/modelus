@@ -110,6 +110,8 @@ local syntaxFiles = {
     "mods/modelus/common/media/lua/client/modelus-core/VehicleRadial.lua",
     "tests/lua/free_hotwiring_runtime_test.lua",
     "mods/modelus/common/media/lua/client/modelus-core/InventoryTransfers.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/TimedActionQueue.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/FirearmActionSafety.lua",
     "mods/modelus/common/media/lua/client/modelus-core/InventoryCategories.lua",
     "mods/modelus/common/media/lua/client/modelus-core/LootContainers.lua",
     "mods/modelus/common/media/lua/client/auto-tidy/AutoTidyCategoryRouting.lua",

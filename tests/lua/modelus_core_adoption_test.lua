@@ -21,6 +21,8 @@ local productionFiles = {
     "mods/modelus/common/media/lua/client/equipped-actions/EquippedActions.lua",
     "mods/modelus/common/media/lua/client/modelus-core/VehicleRadial.lua",
     "mods/modelus/common/media/lua/client/modelus-core/InventoryTransfers.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/TimedActionQueue.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/FirearmActionSafety.lua",
     "mods/modelus/common/media/lua/client/modelus-core/InventoryCategories.lua",
     "mods/modelus/common/media/lua/client/modelus-core/LootContainers.lua",
     "mods/modelus/common/media/lua/client/auto-tidy/AutoTidyCategoryRouting.lua",
@@ -92,6 +94,8 @@ local coreFiles = {
     "mods/modelus/common/media/lua/client/modelus-core/EquippedWorldItemActions.lua",
     "mods/modelus/common/media/lua/client/modelus-core/VehicleRadial.lua",
     "mods/modelus/common/media/lua/client/modelus-core/InventoryTransfers.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/TimedActionQueue.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/FirearmActionSafety.lua",
     "mods/modelus/common/media/lua/client/modelus-core/InventoryCategories.lua",
     "mods/modelus/common/media/lua/client/modelus-core/LootContainers.lua",
     "mods/modelus/common/media/lua/client/modelus-core/CarryThreshold.lua",
@@ -159,12 +163,14 @@ for _, path in ipairs(productionFiles) do
         expect(not source:find("Events", 1, true), "core module does not register events: " .. path)
     end
 end
-expect(#productionFiles == 71, "manifest accounts for all 71 active Lua production files")
+expect(#productionFiles == 73, "manifest accounts for all 73 active Lua production files")
 expect(countOccurrences(coreMapBlock, '["shared/modelus-core/Inventory.lua"]') == 1,
     "shared Inventory fixture uses the core loader exactly once")
 for _, path in ipairs({
     "mods/modelus/common/media/lua/client/modelus-core/VehicleRadial.lua",
     "mods/modelus/common/media/lua/client/modelus-core/InventoryTransfers.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/TimedActionQueue.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/FirearmActionSafety.lua",
     "mods/modelus/common/media/lua/client/modelus-core/InventoryCategories.lua",
     "mods/modelus/common/media/lua/client/modelus-core/LootContainers.lua",
 }) do

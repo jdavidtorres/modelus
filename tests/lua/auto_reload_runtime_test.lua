@@ -315,6 +315,23 @@ expect(#debugScenario.queue.queue == 0 and #debugScenario.diagnosticLines == 1
     "Auto Reload's enabled debug failure reaches the real Diagnostics sink with its exact prefix")
 
 local s = newScenario()
+do
+    local hookScenario = newScenario()
+    local hookGun = hookScenario.makeGun()
+    local hookPlayer = hookScenario.makePlayer(hookGun)
+    hookScenario.ammoLookup.Bullets9mm = {}
+    local calls = 0
+    local original = hookScenario.environment.ISTimedActionQueue.add
+    hookScenario.environment.ISTimedActionQueue.add = function(...)
+        calls = calls + 1
+        return original(...)
+    end
+    hookScenario.tick(hookPlayer)
+    expect(calls == 1 and hookScenario.addCount() == 1, "live queue wrapper and original called once")
+    expect(#hookScenario.queue.queue == 1 and hookScenario.queue.queue[1].kind == "reload"
+        and hookScenario.queue.queue[1].gun == hookGun and hookScenario.auto.reloading == true,
+        "live queue wrapper tracks the intended reload")
+end
 local gun = s.makeGun({ jammed = true, ammo = 8 })
 local player = s.makePlayer(gun)
 s.tick(player)

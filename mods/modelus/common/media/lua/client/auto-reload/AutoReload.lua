@@ -5,6 +5,8 @@
 -- Scope: client only.
 
 local CoreDiagnostics = require "modelus-core/Diagnostics"
+local TimedActionQueue = require "modelus-core/TimedActionQueue"
+local FirearmActionSafety = require "modelus-core/FirearmActionSafety"
 
 local function logDebug(msg)
     return CoreDiagnostics.debug("AutoReload", msg)
@@ -135,24 +137,9 @@ end
 
 local function canSafelyStartFirearmAction(player, weapon)
     local ok, unsafe = pcall(function()
-        local slot = assert(ItemBodyLocation.AMMO_STRAP, "ammo strap location unavailable")
-        local strap = player:getWornItem(slot)
-        local magazine = weapon:getMagazineType()
+        local strap, magazine = FirearmActionSafety.readReloadEquipment(player, weapon)
         if strap ~= nil or magazine ~= nil then return false end
-        local tags = {
-            assert(ItemTag.RELOAD_FAST_SHELLS, "shell tag unavailable"),
-            assert(ItemTag.RELOAD_FAST_BULLETS, "bullet tag unavailable"),
-            assert(ItemTag.RELOAD_FAST_MAGAZINES, "magazine tag unavailable")
-        }
-        local present = false
-        for _, tag in ipairs(tags) do
-            local value = player:hasEquippedTag(tag)
-            assert(type(value) == "boolean", "equipped tag read unavailable")
-            present = present or value
-        end
-        local worn = player:hasWornTag(tags[3])
-        assert(type(worn) == "boolean", "worn tag read unavailable")
-        return present or worn
+        return FirearmActionSafety.hasFastReloadGear(player)
     end)
     if not ok then return false, "reload-preflight-unavailable", describe(unsafe) end
     if unsafe then return false, "unsafe-native-reload" end
@@ -172,57 +159,8 @@ local function preflight(player, weapon, kind)
 end
 
 local function recoverFailedEnqueue(action, kind)
-    local character = action.character
-    local engineOK, engineError = pcall(function()
-        local actions = character:getCharacterActions()
-        local size = actions:size()
-        local found = false
-        for i = 0, size - 1 do
-            if actions:get(i) == action.action and action.action ~= nil then found = true end
-        end
-        if not found then return end
-        if size ~= 1 then error("failed action shares engine queue") end
-        local original = rawget(action, "stop")
-        rawset(action, "stop", function() end)
-        local ok, err = pcall(character.StopAllActionQueue, character)
-        rawset(action, "stop", original)
-        if not ok then error(err) end
-        character:clearVariable("isLoading")
-        character:clearVariable("WeaponReloadType")
-        if kind == "reload" then
-            action.gun:setJobDelta(0)
-        else
-            character:clearVariable("isRacking")
-            character:clearVariable("isUnloading")
-            character:clearVariable("RackAiming")
-        end
-    end)
-    local queueOK, queueError = pcall(function()
-        local queue = ISTimedActionQueue.getTimedActionQueue(character)
-        local index
-        for i, entry in ipairs(queue.queue) do if entry == action then index = i; break end end
-        if not index then
-            if queue.current == action then queue.current = nil end
-            return
-        end
-        if queue.current ~= action then queue:removeFromQueue(action); return end
-        local successor = queue.queue[index + 1]
-        if not successor then
-            queue:removeFromQueue(action)
-            if queue.current == action then queue.current = nil end
-            return
-        end
-        local actions = character:getCharacterActions()
-        if actions:size() == 0 then
-            queue:onCompleted(action)
-        elseif successor.action and actions:size() == 1 and actions:get(0) == successor.action then
-            queue:removeFromQueue(action)
-            queue.current = successor
-        else
-            queue:removeFromQueue(action)
-            if queue.current == action then queue.current = nil end
-            error("unsafe successor transition")
-        end
+    local engineOK, engineError, queueOK, queueError = TimedActionQueue.recoverFailedAdd(action, function(character, failedAction)
+        FirearmActionSafety.clearFailedStart(character, failedAction, kind)
     end)
     if not engineOK then report("ERROR", "reason=native-enqueue-cleanup-failed action=" .. kind .. " " .. describe(engineError)) end
     if not queueOK then report("ERROR", "reason=native-enqueue-cleanup-failed action=" .. kind .. " " .. describe(queueError)) end
@@ -235,7 +173,7 @@ end
 
 local function queueAction(action, kind)
     pendingAction = action
-    local ok, err = pcall(ISTimedActionQueue.add, action)
+    local ok, err = TimedActionQueue.tryAdd(action)
     if not ok then
         clearPending()
         retryAt = 0
