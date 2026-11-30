@@ -161,8 +161,10 @@ function Trace.emit(event, fields)
     pcall(function()
         if not Trace.enabled or not Diagnostics or type(event) ~= "string" then return end
         fields = type(fields) == "table" and fields or {}
-        if fields.resetStandalone then standalone = { count=0, dropped=0, limited=false } end
         local id = transactionId(fields)
+        if event == "tailoring.poll" and fields.resetStandalone == true and id == nil then
+            standalone = { count=0, dropped=0, limited=false }
+        end
         local budget = id and active[id] or standalone
         if not structural[event] and event ~= "trace.limit" then
             if budget.count >= 512 then

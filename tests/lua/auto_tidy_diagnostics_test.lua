@@ -31,18 +31,22 @@ expect(pcall(trace.emit, "api.error", { error=unprintable, item=throwingItem }),
     "unprintable values and throwing item getters are isolated")
 
 local tx = { state="running", player={ getInventory=function() return {} end }, origins={}, tracked={} }
-trace.begin(tx)
+local txId = trace.begin(tx)
 trace.emit("operation.entry", { transaction=tx, resetStandalone=true, kind="tailoring" })
 for i=1,520 do trace.emit("detail", { transaction=tx, index=i }) end
 trace.finish(tx, "aborted")
-local limit, terminal, detail = false, false, 0
+local limit, terminal, detail = 0, false, 0
 for _, line in ipairs(output) do
     expect(#line <= 1024, "diagnostic record remains within logger bound")
-    if line:find("event=trace.limit", 1, true) then limit = true end
+    if line:find("event=trace.limit", 1, true) then
+        limit = limit + 1
+        expect(line:find("transaction=" .. txId, 1, true) ~= nil,
+            "transaction warning is correlated")
+    end
     if line:find("event=transaction.end", 1, true) then terminal = true end
     if line:find("event=detail", 1, true) then detail = detail + 1 end
 end
-expect(limit and terminal and detail == 512, "budget reports truncation and always retains terminal record")
+expect(limit == 1 and terminal and detail == 512, "budget reports truncation and always retains terminal record")
 
 local actionTx = { player={}, origins={}, tracked={}, state="running" }
 trace.begin(actionTx)
@@ -183,5 +187,193 @@ local throwingEnv = setmetatable({ require=function() return throwing end }, { _
 setfenv(throwingChunk, throwingEnv)
 local throwingTrace = throwingChunk()
 expect(pcall(throwingTrace.emit, "test", {}), "throwing diagnostic sink is swallowed")
+
+local function fixture()
+    local chunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-tidy/AutoTidyDiagnostics.lua"))
+    setfenv(chunk, helperEnv)
+    local t = chunk()
+    local player = {
+        getPlayerNum=function() return 0 end, isDead=function() return false end,
+        isAsleep=function() return false end, getCharacterActions=function() return nil end,
+        getInventory=function() return {} end,
+    }
+    local queue = { character=player, queue={} }
+    local calls = { clearQueue=0, resetQueue=0, add=0, addAfter=0 }
+    local api = { queues={[player]=queue} }
+    local onAdd
+    local function native(method, action)
+        calls[method] = calls[method] + 1
+        if onAdd then onAdd(); onAdd = nil end
+        if action.reject then return nil, nil, "rejected" end
+        return "accepted", nil, "tail"
+    end
+    api.add = function(action) return native("add", action) end
+    api.addAfter = function(_, action) return native("addAfter", action) end
+    api.clearQueue = function() calls.clearQueue = calls.clearQueue + 1; return "clear" end
+    api.resetQueue = function() calls.resetQueue = calls.resetQueue + 1; return "reset" end
+    local env = setmetatable({
+        ISTimedActionQueue=api,
+        ISInventoryPaneContextMenu={ getContainers=function() return {} end },
+        ISBaseTimedAction={ perform=function() end },
+        ModelusAutoTidy={ isEnabled=function() return true end },
+        require=function(name)
+            if name == "TimedActions/ISTimedActionQueue" then return end
+            if name == "auto-tidy/AutoTidyDiagnostics" then return t end
+            if name == "auto-tidy/AutoTidyOrigins" then
+                return { snapshotEquipment=function() return { worn={} } end }
+            end
+            if name == "auto-tidy/AutoTidyActions" then return { canInstall=function() return true end } end
+            if name == "auto-tidy/AutoTidyPolicy" then return {} end
+            return require(name)
+        end,
+    }, { __index=_G })
+    local runtimeChunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-tidy/AutoTidyRuntime.lua"))
+    setfenv(runtimeChunk, env)
+    local runtime = runtimeChunk()
+    expect(runtime.install(), "queue fixture installs actual hooks")
+    return { trace=t, player=player, queue=queue, api=api, calls=calls, runtime=runtime,
+        onAdd=function(fn) onAdd=fn end }
+end
+
+local function countSince(start, ...)
+    local count = 0
+    for i=start + 1,#output do
+        local matches = true
+        for _, term in ipairs({...}) do
+            if not output[i]:find(term, 1, true) then matches = false end
+        end
+        if matches then count = count + 1 end
+    end
+    return count
+end
+
+local function results(...) return { n=select("#", ...), ... } end
+local function insert(f, method, action)
+    if method == "add" then return results(f.api.add(action)) end
+    return results(f.api.addAfter({}, action))
+end
+local function open(f, callback)
+    local start = #output
+    f.runtime.withOperation(f.player, "test", nil, nil, callback or function() end)
+    local tx = f.runtime.transactions[f.player]
+    for i=start + 1,#output do
+        if output[i]:find("event=transaction.begin", 1, true) then
+            tx.testTraceId = output[i]:match("transaction=(%d+)")
+        end
+    end
+    return tx
+end
+
+do
+    local f = fixture()
+    local start = #output
+    for i=1,1000 do
+        expect(f.api.clearQueue(f.queue) == "clear" and f.api.resetQueue(f.queue) == "reset",
+            "native clear and reset returns preserved")
+    end
+    for _, method in ipairs({"add", "addAfter"}) do
+        local r = insert(f, method, { character=f.player })
+        expect(r.n == 3 and r[1] == "accepted" and r[2] == nil and r[3] == "tail",
+            "unrelated insertion preserves tuple")
+    end
+    expect(#output == start and f.calls.clearQueue == 1000 and f.calls.resetQueue == 1000,
+        "idle queue traffic is silent and delegated")
+    for _, state in ipairs({"aborted", "finished"}) do
+        local tx = open(f)
+        tx.state = state
+        start = #output
+        f.api.clearQueue(f.queue); f.api.resetQueue(f.queue)
+        insert(f, "add", { character=f.player }); insert(f, "addAfter", { character=f.player })
+        expect(#output == start, "terminal mapped transaction produces no queue records")
+        f.runtime.transactions[f.player] = nil
+    end
+end
+
+for _, method in ipairs({"clearQueue", "resetQueue"}) do
+    local f = fixture()
+    local tx = open(f, function() f.api.add({ character=f.player }) end)
+    local start = #output
+    f.api[method](f.queue); f.api[method](f.queue)
+    local reason = method == "clearQueue" and "queue-cleared" or "queue-reset"
+    expect(countSince(start, "event=queue.request", "method=" .. method) == 1
+        and countSince(start, "event=transaction.abort", "reason=" .. reason) == 1
+        and tx.state == "aborted" and tx.cancelled and f.calls[method] == 2,
+        "clear/reset emits once and preserves cancellation and delegation")
+end
+do
+    local f = fixture()
+    local tx = open(f)
+    tx.state = "ready"
+    local start = #output
+    f.api.clearQueue(f.queue)
+    expect(countSince(start, "event=queue.request", "method=clearQueue") == 1
+        and countSince(start, "event=transaction.abort") == 0 and tx.state == "ready",
+        "ready clear is traced without abort")
+end
+
+for _, method in ipairs({"add", "addAfter"}) do
+    do
+        local f = fixture()
+        local start = #output
+        local r
+        local tx = open(f, function() r = insert(f, method, { character=f.player }) end)
+        expect(r.n == 3 and r[1] == "accepted" and r[2] == nil and r[3] == "tail",
+            "owned enqueue preserves return tuple")
+        expect(countSince(start, "event=queue.request", "method=" .. method, "transaction=" .. tx.testTraceId) == 1
+            and countSince(start, "event=queue.result", "method=" .. method, "accepted=true",
+                "transaction=" .. tx.testTraceId) == 1
+            and countSince(start, "event=queue.result", "accepted=true", "transaction=" .. tx.testTraceId) == 2,
+            "owned enqueue retains correlated request and results")
+    end
+    for _, mode in ipairs({"pre", "rejected", "post"}) do
+        local f = fixture()
+        local tx
+        if mode ~= "post" then tx = open(f) else f.onAdd(function() tx = open(f) end) end
+        local start = #output
+        local r = insert(f, method, { character=f.player, reject=mode == "rejected" })
+        expect(r.n == 3 and ((mode == "rejected" and r[1] == nil) or (mode ~= "rejected" and r[1] == "accepted"))
+            and r[2] == nil and r[3] == (mode == "rejected" and "rejected" or "tail"),
+            "external enqueue preserves native tuple")
+        expect(tx.state == "aborted" and tx.superseded and tx.abortReason == "external-queue-insertion"
+            and countSince(start, "event=transaction.abort", "reason=external-queue-insertion") == 1
+            and countSince(start, "event=queue.request", "reason=external", "transaction=" .. tx.testTraceId) == 1
+            and countSince(start, "event=queue.request") == 1
+            and countSince(start, "event=queue.result") == 0,
+            "external abort is correlated exactly once without generic queue records")
+    end
+end
+
+do
+    local f = fixture()
+    local t = f.trace
+    local start = #output
+    for i=1,512 do t.emit("standalone.detail", { index=i }) end
+    t.emit("standalone.detail", {})
+    for i=1,3 do
+        t.emit("operation.entry", { resetStandalone=true })
+        t.emit("standalone.detail", { resetStandalone=true })
+    end
+    f.runtime.withOperation(nil, "test", nil, nil, function() end)
+    f.player.isDead = function() return true end
+    f.runtime.withOperation(f.player, "test", nil, nil, function() end)
+    f.player.isDead = function() return false end
+    f.runtime.withOperation(f.player, "test", nil, nil, function() end)
+    t.emit("standalone.detail", {})
+    expect(countSince(start, "event=standalone.detail") == 512
+        and countSince(start, "event=trace.limit") == 1
+        and countSince(start, "event=operation.entry") >= 4
+        and countSince(start, "event=operation.bypass") >= 1
+        and countSince(start, "resetStandalone") == 0,
+        "operation entry and non-poll flags cannot renew saturated budget")
+    start = #output
+    t.emit("tailoring.poll", { resetStandalone=true })
+    t.emit("tailoring.job", { phase="selected" })
+    for i=1,511 do t.emit("standalone.detail", {}) end
+    expect(countSince(start, "event=tailoring.poll") == 1
+        and countSince(start, "event=tailoring.job") == 1
+        and countSince(start, "event=standalone.detail") == 510
+        and countSince(start, "event=trace.limit") == 1,
+        "poll renews one 512-detail window including selection")
+end
 
 return assertions

@@ -284,15 +284,37 @@ local function rejectObservedTransfer(action, transaction)
         reason="transfer-queue-rejected" })
 end
 
-local function observeQueueAction(action, accepted, transaction)
+local function isLiveTransaction(transaction)
+    return transaction and transaction.state ~= "aborted" and transaction.state ~= "finished"
+end
+
+local function traceExternalQueueAbort(action, transaction)
+    if transaction and transaction.state == "aborted"
+            and transaction.abortReason == "external-queue-insertion" then
+        Trace.emit("queue.request", { transaction=transaction, action=action, accepted=false, reason="external" })
+        return true
+    end
+    return false
+end
+
+local function abortBeforeExternalQueueInsert(action)
+    if not action or not action.character then return false end
+    local player = action.character
+    local current = Runtime.transactions[player]
+    local transaction = isLiveTransaction(current) and current or nil
+    Runtime.abort(player, "external-queue-insertion")
+    return traceExternalQueueAbort(action, transaction)
+end
+
+local function observeQueueAction(action, accepted, transaction, externalReported)
     if not transaction then
         local player = action and action.character
         local current = player and Runtime.transactions[player]
         if current and current.state ~= "aborted" and current.state ~= "finished" then
             current.superseded = true
             Runtime.abort(player, "external-queue-insertion")
+            if not externalReported then traceExternalQueueAbort(action, current) end
         end
-        Trace.emit("queue.request", { action=action, accepted=false, reason="external" })
         return
     end
     if not action or not accepted then return end
@@ -320,21 +342,25 @@ local function installQueueHooks()
     Runtime.queueOriginals = originals
     ISTimedActionQueue.add = function(action, ...)
         local transaction = Runtime.context
+        local externalReported
         if not transaction and action and action.character then
-            Runtime.abort(action.character, "external-queue-insertion")
+            externalReported = abortBeforeExternalQueueInsert(action)
         end
         if transaction and transaction.state == "aborted" then transaction = nil end
         if transaction then
             observeTransfer(action, transaction)
             trackedAction(action, transaction)
         end
-        Trace.emit("queue.request", { transaction=transaction, action=action,
-            method="add" })
+        if transaction then
+            Trace.emit("queue.request", { transaction=transaction, action=action, method="add" })
+        end
         local result = pack(originals.add(action, ...))
-        Trace.emit("queue.result", { transaction=transaction, action=action,
-            method="add", accepted=result[1] ~= nil, resultPresent=result.n > 0,
-            membership=Trace.queueContains(action) })
-        observeQueueAction(action, result[1] ~= nil, transaction)
+        if transaction then
+            Trace.emit("queue.result", { transaction=transaction, action=action,
+                method="add", accepted=result[1] ~= nil, resultPresent=result.n > 0,
+                membership=Trace.queueContains(action) })
+        end
+        observeQueueAction(action, result[1] ~= nil, transaction, externalReported)
         if transaction and result[1] == nil then
             transaction.tracked[action], transaction.accepted[action] = nil, nil
             rejectObservedTransfer(action, transaction)
@@ -343,21 +369,26 @@ local function installQueueHooks()
     end
     ISTimedActionQueue.addAfter = function(previous, action, ...)
         local transaction = Runtime.context
+        local externalReported
         if not transaction and action and action.character then
-            Runtime.abort(action.character, "external-queue-insertion")
+            externalReported = abortBeforeExternalQueueInsert(action)
         end
         if transaction and transaction.state == "aborted" then transaction = nil end
         if transaction then
             observeTransfer(action, transaction)
             trackedAction(action, transaction)
         end
-        Trace.emit("queue.request", { transaction=transaction, action=action,
-            target=previous, method="addAfter" })
+        if transaction then
+            Trace.emit("queue.request", { transaction=transaction, action=action,
+                target=previous, method="addAfter" })
+        end
         local result = pack(originals.addAfter(previous, action, ...))
-        Trace.emit("queue.result", { transaction=transaction, action=action,
-            target=previous, method="addAfter", accepted=result[1] ~= nil, resultPresent=result.n > 0,
-            membership=Trace.queueContains(action) })
-        observeQueueAction(action, result[1] ~= nil, transaction)
+        if transaction then
+            Trace.emit("queue.result", { transaction=transaction, action=action,
+                target=previous, method="addAfter", accepted=result[1] ~= nil, resultPresent=result.n > 0,
+                membership=Trace.queueContains(action) })
+        end
+        observeQueueAction(action, result[1] ~= nil, transaction, externalReported)
         if transaction and result[1] == nil then
             transaction.tracked[action], transaction.accepted[action] = nil, nil
             rejectObservedTransfer(action, transaction)
@@ -367,13 +398,17 @@ local function installQueueHooks()
     ISTimedActionQueue.resetQueue = function(queue, ...)
         local player = queue and queue.character
         local transaction = player and Runtime.transactions[player]
-        Trace.emit("queue.request", { transaction=transaction, action=queue, method="resetQueue" })
+        if isLiveTransaction(transaction) then
+            Trace.emit("queue.request", { transaction=transaction, action=queue, method="resetQueue" })
+        end
         if transaction and hasUnfinishedActions(transaction) then Runtime.abort(player, "queue-reset") end
         return originals.resetQueue(queue, ...)
     end
     ISTimedActionQueue.clearQueue = function(queue, ...)
         local transaction = queue and Runtime.transactions[queue.character]
-        Trace.emit("queue.request", { transaction=transaction, action=queue, method="clearQueue" })
+        if isLiveTransaction(transaction) then
+            Trace.emit("queue.request", { transaction=transaction, action=queue, method="clearQueue" })
+        end
         if transaction and transaction.state ~= "ready" and transaction.state ~= "finished"
                 and hasUnfinishedActions(transaction) then
             Runtime.abort(queue.character, "queue-cleared")
@@ -409,15 +444,14 @@ function Runtime.withOperation(player, kind, subject, openingRecipe, callback, .
         local existing = Runtime.transactions[player]
         Trace.emit("operation.entry", { kind=kind, target=subject, player=player,
             transaction=existing, queueLength=queueLength,
-            engine=engineEmpty == nil and "unknown-not-read" or (engineEmpty and "empty" or "busy"),
-            resetStandalone=true })
+            engine=engineEmpty == nil and "unknown-not-read" or (engineEmpty and "empty" or "busy") })
         Trace.emit("operation.bypass", { kind=kind, target=subject, player=player,
             transaction=existing, reason=reason, queueLength=queueLength,
             engine=engineEmpty == nil and "unknown-not-read" or (engineEmpty and "empty" or "busy") })
         return callback(...)
     end
     Trace.emit("operation.entry", { kind=kind, target=subject, player=player,
-        queueLength=queueLength, engine=engineEmpty and "empty" or "busy", resetStandalone=true })
+        queueLength=queueLength, engine=engineEmpty and "empty" or "busy" })
     local transaction = makeTransaction(player, kind, subject, openingRecipe)
     if not transaction then
         Trace.emit("operation.bypass", { kind=kind, target=subject, player=player, reason="snapshot-unavailable" })
