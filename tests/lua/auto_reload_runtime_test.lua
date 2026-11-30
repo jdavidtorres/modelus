@@ -4,6 +4,25 @@ local function expect(value, message)
     assert(value, message)
 end
 
+do
+    local file = assert(io.open("mods/modelus/common/media/lua/client/modelus-core/FirearmActionSafety.lua", "r"))
+    local source = file:read("*a")
+    file:close()
+    local expected = {
+        getWornItem = { "ItemBodyLocation.AMMO_STRAP" },
+        hasEquippedTag = { "ItemTag.RELOAD_FAST_SHELLS", "ItemTag.RELOAD_FAST_BULLETS", "ItemTag.RELOAD_FAST_MAGAZINES" },
+        hasWornTag = { "ItemTag.RELOAD_FAST_MAGAZINES" }
+    }
+    for method, arguments in pairs(expected) do
+        local i = 0
+        for argument in source:gmatch(":" .. method .. "%s*%(([^%)]*)%)") do
+            i = i + 1
+            expect(argument:match("^%s*(.-)%s*$") == arguments[i], "inline constant argument required for " .. method)
+        end
+        expect(i == #arguments, "expected number of inline calls for " .. method)
+    end
+end
+
 local function newScenario(options)
     options = options or {}
     local native = { start = 0, rack = 0, stop = 0, perform = 0, complete = 0, animEvent = 0, eject = 0 }
@@ -137,20 +156,28 @@ local function newScenario(options)
     local function makePlayer(weapon, playerNum)
         local player = { weapon = weapon, num = playerNum or 0, dead = false, busy = false,
             attacking = false, strafing = false, inventory = { queries = {} }, equipped = {}, worn = {},
-            actions = {}, variables = {}, stopCount = 0 }
-        function player:getWornItem()
+            actions = {}, variables = {}, stopCount = 0, slotAttempts = {}, tagAttempts = {} }
+        function player:getWornItem(slot)
+            self.slotAttempts[#self.slotAttempts + 1] = { slot }
+            assert(type(slot) == "table" and slot == environment.ItemBodyLocation.AMMO_STRAP, "unexpected worn slot reference")
             if self.failSlot then error("slot read failed") end
             return self.strap
         end
         function player:hasEquippedTag(tag)
+            self.tagAttempts[#self.tagAttempts + 1] = { "equipped", tag }
+            assert(type(tag) == "table" and (tag == environment.ItemTag.RELOAD_FAST_SHELLS
+                or tag == environment.ItemTag.RELOAD_FAST_BULLETS or tag == environment.ItemTag.RELOAD_FAST_MAGAZINES),
+                "unexpected equipped tag reference")
             if self.failEquipped then error("equipped read failed") end
             if self.badEquipped then return "invalid" end
-            return self.equipped[tag] == true
+            return self.equipped[tag.name] == true
         end
         function player:hasWornTag(tag)
+            self.tagAttempts[#self.tagAttempts + 1] = { "worn", tag }
+            assert(type(tag) == "table" and tag == environment.ItemTag.RELOAD_FAST_MAGAZINES, "unexpected worn tag reference")
             if self.failWorn then error("worn read failed") end
             if self.badWorn then return "invalid" end
-            return self.worn[tag] == true
+            return self.worn[tag.name] == true
         end
         function player:getCharacterActions()
             local entries = self.actions
@@ -223,8 +250,9 @@ local function newScenario(options)
 
     environment = {
         require = function() end, Events = events,
-        ItemBodyLocation = { AMMO_STRAP = "strap" },
-        ItemTag = { RELOAD_FAST_SHELLS = "shells", RELOAD_FAST_BULLETS = "bullets", RELOAD_FAST_MAGAZINES = "magazines" },
+        ItemBodyLocation = { AMMO_STRAP = { name = "strap" } },
+        ItemTag = { RELOAD_FAST_SHELLS = { name = "shells" }, RELOAD_FAST_BULLETS = { name = "bullets" },
+            RELOAD_FAST_MAGAZINES = { name = "magazines" } },
         ISTimedActionQueue = {
             getTimedActionQueue = function() return queue end,
             isPlayerDoingAction = function(player) return player.busy end,
@@ -315,6 +343,47 @@ expect(#debugScenario.queue.queue == 0 and #debugScenario.diagnosticLines == 1
     "Auto Reload's enabled debug failure reaches the real Diagnostics sink with its exact prefix")
 
 local s = newScenario()
+do
+    local scenario = newScenario()
+    local weapon = scenario.makeGun()
+    local character = scenario.makePlayer(weapon)
+    expect(not pcall(character.getWornItem, character, "strap"), "slot double rejects strings")
+    expect(not pcall(character.hasEquippedTag, character, "shells"), "equipped double rejects strings")
+    expect(not pcall(character.hasWornTag, character, "magazines"), "worn double rejects strings")
+    character.slotAttempts, character.tagAttempts = {}, {}
+    character.equipped.shells = true
+    scenario.ammoLookup.Bullets9mm = {}
+    scenario.tick(character)
+    local tags = scenario.environment.ItemTag
+    expect(#character.slotAttempts == 1 and character.slotAttempts[1][1] == scenario.environment.ItemBodyLocation.AMMO_STRAP,
+        "strap read receives identical constant")
+    expect(#character.tagAttempts == 4
+        and character.tagAttempts[1][1] == "equipped" and character.tagAttempts[1][2] == tags.RELOAD_FAST_SHELLS
+        and character.tagAttempts[2][1] == "equipped" and character.tagAttempts[2][2] == tags.RELOAD_FAST_BULLETS
+        and character.tagAttempts[3][1] == "equipped" and character.tagAttempts[3][2] == tags.RELOAD_FAST_MAGAZINES
+        and character.tagAttempts[4][1] == "worn" and character.tagAttempts[4][2] == tags.RELOAD_FAST_MAGAZINES,
+        "all tag reads use original references in order even after true")
+end
+for _, missing in ipairs({ "slot-class", "slot", "tag-class", "shells", "bullets", "magazines" }) do
+    local scenario = newScenario()
+    local weapon = scenario.makeGun()
+    local character = scenario.makePlayer(weapon)
+    scenario.ammoLookup.Bullets9mm = {}
+    if missing == "slot-class" then scenario.environment.ItemBodyLocation = nil
+    elseif missing == "slot" then scenario.environment.ItemBodyLocation.AMMO_STRAP = nil
+    elseif missing == "tag-class" then scenario.environment.ItemTag = nil
+    elseif missing == "shells" then scenario.environment.ItemTag.RELOAD_FAST_SHELLS = nil
+    elseif missing == "bullets" then scenario.environment.ItemTag.RELOAD_FAST_BULLETS = nil
+    else scenario.environment.ItemTag.RELOAD_FAST_MAGAZINES = nil end
+    scenario.tick(character)
+    expect(scenario.reload.made == 0 and scenario.addCount() == 0 and not scenario.auto.reloading
+        and #scenario.diagnosticLines == 1
+        and scenario.diagnosticLines[1]:find("reason=reload-preflight-unavailable", 1, true),
+        "missing constant fails closed: " .. missing)
+    expect((missing == "slot-class" or missing == "slot") and #character.slotAttempts == 0
+        or (missing ~= "slot-class" and missing ~= "slot" and #character.tagAttempts == 0),
+        "missing constant prevents affected Java call: " .. missing)
+end
 do
     local hookScenario = newScenario()
     local hookGun = hookScenario.makeGun()

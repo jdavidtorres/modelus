@@ -1,27 +1,25 @@
 local FirearmActionSafety = {}
 
 function FirearmActionSafety.readReloadEquipment(player, weapon)
-    local slot = assert(ItemBodyLocation.AMMO_STRAP, "ammo strap location unavailable")
-    local strap = player:getWornItem(slot)
+    if not ItemBodyLocation or not ItemBodyLocation.AMMO_STRAP then error("ammo strap location unavailable") end
+    local strap = player:getWornItem(ItemBodyLocation.AMMO_STRAP)
     local magazine = weapon:getMagazineType()
     return strap, magazine
 end
 
 function FirearmActionSafety.hasFastReloadGear(player)
-    local tags = {
-        assert(ItemTag.RELOAD_FAST_SHELLS, "shell tag unavailable"),
-        assert(ItemTag.RELOAD_FAST_BULLETS, "bullet tag unavailable"),
-        assert(ItemTag.RELOAD_FAST_MAGAZINES, "magazine tag unavailable")
-    }
-    local present = false
-    for _, tag in ipairs(tags) do
-        local value = player:hasEquippedTag(tag)
-        assert(type(value) == "boolean", "equipped tag read unavailable")
-        present = present or value
-    end
-    local worn = player:hasWornTag(tags[3])
+    if not ItemTag or not ItemTag.RELOAD_FAST_SHELLS then error("shell tag unavailable") end
+    if not ItemTag.RELOAD_FAST_BULLETS then error("bullet tag unavailable") end
+    if not ItemTag.RELOAD_FAST_MAGAZINES then error("magazine tag unavailable") end
+    local shells = player:hasEquippedTag(ItemTag.RELOAD_FAST_SHELLS)
+    assert(type(shells) == "boolean", "equipped tag read unavailable")
+    local bullets = player:hasEquippedTag(ItemTag.RELOAD_FAST_BULLETS)
+    assert(type(bullets) == "boolean", "equipped tag read unavailable")
+    local magazines = player:hasEquippedTag(ItemTag.RELOAD_FAST_MAGAZINES)
+    assert(type(magazines) == "boolean", "equipped tag read unavailable")
+    local worn = player:hasWornTag(ItemTag.RELOAD_FAST_MAGAZINES)
     assert(type(worn) == "boolean", "worn tag read unavailable")
-    return present or worn
+    return shells or bullets or magazines or worn
 end
 
 function FirearmActionSafety.clearFailedStart(character, action, kind)
