@@ -15,11 +15,13 @@ local diagnosticLines, throwDiagnosticSink = {}, true
 local weapon = {
     condition = 2, conditionMax = 8, headCondition = 5, headConditionMax = 15,
     sharpness = 0, broken = true, hasHead = true, headReads = 0,
+    conditionWrites = 0, headWrites = 0,
 }
 function weapon:getCondition() return self.condition end
 function weapon:getConditionMax() return self.conditionMax end
 function weapon:isBroken() return self.broken end
 function weapon:setCondition(value, triggerBreak)
+    self.conditionWrites = self.conditionWrites + 1
     self.condition, self.triggerBreak = value, triggerBreak
     self.broken = value <= 0
 end
@@ -29,7 +31,10 @@ function weapon:getHeadCondition()
     return self.headCondition
 end
 function weapon:getHeadConditionMax() return self.headConditionMax end
-function weapon:setHeadCondition(value) self.headCondition = value end
+function weapon:setHeadCondition(value)
+    self.headWrites = self.headWrites + 1
+    self.headCondition = value
+end
 function weapon:getFullType() return "Base.TestWeapon" end
 local player = {
     getPlayerNum = function() return 0 end,
@@ -68,6 +73,10 @@ expect(diagnosticLines[1]
     "BetterCondition retains its exact debug prefix")
 expect(#listeners == 2, "BetterCondition registers one additive zombie-hit callback")
 local hit = listeners[2]
+local maxConditionWrites, maxHeadWrites = weapon.conditionWrites, weapon.headWrites
+hit({}, player, {}, weapon)
+expect(weapon.conditionWrites == maxConditionWrites and weapon.headWrites == maxHeadWrites,
+    "maintenance does not write either channel already at maximum")
 weapon.condition, weapon.headCondition = 6, 9
 hit({}, player, {}, weapon)
 expect(weapon.condition == 8 and weapon.headCondition == 15 and weapon.sharpness == 0,
@@ -77,11 +86,13 @@ hit({}, player, {}, weapon)
 expect(weapon.condition == 8 and weapon.headCondition == 15,
     "each zombie hit in one uninterrupted combat sequence restores condition")
 local unsupportedHeadReads = weapon.headReads
+local unsupportedHeadWrites = weapon.headWrites
 weapon.hasHead = false
 weapon.condition = 4
 hit({}, player, {}, weapon)
-expect(weapon.condition == 8 and weapon.headReads == unsupportedHeadReads,
-    "headless weapons restore general condition without reading head state")
+expect(weapon.condition == 8 and weapon.headReads == unsupportedHeadReads
+    and weapon.headWrites == unsupportedHeadWrites,
+    "headless weapons restore general condition without reading or writing head state")
 weapon.hasHead = true
 weapon.condition, weapon.headCondition = 3, 4
 equip.result = false
