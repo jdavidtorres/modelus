@@ -10,8 +10,8 @@ do
     file:close()
     local expected = {
         getWornItem = { "ItemBodyLocation.AMMO_STRAP" },
-        hasEquippedTag = { "ItemTag.RELOAD_FAST_SHELLS", "ItemTag.RELOAD_FAST_BULLETS", "ItemTag.RELOAD_FAST_MAGAZINES" },
-        hasWornTag = { "ItemTag.RELOAD_FAST_MAGAZINES" }
+        hasEquippedTag = { "ItemTag.RELOAD_FAST_SHELLS", "ItemTag.RELOAD_FAST_BULLETS", "ItemTag.RELOAD_FAST_MAGAZINES", "ItemTag.RELOAD_FAST_SHELLS", "ItemTag.RELOAD_FAST_BULLETS" },
+        hasWornTag = { "ItemTag.RELOAD_FAST_MAGAZINES", "ItemTag.RELOAD_FAST_SHELLS", "ItemTag.RELOAD_FAST_BULLETS" }
     }
     for method, arguments in pairs(expected) do
         local i = 0
@@ -28,6 +28,7 @@ local function newScenario(options)
     local native = { start = 0, rack = 0, stop = 0, perform = 0, complete = 0, animEvent = 0, eject = 0 }
     local events = {}
     events.OnPlayerUpdate = { Add = function(fn) events.OnPlayerUpdate.callback = fn end }
+    events.OnGameStart = { Add = function(fn) events.OnGameStart.callback = fn end }
     events.OnTick = { Add = function() end }
     local queue = { queue = {} }
     local rejectAdd = false
@@ -301,6 +302,7 @@ local function newScenario(options)
     local chunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-reload/AutoReload.lua"))
     setfenv(chunk, environment)
     chunk()
+    expect(type(events.OnGameStart.callback) == "function", "fallback installer registered at game start")
 
     local scenario = {
         auto = environment.AutoReload,

@@ -246,3 +246,4 @@ end
 -- ---------------------------------------------------------------------------
 
 Events.OnPlayerUpdate.Add(onPlayerUpdate)
+Events.OnGameStart.Add(FirearmActionSafety.installNativeReloadFallback)

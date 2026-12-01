@@ -18,6 +18,7 @@ local nativeSetfenv = setfenv
 local loaderChunk = assert(loadfile("tests/lua/support/modelus_core_loader.lua"))
 local CoreLoader = loaderChunk()
 local coreConsumers = {
+    ["client/modelus-core/FirearmActionSafety.lua"] = true,
     ["client/modelus-core/EvolvedRecipePreparation.lua"] = true,
     ["client/auto-cook/AutoCook.lua"] = true,
     ["client/modelus-core/ContainerDefinitionTuning.lua"] = true,
@@ -94,6 +95,7 @@ end
 
 local root = "."
 local syntaxFiles = {
+    "tests/lua/manual_firearm_init_fallback_test.lua",
     "mods/modelus/common/media/lua/client/modelus-core/EvolvedRecipePreparation.lua",
     "mods/modelus/common/media/lua/client/auto-cook/AutoCook.lua",
     "tests/lua/auto_cook_runtime_test.lua",
@@ -250,6 +252,7 @@ for _, path in ipairs(syntaxFiles) do
 end
 
 local suites = {
+    "tests/lua/manual_firearm_init_fallback_test.lua",
     "tests/lua/auto_cook_runtime_test.lua",
     "tests/lua/auto_cook_vanilla_test.lua",
     "tests/lua/alice_gear_tuning_test.lua",
