@@ -2,13 +2,13 @@ local CoreDiagnostics = require "modelus-core/Diagnostics"
 local Diagnostics = {}
 ModelusAutoLootDiagnostics = Diagnostics
 
-local MAX_REPORTS, MAX_BLOCKED, MIN_INTERVAL, HEARTBEAT = 20, 4, 120, 600
+local MAX_REPORTS, MAX_BLOCKED, MIN_INTERVAL, HEARTBEAT, MAX_BATCH_RESULTS = 20, 4, 120, 600, 32
 local MAX_TYPES, MAX_ROOTS, MAX_ERROR, MAX_LINE = 8, 4, 160, 2048
 local PREFIX = "[Modelus][AutoLoot][diag] diagnostics=unreleased"
 local counterNames = { "containersWalked", "traversed", "eligibilityChecks", "typesObserved",
     "matched", "typeUnobserved", "candidates", "actionsBuilt", "validationFalse",
     "validationError", "baseFalse", "baseError", "addAttempts", "addNil", "addPresent" }
-local state = { frame = 0, reports = 0, blocked = 0, last = -MIN_INTERVAL, signature = nil,
+local state = { frame = 0, reports = 0, blocked = 0, batchResults = 0, last = -MIN_INTERVAL, signature = nil,
     primary = nil, pendingPoll = nil, firstSource = nil, readonlyFailure = nil,
     actionFailure = nil, gates = {}, pendingSignature = nil, firstPollReported = false,
     weakTypes = setmetatable({}, { __mode = "k" }) }
@@ -203,9 +203,24 @@ local function report(reason, blocked, rec)
     return true
 end
 
+function Diagnostics.batchResult(summary)
+    pcall(function()
+        if state.batchResults >= MAX_BATCH_RESULTS or type(summary) ~= "table" then return end
+        local parts = { PREFIX, "stage=batch.result" }
+        for _, key in ipairs({ "actions", "itemType", "objects", "attempted", "moved", "units", "movedUnits" }) do
+            parts[#parts + 1] = key .. "=" .. scalar(summary[key])
+        end
+        local line = table.concat(parts, " ")
+        if #line > MAX_LINE then line = line:sub(1, MAX_LINE) end
+        state.batchResults = state.batchResults + 1
+        CoreDiagnostics.writeLine(line, MAX_LINE)
+    end)
+end
+
 function Diagnostics.reset()
     pcall(function()
         state.reports, state.blocked, state.last = 0, 0, -MIN_INTERVAL
+        state.batchResults = 0
         state.frame, state.firstPollReported = 0, false
         state.signature, state.primary, state.pendingPoll = nil, nil, nil
         state.firstSource, state.readonlyFailure, state.actionFailure = nil, nil, nil

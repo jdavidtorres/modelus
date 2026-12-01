@@ -8,17 +8,26 @@ local function loadTables(env)
 end
 
 local root = os.getenv("MODELUS_VANILLA_LUA_DIR")
-if not root or root == "" then print("SKIP Nearby Loot native-source suite: MODELUS_VANILLA_LUA_DIR is not set"); return 0 end
+if root == nil then print("SKIP Nearby Loot native-source suite: MODELUS_VANILLA_LUA_DIR is not set"); return 0 end
+assert(root ~= "", "Nearby Loot native-source fixture: MODELUS_VANILLA_LUA_DIR is empty")
 local assertions = 0
 local function expect(value, message)
     assertions = assertions + 1
     assert(value, message)
 end
 local function read(path)
-    local file = assert(io.open(root .. "/" .. path, "r"), "missing native source: " .. path)
+    local file = assert(io.open(root .. "/" .. path, "r"), "Nearby Loot native-source fixture missing " .. path)
     local value = file:read("*a")
     file:close()
     return value
+end
+for _, path in ipairs({
+    "client/ISUI/ISButton.lua",
+    "client/TimedActions/ISTimedActionQueue.lua",
+    "shared/TimedActions/ISEquipHeavyItem.lua",
+}) do
+    local file = assert(io.open(root .. "/" .. path, "r"), "Nearby Loot native-source fixture missing " .. path)
+    file:close()
 end
 local function adler32(value)
     local a, b = 1, 0
@@ -1510,6 +1519,49 @@ local queueTable = setmetatable({
 nativeAdapterEnvironment.table, environment.table = queueTable, queueTable
 original.getWeight, original.getFullType = function() return 0.05 end, function() return "Base.Bandage" end
 mergeItem.getWeight, mergeItem.getFullType = function() return 0.05 end, function() return "Base.Bandage" end
+do
+    original.isUnwanted = function() return false end
+    original.getCount = function() return 1 end
+    local batchEnv = setmetatable({
+        ISInventoryTransferAction = nativeClass, instanceof = function() return false end,
+        round = environment.round,
+        isClient = function() return false end, isServer = function() return false end,
+        getSpecificPlayer = function() return actor end,
+        require = function(name)
+            if name == "modelus-core/Numbers" then
+                return { isFinite = function(value) return type(value) == "number" and value == value
+                    and value ~= math.huge and value ~= -math.huge end }
+            end
+            return { isLocalSinglePlayer = function(player) return player == actor end,
+                containsDirect = function(container, item) return container:contains(item) end }
+        end,
+    }, { __index = _G })
+    local batchChunk = assert(loadfile("mods/modelus/common/media/lua/client/modelus-core/InventoryTransfers.lua"))
+    setfenv(batchChunk, batchEnv)
+    local transfers = batchChunk()
+    local originalGetItems = source.getItems
+    local originalDerive = nativeClass.derive
+    nativeClass.derive = function(self, name) return derive(self, name) end
+    source.getItems = function() return { original } end
+    local guarded = transfers.newGuardedBatch(actor,
+        { item = original, source = source, destination = destination, eligible = function() return true end },
+        function() return nil end, function() return true end)
+    expect(guarded and guarded.Type == "ModelusGuardedInventoryBatch"
+        and guarded.item:getFullType() == nativeMergeOne.item:getFullType(),
+        "real guarded batch and native gesture have the same route and item type")
+    expect(not guarded:canMergeAction(nativeMergeOne) and not nativeMergeOne:canMergeAction(guarded),
+        "batch and native gesture reject merging in both leader orders")
+    for _, pair in ipairs({ { guarded, nativeMergeOne }, { nativeMergeOne, guarded } }) do
+        mergeQueue.queue = { pair[1], pair[2] }
+        pair[1]:checkQueueList()
+        expect(#mergeQueue.queue == 2 and mergeQueue.queue[1] == pair[1]
+            and mergeQueue.queue[2] == pair[2] and pair[2].item ~= nil,
+            "actual native queue retains batch and gesture without wiping either leader ordering")
+    end
+    mergeQueue.queue = { nativeMergeOne, nativeMergeTwo }
+    source.getItems = originalGetItems
+    nativeClass.derive = originalDerive
+end
 nativeMergeOne.queueList = {}
 nativeMergeOne:checkQueueList()
 expect(#mergeQueue.queue == 1

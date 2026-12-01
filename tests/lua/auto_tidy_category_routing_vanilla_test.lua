@@ -1,8 +1,9 @@
 local sourceRoot = os.getenv("MODELUS_VANILLA_LUA_DIR")
-if not sourceRoot or sourceRoot == "" then
+if not sourceRoot then
     print("SKIP Auto Tidy category native-source suite: MODELUS_VANILLA_LUA_DIR is not set")
     return 0
 end
+assert(sourceRoot ~= "", "Auto Tidy category native-source fixture: MODELUS_VANILLA_LUA_DIR is empty")
 
 local assertions = 0
 local function expect(value, message)
@@ -22,6 +23,9 @@ local environment = setmetatable({
     HaloTextHelper={ addBadText=function() end }, getText=function() return "moving" end,
     DebugType={ Action={ warn=function() end } }, ISInventoryPage={}, ISInventoryPaneContextMenu={},
     isClient=function() return false end, isServer=function() return false end,
+    getSpecificPlayer=function() return actor end,
+    round=function(value, places) local n = 10 ^ places; return math.floor(value * n + 0.5) / n end,
+    getPlayerLoot=function() return {selectButtonForContainer=function() end} end,
     getTimestampMs=function() return 0 end, getTimestamp=function() return 0 end,
     CharacterTrait={ DEXTROUS=1, ALL_THUMBS=2 }, MoodleType={ UNHAPPY=1, DRUNK=2 },
     BodyPartType={ Hand_L=1, ForeArm_R=2, ToIndex=function(x) return x end, FromIndex=function(x) return x end },
@@ -34,7 +38,7 @@ for _, name in ipairs({ "ClimbThroughWindowState", "ClimbOverFenceState", "Climb
     environment[name] = { instance=function() return {} end }
 end
 local function loadNative(path)
-    local chunk = assert(loadfile(sourceRoot .. "/" .. path))
+    local chunk = assert(loadfile(sourceRoot .. "/" .. path), "Auto Tidy category native-source fixture missing " .. path)
     setfenv(chunk, environment)
     chunk()
 end
@@ -47,6 +51,7 @@ local api, native = environment.ISTimedActionQueue, environment.ISInventoryTrans
 local emitter = { playSound=function() return 1 end, isPlaying=function() return false end,
     stopSound=function() end, stopOrTriggerSound=function() end }
 function actor:isAsleep() return self.asleep end
+function actor:getPlayerNum() return 0 end
 function actor:isLocalPlayer() return true end
 function actor:isDraggingCorpse() return self.dragging end
 function actor:isFarming() return false end
@@ -73,6 +78,8 @@ function actor:getY() return 0 end
 function actor:getZ() return 0 end
 function actor:removeAttachedItem() end
 function actor:isEquipped() return false end
+function actor:clearVariable() end
+function actor:reportEvent() end
 environment.LuaTimedActionNew = {new=function(owner)
     return { owner=owner, time=owner.maxTime, getTable=function(self) return self.owner end,
         isStarted=function() return true end, setTime=function(self, time) self.time = time end,
@@ -89,6 +96,7 @@ local item = { container=nil, setJobDelta=function() end, setJobType=function(se
 function item:getContainer() return self.container end
 local function container()
     local c = {items={}}
+    function c:getItems() local result = {}; for value in pairs(self.items) do result[#result + 1] = value end; return result end
     function c:contains(value) return self.items[value] == true end
     function c:isExistYet() return true end
     function c:getParent() return nil end
@@ -101,6 +109,7 @@ local function container()
     function c:isVehicleSeat() return false end
     function c:getCapacityWeight() return 5 end
     function c:getMaxWeight() return 10 end
+    function c:getContainerPosition() return nil end
     function c:getEffectiveCapacity() return 10 end
     function c:getTakeSound() return nil end
     function c:getPutSound() return nil end
@@ -189,14 +198,55 @@ for _, mode in ipairs({"disabled", "vanished", "native-false", "native-throws"})
 end
 for _, guardedFirst in ipairs({true, false}) do
     reset(); enabled = true
-    local guarded = assert(newRoute())
+    local record = {item=item, source=source, destination=destination, eligible=function() return true end}
+    local guarded = assert(transfers.newGuardedBatch(actor, record, function() end, function() return true end))
     local normal = native:new(actor, item, source, destination)
     local firstAction, secondAction = guardedFirst and guarded or normal, guardedFirst and normal or guarded
     api.add(firstAction); api.add(secondAction)
     firstAction:checkQueueList()
     expect(#api.queues[actor].queue == 2 and #firstAction.queueList == 1
-        and api.queues[actor].queue[2] == secondAction, "native merge blocked in both orders")
+        and api.queues[actor].queue[2] == secondAction, "batch and native merge blocked in both orders")
 end
+reset()
+local function light(count)
+    local value = setmetatable({container=source, count=count or 1}, {__index=item})
+    function value:getWeight() return 0.1 end
+    function value:getActualWeight() return 0.1 end
+    function value:getCount() return self.count end
+    function value:isUnwanted() return false end
+    source.items[value] = true
+    return value
+end
+local a, b, denied = light(), light(), light()
+local function batchRecord(value)
+    return {item=value, source=source, destination=destination, eligible=function() return not value.denied end}
+end
+denied.denied = true
+local followers, pos = {b, denied}, 0
+local batch = assert(transfers.newGuardedBatch(actor, batchRecord(a), function()
+    pos = pos + 1
+    if followers[pos] then return batchRecord(followers[pos]) end
+end, function() return true end))
+expect(#transfers.batchItems(batch) == 2, "native batch admits valid follower but not denied item")
+local behind = native:new(actor, item, source, destination)
+api.add(batch); api.add(behind)
+batch:start(); batch:perform()
+expect(destination:contains(a) and destination:contains(b) and source:contains(denied),
+    "native perform moves both admitted originals and leaves denied item")
+expect(api.queues[actor].queue[1] == behind, "native action behind batch remains queued")
+reset()
+local counted = light(100)
+batch = assert(transfers.newGuardedBatch(actor, batchRecord(counted), function() end, function() return true end))
+api.add(batch); batch:start(); batch:perform()
+expect(destination:contains(counted) and counted.count == 100 and transfers.batchSummary(batch).units == 100,
+    "native singleton preserves count and original identity")
+reset()
+local n1, n2 = light(), light()
+local nativeFirst, nativeSecond = native:new(actor, n1, source, destination), native:new(actor, n2, source, destination)
+api.add(nativeFirst); api.add(nativeSecond)
+nativeFirst:checkQueueList()
+expect(#api.queues[actor].queue == 1 and #nativeFirst.queueList[1].items == 2,
+    "genuine native actions still merge")
 reset(); enabled = true
 local stopped, following = assert(newRoute()), sentinel()
 api.add(stopped); api.add(following)

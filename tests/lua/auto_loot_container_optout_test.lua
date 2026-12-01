@@ -9,7 +9,11 @@ local env = setmetatable({
     instanceof = function(value, class)
         return value and (value.class == class or class == "IsoObject" and value.class == "Furniture") or false
     end,
-}, { __index = _G })
+}, { __index = function(_, key)
+    if key == "next" or key == "xpcall" then return nil end
+    return _G[key]
+end })
+expect(env.next == nil and env.xpcall == nil, "Kahlua sandbox excludes unsupported globals")
 local chunk = assert(loadfile("mods/modelus/common/media/lua/client/modelus-core/LootContainers.lua"))
 setfenv(chunk, env)
 local containers = chunk()
@@ -422,7 +426,6 @@ do
         return "world-result"
     end
     env.ISContextManager = { getInstance = function() return manager end }
-    env.require = function() end
     expect(containers.installWorldContext() and containers.installWorldContext(), "world installs once")
     worldList, worldContext = { owner, other }, newMenu()
     expect(manager.createWorldMenu(0, other, worldList, 1, 2) == "world-result"
@@ -535,22 +538,47 @@ do
     local pane = { player = 0, inventory = first, items = { item }, mouseOverOption = 0 }
     page.inventoryPane, displayed = pane, first
     local prefill, builderCalls = true, 0
+    local observedItems, pairsCalls
+    env.pairs = function(value)
+        if value == observedItems then pairsCalls = pairsCalls + 1 end
+        return pairs(value)
+    end
     env.ISInventoryPaneContextMenu = { createMenu = function(num, inv, items)
         builderCalls = builderCalls + 1
         local context = newMenu()
         active = context
         if prefill then containers.recordOccupiedPreFill(num, context, items) end
-        if #items == 0 then context:setVisible(false); return nil end
+        if type(items) ~= "table" or #items == 0 then context:setVisible(false); return nil end
         return context
     end }
     env.ISInventoryPane = { onRightMouseUp = function(self)
-        return env.ISInventoryPaneContextMenu.createMenu(0, false, self.selected or {}, 1, 2)
+        return env.ISInventoryPaneContextMenu.createMenu(self.menuPlayer or 0, self.menuInventory == true,
+            self.selected or {}, 1, 2)
     end }
     expect(containers.installOccupiedWhitespaceContext(namespace, append)
         and containers.installOccupiedWhitespaceContext(namespace, append), "pane adapters install once")
+    observedItems, pairsCalls = {}, 0
+    pane.selected = observedItems
     local result = env.ISInventoryPane.onRightMouseUp(pane)
     expect(result == active and active.visible and #active.options == 2 and builderCalls == 1,
         "occupied whitespace reuses exact native context after prefill")
+    expect(pairsCalls == 1 and active.options[2].target == first, "empty items checked using pairs for exact root")
+    observedItems, pairsCalls = { sentinel = false }, 0
+    pane.selected = observedItems
+    result = env.ISInventoryPane.onRightMouseUp(pane)
+    expect(result == nil and not active.visible and #active.options == 1 and pairsCalls == 1,
+        "hash-only items are nonempty and checked using pairs")
+    for _, probe in ipairs({
+        { player = 1, items = {} }, { inventory = true, items = {} }, { items = "invalid" },
+    }) do
+        observedItems, pairsCalls = probe.items, 0
+        pane.selected, pane.menuPlayer, pane.menuInventory = probe.items, probe.player, probe.inventory
+        result = env.ISInventoryPane.onRightMouseUp(pane)
+        expect(result == nil and not active.visible and #active.options == 1 and pairsCalls == 0,
+            "failed player, inventory or type gate does not check pairs or reopen")
+    end
+    pane.selected, pane.menuPlayer, pane.menuInventory = nil, nil, nil
+    env.ISInventoryPane.onRightMouseUp(pane)
     local old = active.options[2]
     displayed = second
     before = containers.readDisabled(first, namespace)
@@ -878,4 +906,4 @@ do
         env.ISWorldObjectContextMenuLogic.fetch = nativeFetch
     end
 end
-print("auto_loot_container_optout_test: " .. assertions .. " assertions")
+return assertions

@@ -1,5 +1,7 @@
 local CoreDiagnostics = require "modelus-core/Diagnostics"
 local LootContainers = require "modelus-core/LootContainers"
+local Inventory = require "modelus-core/Inventory"
+local Transfers = require "modelus-core/InventoryTransfers"
 local CONTAINER_NAMESPACE = "Modelus.AutoLoot.DisabledV1"
 require "TimedActions/ISInventoryTransferAction"
 require "ISUI/ISInventoryPaneContextMenu"
@@ -12,7 +14,7 @@ ModelusAutoLoot = ModelusAutoLoot or {}
 ModelusAutoLoot.POLL_INTERVAL = 60
 ModelusAutoLoot._ticks = 0
 ModelusAutoLoot.MOD_DATA_KEY = "modelusAutoLootAllowlist"
-ModelusAutoLoot.MAX_CANDIDATES_PER_SOURCE = 5
+ModelusAutoLoot.MAX_CANDIDATES_PER_SOURCE = 20
 
 local Policy = ModelusAutoLootPolicy
 local Sources = ModelusAutoLootSources
@@ -398,49 +400,22 @@ local function onFillInventoryObjectContextMenu(playerNum, context, items)
     context:setOptionChecked(option, isSelected == true)
 end
 
-local ModelusAutoLootTransferAction = ISInventoryTransferAction:derive("ModelusAutoLootTransferAction")
+local pending
 
-function ModelusAutoLootTransferAction:isValid()
-    if self.modelusAborted or self.item ~= self.modelusExpectedItem then
-        Diagnostics.observe("action", { counter = "validationFalse", outcome = "validation_false" })
+local function settle()
+    if not pending then return true end
+    local present = Transfers.isPending(pending.player, pending.action)
+    if present ~= false then
+        if present == true then pending.accepted = true end
         return false
     end
-    if not ModelusAutoLoot.canCollect(self.character, self.modelusExpectedItem,
-            self.modelusExpectedSource, self.modelusExpectedRoot) then
-        Diagnostics.observe("action", { counter = "validationFalse", outcome = "validation_false" })
-        return false
+    local summary = Transfers.batchSummary(pending.action)
+    if summary then
+        summary.actions = (pending.accepted or summary.attempted > 0) and 1 or 0
+        if type(Diagnostics.batchResult) == "function" then pcall(Diagnostics.batchResult, summary) end
     end
-    local okBase, baseValid = pcall(ISInventoryTransferAction.isValid, self)
-    if not okBase then
-        Diagnostics.observe("action", { counter = "baseError", outcome = "base_error", error = baseValid })
-    elseif baseValid ~= true then
-        Diagnostics.observe("action", { counter = "baseFalse", outcome = "base_false" })
-    end
-    return okBase and baseValid == true
-end
-
-function ModelusAutoLootTransferAction:start()
-    if not self:isValid() then
-        Diagnostics.observe("action", { deferred = true, outcome = "start_rejected" })
-        self.modelusAborted = true
-        self:forceStop()
-        return
-    end
-    ISInventoryTransferAction.start(self)
-end
-
-function ModelusAutoLootTransferAction:transferItem(item)
-    if item ~= self.modelusExpectedItem or not self:isValid() then
-        Diagnostics.observe("action", { deferred = true, outcome = "transfer_rejected" })
-        self.modelusAborted = true
-        self:forceStop()
-        return
-    end
-    ISInventoryTransferAction.transferItem(self, item)
-end
-
-function ModelusAutoLootTransferAction:canMergeAction()
-    return false
+    pending = nil
+    return true
 end
 
 local function playerIsIdle(player)
@@ -475,36 +450,65 @@ end
 
 local function tryQueueFromSource(player, source, snapshot)
     local candidates = ModelusAutoLoot.selectCandidates(player, source, snapshot)
-
+    local destination = Inventory.root(player)
+    local function record(item)
+        local ok, direct = pcall(function() return item:getContainer() end)
+        if not ok or not direct then return nil end
+        local actual, root = Sources.validateCandidate(player, item, direct, nil, snapshot)
+        if actual ~= direct or not root then return nil end
+        return { item = item, source = direct, destination = destination,
+            root = root, eligible = function(value)
+                return ModelusAutoLoot.canCollect(player, value, direct, root)
+            end }
+    end
+    local function mayContinue()
+        local ok, valid = pcall(function()
+            return Inventory.isLocalSinglePlayer(player) and Inventory.root(player) == destination
+                and destination ~= nil and player:isGhostMode() == false
+                and not ModelusAutoLoot.isPlayerUnavailable(player)
+        end)
+        return ok and valid == true
+    end
     for index = 1, #candidates do
-        local item = candidates[index]
-        local sourceOk, sourceContainer = pcall(function() return item:getContainer() end)
-        if not sourceOk then sourceContainer = nil end
-        local _, root = Sources.validateCandidate(player, item, sourceContainer, nil, snapshot)
-        if item and sourceContainer and root then
-            local action = ModelusAutoLootTransferAction:new(
-                player, item, sourceContainer, player:getInventory())
-            Diagnostics.observe("action", { counter = "actionsBuilt" })
-            action.srcContainer = sourceContainer
-            action.destContainer = player:getInventory()
-            action.modelusExpectedItem = item
-            action.modelusExpectedSource = sourceContainer
-            action.modelusExpectedRoot = root
-            local okValid, isValid = pcall(function() return action:isValid() end)
-            if not okValid then Diagnostics.observe("action", { counter = "validationError", outcome = "validation_error" }) end
-            if okValid and isValid then
+        local anchor = record(candidates[index])
+        if anchor and destination then
+            local lookahead = index
+            local action = Transfers.newGuardedBatch(player, anchor, function()
+                while lookahead < #candidates do
+                    lookahead = lookahead + 1
+                    local follower = record(candidates[lookahead])
+                    if follower and follower.source == anchor.source and follower.root == anchor.root then return follower end
+                end
+            end, mayContinue)
+            if action then
+                Diagnostics.observe("action", { counter = "actionsBuilt" })
+                pending = { player = player, action = action, accepted = false }
+                local attempted, result = Transfers.enqueue(action, function()
+                    return mayContinue() and Transfers.isIdle(player)
+                end)
+                if not attempted then pending = nil; return "blocked" end
                 Diagnostics.observe("action", { counter = "addAttempts" })
-                local addResult = ISTimedActionQueue.add(action)
-                Diagnostics.observe("action", { counter = addResult == nil and "addNil" or "addPresent" })
-                return true
+                Diagnostics.observe("action", { counter = result == nil and "addNil" or "addPresent" })
+                pending.accepted = result ~= nil and result ~= false
+                local present = Transfers.isPending(player, action)
+                if present == true then pending.accepted = true end
+                if present == false then
+                    local accepted = pending.accepted
+                    settle()
+                    return accepted and "queued" or "rejected"
+                end
+                return pending.accepted and "queued" or "pending"
             end
         end
     end
-    return false
 end
 
 local function onPlayerUpdate(player)
+    if not Inventory.isLocalSinglePlayer(player) then return end
+    if pending and pending.player ~= player then pending = nil end
+    if not settle() then return end
     if not playerIsIdle(player) then return end
+    if not Transfers.isIdle(player) then return end
 
     ModelusAutoLoot._ticks = ModelusAutoLoot._ticks + 1
     if ModelusAutoLoot._ticks < ModelusAutoLoot.POLL_INTERVAL then return end
@@ -515,8 +519,9 @@ local function onPlayerUpdate(player)
     if not snapshot then Diagnostics.finishPoll("snapshot-nil"); return end
     primaryDiagnosticSnapshot = snapshot
     for _, root in ipairs(snapshot.roots) do
-        if tryQueueFromSource(player, root.container, snapshot) then
-            Diagnostics.finishPoll("queued")
+        local result = tryQueueFromSource(player, root.container, snapshot)
+        if result then
+            Diagnostics.finishPoll(result)
             primaryDiagnosticSnapshot = nil
             return
         end

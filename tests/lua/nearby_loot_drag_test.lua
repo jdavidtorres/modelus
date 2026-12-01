@@ -270,6 +270,63 @@ end)
 expect(mergeOne:canMergeAction(mergeTwo)
     and mergeOne.modelusNearbyToken == sameSourceBatch.token,
     "same-source native actions may merge within the same captured gesture token")
+do
+    local native = { Type = transferType }
+    function native:derive(name)
+        local derived = { Type = name }
+        derived.__index = derived
+        return setmetatable(derived, { __index = self })
+    end
+    function native:new(actor, item, source, target)
+        return setmetatable({ character = actor, item = item, srcContainer = source,
+            destContainer = target, maxTime = 1,
+            queueList = { { items = { item }, time = 1, type = item:getFullType() } } }, self)
+    end
+    function native:isValid() return true end
+    function native:canMergeAction(other)
+        return other.Type == self.Type and other.srcContainer == self.srcContainer
+            and other.destContainer == self.destContainer
+    end
+    local batchEnv = setmetatable({
+        ISInventoryTransferAction = native,
+        instanceof = function() return false end,
+        round = function(value) return value end,
+        isClient = function() return false end, isServer = function() return false end,
+        getSpecificPlayer = function() return player end,
+        require = function(name)
+            if name == "modelus-core/Numbers" then
+                return { isFinite = function(value) return type(value) == "number" and value == value
+                    and value ~= math.huge and value ~= -math.huge end }
+            end
+            return { isLocalSinglePlayer = function(actor) return actor == player end,
+                containsDirect = function(source, item) return source == sourceA and item == itemA end }
+        end,
+    }, { __index = _G })
+    function itemA:getFullType() return "Base.Bandage" end
+    function itemB:getFullType() return "Base.Bandage" end
+    function itemA:getWeight() return 0.05 end
+    function itemA:isFavorite() return false end
+    function itemA:isUnwanted() return false end
+    function itemA:getCount() return 1 end
+    function itemA:getContainer() return sourceA end
+    function sourceA:getItems() return { itemA } end
+    function sourceA:isRemoveItemAllowed() return true end
+    function destination:isItemAllowed() return true end
+    function destination:hasRoomFor() return true end
+    local batchChunk = assert(loadfile("mods/modelus/common/media/lua/client/modelus-core/InventoryTransfers.lua"))
+    setfenv(batchChunk, batchEnv)
+    local transfers = batchChunk()
+    local guarded = transfers.newGuardedBatch(player,
+        { item = itemA, source = sourceA, destination = destination, eligible = function() return true end },
+        function() return nil end, function() return true end)
+    expect(guarded and guarded.Type == "ModelusGuardedInventoryBatch"
+        and guarded.item:getFullType() == mergeOne.item:getFullType(),
+        "real guarded batch shares route and item type with the captured gesture")
+    expect(not guarded:canMergeAction(mergeOne) and not mergeOne:canMergeAction(guarded),
+        "guarded batch and same-route gesture reject merging in both leader orders")
+    expect(guarded:setOnComplete(function() end) == false and not guarded.onCompleteFunc,
+        "guarded batch rejects completion callbacks")
+end
 local unguardedMerge = {
     Type = transferType, character = player, item = itemB, srcContainer = sourceA,
     destContainer = destination,

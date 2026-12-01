@@ -1,6 +1,7 @@
 local assertions = 0
 local function expect(value, message) assertions = assertions + 1; assert(value, message) end
-local function list(values) return { size = function() return #values end, get = function(_, index) return values[index + 1] end } end
+local function list(values) return { size = function() return #values end, get = function(_, index) return values[index + 1] end,
+    isEmpty = function() return #values == 0 end } end
 local events, queued = {}, {}
 local player
 local nativeCounters = { starts = 0, transfers = 0, stops = 0, init = 0, fills = 0,
@@ -38,6 +39,9 @@ local function newItem(fullType, flags)
     function value:isBroken() return self.flags.broken == true end
     function value:isRotten() return self.flags.rotten == true end
     function value:getInventory() return self.inventory end
+    function value:getWeight() return self.flags.weight or 0.05 end
+    function value:getCount() return self.flags.count or 1 end
+    function value:isFavorite() return self.flags.favorite == true end
     return value
 end
 player = { inventory = inventory, modData = {}, num = 0 }
@@ -54,6 +58,8 @@ function player:getVehicle() return self.vehicle end
 function player:isPlayerMoving() return self.moving == true end
 function player:isAttacking() return self.attacking == true end
 function player:isStrafing() return self.strafing == true end
+local engineActions = {}
+function player:getCharacterActions() return list(engineActions) end
 function player:triggerMusicIntensityEvent() nativeCounters.music = nativeCounters.music + 1 end
 local root = container({})
 square = { objects = {}, moving = {}, world = {} }
@@ -101,9 +107,13 @@ end
 local base = {}
 function base:derive() local class = {}; class.__index = class; base.derived = class; return setmetatable(class, { __index = self }) end
 function base:new(character, item, source, destination)
-    return setmetatable({ character = character, item = item, srcContainer = source, destContainer = destination }, self)
+    return setmetatable({ character = character, item = item, srcContainer = source, destContainer = destination,
+        maxTime = 10, queueList = { { items = { item }, type = item:getFullType(), time = 10 } } }, self)
 end
-function base:isValid() return self.nativeValid ~= false and self.srcContainer:contains(self.item) end
+function base:isValid()
+    if self.item.flags.nativeError then error("native validation failed") end
+    return self.nativeValid ~= false and not self.item.flags.nativeFalse and self.srcContainer:contains(self.item)
+end
 function base:start() nativeCounters.starts = nativeCounters.starts + 1; self.didStart = true end
 function base:transferItem(item)
     nativeCounters.transfers = nativeCounters.transfers + 1
@@ -113,21 +123,31 @@ function base:transferItem(item)
     self.didTransfer = true
 end
 function base:perform()
-    if self:isValid() then self:transferItem(self.item) else self:forceStop() end
+    local group = table.remove(self.queueList, 1)
+    if group then
+        for _, item in ipairs(group.items) do
+            self.item = item
+            if not self:isValid() then break end
+            self:transferItem(item)
+        end
+    end
 end
+function base:update() end
+function base:playTransferCompleteSound() end
 function base:stop() self.didNativeStop = true end
 function base:forceStop() nativeCounters.stops = nativeCounters.stops + 1; self.stopped = true end
 function base:canMergeAction() return true end
 local queueBusy = false
-local queue = { add = function(action)
-        assert(action.modelusExpectedItem == action.item and action.modelusExpectedSource == action.srcContainer
-            and action.modelusExpectedRoot, "captured identity/source/root exist before queue insertion")
+local queue = { queues = { [player] = { queue = {} } }, add = function(action)
         queued[#queued + 1] = action
+        return true
     end,
     isPlayerDoingAction = function() return queueBusy end }
 local policyEnv = setmetatable({}, { __index = _G })
 local policy = assert(loadfile("mods/modelus/common/media/lua/shared/auto-loot/AutoLootPolicy.lua")); setfenv(policy, policyEnv); policy()
-local diagnosticEnv = setmetatable({}, { __index = _G })
+local diagnosticLines = {}
+local diagnosticEnv = setmetatable({ print = function(line) diagnosticLines[#diagnosticLines + 1] = line end },
+    { __index = _G })
 local diagnosticChunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-loot/AutoLootDiagnostics.lua")); setfenv(diagnosticChunk, diagnosticEnv); diagnosticChunk()
 local sourceEnv = setmetatable({ require = function() end, ISInventoryPage = nativePage,
     ModelusAutoLootDiagnostics = diagnosticEnv.ModelusAutoLootDiagnostics,
@@ -139,10 +159,13 @@ local env = setmetatable({ require = function() end, ModelusAutoLootSources = so
     ModelusAutoLootDiagnostics = diagnosticEnv.ModelusAutoLootDiagnostics,
     ModelusAutoLootPolicy = policyEnv.ModelusAutoLootPolicy, Events = events, ISInventoryPage = nativePage,
     ISInventoryTransferAction = base, ISTimedActionQueue = queue, isClient = function() return false end,
+    round = function(value, places) local n = 10 ^ places; return math.floor(value * n + 0.5) / n end,
+    isServer = function() return false end,
     instanceof = function(value, class) return class == "IsoObject" and value == rootObject
         or class == "Food" and value.flags.food
         or class == "InventoryContainer" and value.inventory ~= nil
-        or class == "InventoryItem" and value.fullType ~= nil end,
+        or class == "InventoryItem" and value.fullType ~= nil
+        or class == "DrainableComboItem" and value.flags.drainable == true or false end,
     getPlayerInventory = function(playerNum)
         if playerNum ~= 0 then return nil end
         return { isVisible = function() return true end,
@@ -311,32 +334,46 @@ expect(#ordered == 5 and ordered[1] == directFirst and ordered[2] == directSecon
     and ordered[3] == firstChild and ordered[4] == deepOrderItem and ordered[5] == secondBagChild,
     "candidate aggregation preserves direct-root order then depth-first bag order within the total cap")
 player.modData.modelusAutoLootAllowlist = "Base.Apple"
-local action = setmetatable({ character = player, item = child, srcContainer = bagContents,
-    destContainer = inventory, modelusExpectedItem = child, modelusExpectedSource = bagContents,
-    modelusExpectedRoot = root }, base.derived)
+local transfers = env.require("modelus-core/InventoryTransfers")
+local function makeAction(selected, source, expectedRoot, followers)
+    local function makeRecord(value)
+        return { item = value, source = source, destination = inventory, eligible = function(item)
+            return auto.canCollect(player, item, source, expectedRoot)
+        end }
+    end
+    local index = 0
+    return assert(transfers.newGuardedBatch(player, makeRecord(selected), function()
+        index = index + 1
+        if followers and followers[index] then return makeRecord(followers[index]) end
+    end, function()
+        return not auto.isPlayerUnavailable(player) and not player:isGhostMode()
+    end))
+end
+local action = makeAction(child, bagContents, root)
 expect(action:isValid(), "captured valid transfer action passes native and mod revalidation")
-expect(action:canMergeAction({}) == false, "Auto Loot transfer rejects native batching")
+expect(action:canMergeAction({}) == false, "Auto Loot batch rejects external action merging")
 bagContents.locked = true
-expect(not action:isValid(), "locked ancestor invalidates queued item")
+expect(not auto.canCollect(player, child, bagContents, root), "locked ancestor invalidates queued item")
 bagContents.locked = false
 bagContents.removable = false
-expect(not action:isValid(), "ancestor removal permission is checked for selected item")
+expect(not auto.canCollect(player, child, bagContents, root), "ancestor removal permission is checked for selected item")
 bagContents.removable = true
 inventory.room = false
-expect(not action:isValid(), "destination capacity remains enforced")
+expect(not auto.canCollect(player, child, bagContents, root), "destination capacity remains enforced")
 inventory.room = true
 player.vehicle = {}
-expect(not action:isValid(), "player entering vehicle invalidates transfer")
+expect(not auto.canCollect(player, child, bagContents, root), "player entering vehicle invalidates transfer")
 player.vehicle = nil
 action:start()
 expect(action.didStart == true, "valid action delegates to the native start callback")
 local nestedSibling = bagContents.items[2]
-action:transferItem(child)
+action:perform()
 expect(action.didTransfer == true and not bagContents:contains(child) and inventory:contains(child),
     "native transfer mutation moves only the selected nested item from its actual child container")
 expect(bagContents.items[1] == nestedSibling and root:contains(bag),
     "native transfer leaves the unselected bag and sibling nested contents unchanged")
 local before = #queued
+nativeCounters.ui = 0
 auto._ticks = 59
 for _, state in ipairs({ "dead", "vehicle", "moving", "ghost", "busy", "nonzero" }) do
     if state == "vehicle" then player.vehicle = {}
@@ -386,9 +423,7 @@ local function freshRaceAction()
     local selected = newItem("Base.Apple"); selected.container = nested; nested.items = { selected }
     raceRoot.items = { bag }
     discoverableRoots[#discoverableRoots + 1] = raceRoot
-    local action = setmetatable({ character = player, item = selected, srcContainer = nested,
-        destContainer = inventory, modelusExpectedItem = selected, modelusExpectedSource = nested,
-        modelusExpectedRoot = raceRoot }, base.derived)
+    local action = makeAction(selected, nested, raceRoot)
     return action, raceRoot, bag, nested, selected
 end
 
@@ -453,12 +488,12 @@ for _, phase in ipairs({ "before-start", "after-start" }) do
         local sourceBefore, destinationBefore = #nested.items, #inventory.items
         if phase == "before-start" then
             action:start()
-            expect(nativeCounters.starts == 0 and action.stopped and action.modelusAborted
-                and nativeCounters.stops == 1, "pre-start race blocks native start: " .. row[1])
+            action:perform()
+            expect(nativeCounters.starts == 0 and nativeCounters.transfers == 0
+                and nativeCounters.stops == 0, "pre-start race blocks native start: " .. row[1])
         else
-            if index % 2 == 0 then action:perform() else action:transferItem(selected) end
-            expect(nativeCounters.transfers == 0 and action.stopped
-                and (index % 2 == 0 or action.modelusAborted) and nativeCounters.stops == 1,
+            action:perform()
+            expect(nativeCounters.transfers == 0 and nativeCounters.stops == 0,
                 "post-start race blocks native transfer: " .. row[1])
         end
         expect(#nested.items == sourceBefore and #inventory.items == destinationBefore,
@@ -470,12 +505,12 @@ local identityAction, _, _, _, identityItem = freshRaceAction()
 identityAction.item = newItem("Base.Pear")
 nativeCounters.starts = 0
 identityAction:start()
-expect(nativeCounters.starts == 0 and identityAction.stopped, "replaced action item cannot start")
+expect(nativeCounters.starts == 1 and identityAction.item == identityItem, "replaced display item is restored to captured identity")
 identityAction, _, _, _, identityItem = freshRaceAction()
 identityAction:start()
 local unexpectedItem = newItem("Base.Apple")
 identityAction:transferItem(unexpectedItem)
-expect(nativeCounters.transfers == 0 and identityAction.stopped, "transferItem cannot transfer an uncaptured item identity")
+expect(nativeCounters.transfers == 0, "transferItem cannot transfer an uncaptured item identity")
 identityAction, _, _, _, identityItem = freshRaceAction()
 identityAction:start()
 identityAction:stop()
@@ -483,7 +518,8 @@ expect(identityAction.didNativeStop == true, "native stop cleanup remains inheri
 
 local nativeDenied, _, _, _, nativeDeniedItem = freshRaceAction()
 nativeDenied.nativeValid = false
-expect(not nativeDenied:isValid(), "native base isValid rejection is retained after mod guards accept")
+nativeDenied:perform()
+expect(not transfers.batchAttempted(nativeDenied, nativeDeniedItem), "native base isValid rejection prevents delegation")
 
 do
     local storage = {}
@@ -509,11 +545,11 @@ do
         end
         expect(lootContainers.writeDisabled(raceRoot, "Modelus.AutoLoot.DisabledV1", true), "disable captured root")
         if phase == "before-start" then
-            expect(not action:isValid(), "disabled root invalidates queued action")
+            expect(not auto.canCollect(player, item, action.srcContainer, raceRoot), "disabled root invalidates queued item")
             action:start()
             expect(nativeCounters.starts == 0, "disabled root suppresses native start")
         else
-            action:transferItem(item)
+            action:perform()
             expect(nativeCounters.transfers == 0, "disabled root suppresses native transfer")
         end
         removeDiscoveredRoot(raceRoot)
@@ -593,7 +629,7 @@ end
 
 local orderedItems = {}
 root.items = {}
-for index = 1, 4 do
+for index = 1, 19 do
     orderedItems[index] = newItem("Base.Apple"); orderedItems[index].container = root
     root.items[#root.items + 1] = orderedItems[index]
 end
@@ -607,8 +643,8 @@ for index = 1, 4 do
 end
 root.items[#root.items + 1] = capBag
 local capped = auto.selectCandidates(player, root)
-expect(#capped == 5 and capped[1] == orderedItems[1] and capped[4] == orderedItems[4]
-    and capped[5] == capBagContents.items[1], "five-candidate cap aggregates direct and nested items in direct-first order")
+expect(#capped == 20 and capped[1] == orderedItems[1] and capped[19] == orderedItems[19]
+    and capped[20] == capBagContents.items[1], "twenty-candidate cap aggregates direct and nested items in direct-first order")
 
 local vehicleRoot = container({})
 local vehiclePart = { getItemContainer = function() return vehicleRoot end }
@@ -635,14 +671,14 @@ local function pollUnopenedRoot(generatedItems, expectedItem, expectedSource, la
     events.OnPlayerUpdate.callback(player)
     expect(#queued == queueBefore + 1, label .. " is initialized before traversal and queued")
     local action = queued[#queued]
-    expect(action.modelusExpectedItem == expectedItem
-        and action.modelusExpectedSource == (expectedSource or unopened),
+    expect(transfers.batchItems(action)[1] == expectedItem
+        and action.srcContainer == (expectedSource or unopened),
         label .. " captures generated item and actual child source")
     local expected = { nativeCounters.init, nativeCounters.fills, nativeCounters.music, nativeCounters.floorGet,
         nativeCounters.floorClear, nativeCounters.floorAdd, nativeCounters.floorRemove, nativeCounters.ui }
     expect(action:isValid(), label .. " action validates against a fresh readonly scan")
     action:start()
-    if expectedSource == nil then action:perform() else action:transferItem(expectedItem) end
+    action:perform()
     expect(nativeCounters.init == expected[1] and nativeCounters.fills == expected[2]
         and nativeCounters.music == expected[3] and nativeCounters.floorGet == expected[4]
         and nativeCounters.floorClear == expected[5] and nativeCounters.floorAdd == expected[6]
@@ -666,6 +702,262 @@ local nestedRoot, nestedAction = pollUnopenedRoot({ generatedBag }, generatedChi
 expect(generatedBag.container == nestedRoot and nestedAction.srcContainer == generatedChildContainer
     and not generatedChildContainer:contains(generatedChild) and inventory:contains(generatedChild),
     "generated nested transfer moves the child, never the bag proxy")
+
+do
+    local massRoot = container({})
+    local originals = {}
+    discoverableRoots = { massRoot }
+    neighborSquare.objects, neighborSquare.vehicle, neighborSquare.reachable = {}, nil, true
+    player.dead, player.ghost, player.moving, player.vehicle, player.num = false, false, false, nil, 0
+    player.modData.modelusAutoLootAllowlist = "Base.Nails"
+    inventory.allowed, inventory.room = true, true
+    for i = 1, 100 do
+        local nail = newItem("Base.Nails")
+        nail.container = massRoot
+        massRoot.items[i], originals[i] = nail, nail
+    end
+    local beforeAdds = #queued
+    local oldAdd = queue.add
+    queue.add = function(batch)
+        queued[#queued + 1] = batch
+        queue.queues[player].queue[1] = batch
+        return true
+    end
+    auto._ticks = 0
+    for _ = 1, 59 do events.OnPlayerUpdate.callback(player) end
+    expect(#queued == beforeAdds, "mass poll makes no add before tick 60")
+    for cycle = 1, 5 do
+        events.OnPlayerUpdate.callback(player)
+        expect(#queued == beforeAdds + cycle, "one group added on eligible cycle " .. cycle)
+        local batch = queued[#queued]
+        local members = transfers.batchItems(batch)
+        expect(#members == 20, "mass group has exactly twenty originals")
+        for index, value in ipairs(members) do
+            expect(value == originals[(cycle - 1) * 20 + index], "mass group retains ordered identity")
+        end
+        for _ = 1, 61 do events.OnPlayerUpdate.callback(player) end
+        expect(#queued == beforeAdds + cycle, "Lua-only pending blocks another add")
+        queue.queues[player].queue[1] = nil
+        engineActions[1] = { getTable = function() return batch end }
+        for _ = 1, 61 do events.OnPlayerUpdate.callback(player) end
+        expect(#queued == beforeAdds + cycle, "engine-only pending blocks another add")
+        batch:perform()
+        local summary = transfers.batchSummary(batch)
+        expect(summary.attempted == 20 and summary.moved == 20, "every original moved in mass group")
+        engineActions[1] = nil
+        if cycle < 5 then for _ = 1, 59 do events.OnPlayerUpdate.callback(player) end end
+    end
+    for _, value in ipairs(originals) do
+        expect(inventory:contains(value) and not massRoot:contains(value), "exact mass identity ends in inventory")
+    end
+    expect(#massRoot.items == 0 and #queued == beforeAdds + 5, "five groups move all and only the originals")
+    queue.add = oldAdd
+end
+
+do
+    local oldAdd = queue.add
+    local live = queue.queues[player].queue
+    local function setup(items)
+        local source = container({})
+        discoverableRoots = { source }
+        player.modData.modelusAutoLootAllowlist = "Base.Nails"
+        for _, value in ipairs(items) do value.container = source; source.items[#source.items + 1] = value end
+        return source
+    end
+    local function poll()
+        auto._ticks = 59
+        events.OnPlayerUpdate.callback(player)
+        return queued[#queued]
+    end
+    local function clear()
+        live[1] = nil
+        events.OnPlayerUpdate.callback(player)
+    end
+    queue.add = function(batch) queued[#queued + 1] = batch; live[1] = batch; return true end
+    for _, flags in ipairs({ { count = 100 }, { drainable = true } }) do
+        local one = newItem("Base.Nails", flags)
+        local source = setup({ one })
+        local batch = poll()
+        expect(#transfers.batchItems(batch) == 1 and transfers.batchItems(batch)[1] == one,
+            "count-100 or drainable original submits a one-original action")
+        batch:perform()
+        expect(one.container == inventory and not source:contains(one), "singleton original moves intact")
+        if flags.count then expect(one:getCount() == 100 and transfers.batchSummary(batch).movedUnits == 100,
+            "count-100 singleton preserves and reports its count") end
+        clear()
+    end
+    for _, failure in ipairs({ "nativeFalse", "nativeError", "external", "expired" }) do
+        local first, rejected, last = newItem("Base.Nails"), newItem("Base.Nails"), newItem("Base.Nails")
+        local source = setup({ first, rejected, last })
+        local batch = poll()
+        expect(#transfers.batchItems(batch) == 3, "three originals admitted before " .. failure)
+        if failure == "external" then
+            table.remove(source.items, 2)
+            rejected.container = container({ rejected })
+        elseif failure == "expired" then rejected.flags.broken = true
+        else rejected.flags[failure] = true end
+        batch:perform()
+        expect(first.container == inventory and last.container == inventory,
+            "invalid middle original does not suppress siblings: " .. failure)
+        expect(rejected.container ~= inventory and not transfers.batchMoved(batch, rejected)
+            and not transfers.batchAttempted(batch, rejected), "rejected original is not moved: " .. failure)
+        clear()
+    end
+    local first, second = newItem("Base.Nails"), newItem("Base.Nails")
+    local source = setup({ first, second })
+    local batch = poll()
+    source.removable = false
+    batch:perform()
+    expect(first.container == source and second.container == source,
+        "source revocation after enqueue prevents all movement")
+    clear()
+
+    local denied, allowed = newItem("Base.Nails"), newItem("Base.Nails")
+    source = setup({ denied, allowed })
+    local originalAllowed, originalRoom = inventory.isItemAllowed, inventory.hasRoomFor
+    inventory.isItemAllowed = function(_, value) return value ~= denied end
+    batch = poll()
+    expect(#transfers.batchItems(batch) == 1 and transfers.batchItems(batch)[1] == allowed,
+        "destination-denied candidate cannot join group")
+    batch:perform(); clear()
+    inventory.isItemAllowed = originalAllowed
+    local roomDenied, roomAllowed = newItem("Base.Nails"), newItem("Base.Nails")
+    setup({ roomDenied, roomAllowed })
+    inventory.hasRoomFor = function(_, _, value) return value ~= roomDenied end
+    batch = poll()
+    expect(#transfers.batchItems(batch) == 1 and transfers.batchItems(batch)[1] == roomAllowed,
+        "capacity-denied candidate cannot join group")
+    batch:perform(); clear()
+    inventory.hasRoomFor = originalRoom
+
+    local nestedRoot = container({})
+    local left, right = container({}), container({})
+    local leftBag, rightBag = newItem("Base.Bag"), newItem("Base.Bag")
+    leftBag.inventory, rightBag.inventory = left, right
+    leftBag.container, rightBag.container = nestedRoot, nestedRoot
+    left.parentItem, right.parentItem = leftBag, rightBag
+    local leftOne, leftTwo, rightOne = newItem("Base.Nails"), newItem("Base.Nails"), newItem("Base.Nails")
+    leftOne.container, leftTwo.container, rightOne.container = left, left, right
+    left.items, right.items, nestedRoot.items = { leftOne, leftTwo }, { rightOne }, { leftBag, rightBag }
+    discoverableRoots = { nestedRoot }
+    batch = poll()
+    local nestedMembers = transfers.batchItems(batch)
+    expect(batch.srcContainer == left and #nestedMembers == 2 and nestedMembers[1] == leftOne
+        and nestedMembers[2] == leftTwo, "sibling nested sources never mix despite sharing a root")
+    batch:perform()
+    expect(leftOne.container == inventory and leftTwo.container == inventory and rightOne.container == right,
+        "only originals from captured direct nested source move")
+    clear()
+
+    local optItem = newItem("Base.Nails")
+    local optRoot = setup({ optItem })
+    local preference = {}
+    function rootObject:getModData() return preference end
+    function rootObject:hasModData() return true end
+    function rootObject:getSquare() return square end
+    function rootObject:getObjectIndex() return 0 end
+    function rootObject:getContainerIndex(value)
+        for index, current in ipairs(discoverableRoots) do if current == value then return index - 1 end end
+        return -1
+    end
+    function optRoot:getVehiclePart() return nil end
+    function optRoot:getParent() return rootObject end
+    function optRoot:getType() return "crate" end
+    batch = poll()
+    expect(env.require("modelus-core/LootContainers").writeDisabled(
+        optRoot, "Modelus.AutoLoot.DisabledV1", true), "disable root after batch enqueue")
+    batch:perform()
+    expect(optItem.container == optRoot and not transfers.batchAttempted(batch, optItem),
+        "root opt-out after enqueue prevents the original move")
+    clear()
+
+    local a, b = newItem("Base.Nails"), newItem("Base.Nails")
+    local firstRoot, secondRoot = setup({ a }), container({ b })
+    b.container = secondRoot
+    discoverableRoots = { firstRoot, secondRoot }
+    local attempts = 0
+    queue.add = function() attempts = attempts + 1; return false end
+    poll()
+    expect(attempts == 1 and a.container == firstRoot and b.container == secondRoot,
+        "rejected add is one attempt and does not fall through to next root")
+    queue.add = oldAdd
+end
+
+do
+    local live = queue.queues[player].queue
+    local oldAdd = queue.add
+    local function prepare()
+        live[1], engineActions[1] = nil, nil
+        diagnosticEnv.ModelusAutoLootDiagnostics.reset()
+        for i = #diagnosticLines, 1, -1 do diagnosticLines[i] = nil end
+        player.dead, player.ghost, player.moving, player.vehicle, player.num = false, false, false, nil, 0
+        player.modData.modelusAutoLootAllowlist = "Base.Nails"
+        inventory.allowed, inventory.room = true, true
+        local source = container({})
+        for i = 1, 3 do
+            local value = newItem("Base.Nails")
+            value.container = source
+            source.items[i] = value
+        end
+        discoverableRoots = { source }
+        neighborSquare.objects, neighborSquare.vehicle, neighborSquare.reachable = {}, nil, true
+        auto._ticks = 59
+        return source
+    end
+    local function batches()
+        local lines = {}
+        for _, line in ipairs(diagnosticLines) do
+            if line:find("stage=batch.result", 1, true) then lines[#lines + 1] = line end
+        end
+        return lines
+    end
+    local function checkFields(line, fields)
+        expect(line ~= nil, "Auto Loot settlement emits a batch line")
+        for key, value in pairs(fields) do
+            expect(line:match("%f[%w]" .. key .. "=([^%s]+)") == tostring(value),
+                "Auto Loot settlement field " .. key)
+        end
+    end
+    local source = prepare()
+    queue.add = function(batch) live[1] = batch; return true end
+    events.OnPlayerUpdate.callback(player)
+    local action = live[1]
+    expect(action and #transfers.batchItems(action) == 3, "production queues three originals")
+    action:perform()
+    live[1] = nil
+    events.OnPlayerUpdate.callback(player)
+    expect(#batches() == 1 and #source.items == 0, "accepted batch settles once after real movement")
+    checkFields(batches()[1], {actions=1, itemType="Base.Nails", objects=3,
+        attempted=3, moved=3, units=3, movedUnits=3})
+
+    source = prepare()
+    local adds = 0
+    queue.add = function() adds = adds + 1; return false end
+    events.OnPlayerUpdate.callback(player)
+    expect(adds == 1 and #source.items == 3 and #batches() == 1,
+        "definitively rejected add settles once without movement")
+    checkFields(batches()[1], {actions=0, itemType="Base.Nails", objects=3,
+        attempted=0, moved=0, units=3, movedUnits=0})
+
+    prepare()
+    adds = 0
+    queue.add = function() adds = adds + 1; return true end
+    local originalEnqueue = transfers.enqueue
+    local enqueueCalls = 0
+    transfers.enqueue = function(action, predicate)
+        enqueueCalls = enqueueCalls + 1
+        player.ghost = true
+        local attempted, result = originalEnqueue(action, predicate)
+        player.ghost = false
+        return attempted, result
+    end
+    events.OnPlayerUpdate.callback(player)
+    transfers.enqueue = originalEnqueue
+    expect(enqueueCalls == 1 and adds == 0 and #batches() == 0,
+        "failed submit predicate emits no batch line")
+    queue.add = oldAdd
+end
+
 local function isolatedRace(baselineDirectory, options)
     options = options or {}
     local stats = { starts = 0, transfers = 0, stops = 0, ui = 0, ownership = 0, locks = 0,
@@ -707,7 +999,8 @@ local function isolatedRace(baselineDirectory, options)
     local containerSequence, listSequence = 0, 0
     local function itemsList(values)
         listSequence = listSequence + 1
-        local result = { size = function() return #values end, get = function(_, index) return values[index + 1] end }
+        local result = { size = function() return #values end, get = function(_, index) return values[index + 1] end,
+            isEmpty = function() return #values == 0 end }
         traceObject("list-" .. tostring(listSequence), result)
         return result
     end
@@ -757,6 +1050,7 @@ local function isolatedRace(baselineDirectory, options)
     function actor:isPlayerMoving() if options.errorGate == "moving" then error("moving getter failed") end return self.moving == true end
     function actor:isAttacking() return false end
     function actor:isStrafing() return false end
+    function actor:getCharacterActions() return itemsList({}) end
     function actor:triggerMusicIntensityEvent() end
     local current = { objects = {}, statics = {}, world = {}, traceId = "square-current" }
     local neighbor = { objects = {}, statics = {}, world = {}, reachable = true, traceId = "square-neighbor" }
@@ -816,6 +1110,9 @@ local function isolatedRace(baselineDirectory, options)
     function item:isUnwanted() return false end
     function item:isBroken() return false end
     function item:isRotten() return false end
+    function item:getWeight() return 0.05 end
+    function item:getCount() return 1 end
+    function item:isFavorite() return false end
     traceObject("item", item)
     source.items = { item }
     if options.directItem then root.items, item.container, source.items = { item }, root, {} end
@@ -842,9 +1139,7 @@ local function isolatedRace(baselineDirectory, options)
     local events = {}
     events.OnPlayerUpdate = { Add = function(fn) events.OnPlayerUpdate.callback = fn end }
     events.OnFillInventoryObjectContextMenu = { Add = function(fn) events.OnFillInventoryObjectContextMenu.callback = fn end }
-    local queue = { add = function(action)
-            assert(action.modelusExpectedItem == action.item and action.modelusExpectedSource == action.srcContainer
-                and action.modelusExpectedRoot and action:isValid(), "isolated race queues a valid captured action")
+    local queue = { queues = { [actor] = { queue = {} } }, add = function(action)
             stats.queueAdds = stats.queueAdds + 1
             stats.queuedIds[#stats.queuedIds + 1] = action.item.id or "unknown"
             if options.queueReturn then return "present" end
@@ -857,7 +1152,8 @@ local function isolatedRace(baselineDirectory, options)
     end
     function nativeAction:new(character, selected, from, into)
         local action = setmetatable({ character = character, item = selected, traceId = "action",
-            srcContainer = from, destContainer = into }, self)
+            srcContainer = from, destContainer = into, maxTime = 10,
+            queueList = { { items = { selected }, type = selected:getFullType(), time = 10 } } }, self)
         if options.baseFalse then action.nativeValid = false end
         return action
     end
@@ -871,7 +1167,16 @@ local function isolatedRace(baselineDirectory, options)
         for index, value in ipairs(self.srcContainer.items) do if value == selected then table.remove(self.srcContainer.items, index); break end end
         selected.container = self.destContainer; self.destContainer.items[#self.destContainer.items + 1] = selected
     end
-    function nativeAction:perform() if self:isValid() then self:transferItem(self.item) else self:forceStop() end end
+    function nativeAction:perform()
+        local group = table.remove(self.queueList, 1)
+        if group then for _, value in ipairs(group.items) do
+            self.item = value
+            if not self:isValid() then break end
+            self:transferItem(value)
+        end end
+    end
+    function nativeAction:update() end
+    function nativeAction:playTransferCompleteSound() end
     function nativeAction:forceStop() stats.stops = stats.stops + 1; self.stopped = true end
     traceObject("action-native", nativeAction)
     local nativePage = { floorContainer = { [1] = box({}) } }
@@ -908,6 +1213,8 @@ local function isolatedRace(baselineDirectory, options)
                 or class == "InventoryItem" and value.fullType ~= nil
         end,
         getSpecificPlayer = function() return actor end, getText = function(value) return value end,
+        round = function(value, places) local n = 10 ^ places; return math.floor(value * n + 0.5) / n end,
+        isServer = function() return false end,
         print = function(line) diagnosticLines[#diagnosticLines + 1] = line end,
         isClient = function() nativeTrace[#nativeTrace + 1] = "global.isClient"; return false end,
         ISInventoryPaneContextMenu = { getContainers = function() stats.ui = stats.ui + 1; error("UI called") end },
@@ -918,9 +1225,18 @@ local function isolatedRace(baselineDirectory, options)
     setfenv(chunk, env); chunk()
     if options.validationFalse then env.ModelusAutoLoot.canCollect = function() return false end end
     if options.validationError then env.ModelusAutoLoot.canCollect = function() error("validation failure") end end
-    local action = setmetatable({ character = actor, item = item, traceId = "action", srcContainer = source,
-        destContainer = inventory, modelusExpectedItem = item, modelusExpectedSource = source,
-        modelusExpectedRoot = root }, nativeAction.derived)
+    local action
+    if baselineDirectory then
+        action = setmetatable({ character = actor, item = item, traceId = "action", srcContainer = source,
+            destContainer = inventory, modelusExpectedItem = item, modelusExpectedSource = source,
+            modelusExpectedRoot = root }, nativeAction.derived)
+    else
+        local batchTransfers = env.require("modelus-core/InventoryTransfers")
+        action = batchTransfers.newGuardedBatch(actor, {
+            item = item, source = source, destination = inventory,
+            eligible = function(value) return env.ModelusAutoLoot.canCollect(actor, value, source, root) end,
+        }, function() end, function() return not env.ModelusAutoLoot.isPlayerUnavailable(actor) end)
+    end
     if not options.skipInitialQueue then queue.add(action) end
     stats.starts, stats.transfers, stats.stops = 0, 0, 0
     return { stats = stats, trace = nativeTrace, diagnostics = diagnosticLines,
@@ -969,8 +1285,8 @@ local isolatedMutations = {
     { "player dead", function(f) f.actor.dead = true end },
     { "player in vehicle", function(f) f.actor.vehicle = {} end },
     { "player moving", function(f) f.actor.moving = true end },
-    { "expected source changed", function(f) f.action.modelusExpectedSource = f.root end },
-    { "expected root changed", function(f) f.action.modelusExpectedRoot = f.source end }
+    { "expected source changed", function(f) f.action.srcContainer = f.root end },
+    { "expected root changed", function(f) f.root.parentItem = f.bag end }
 }
 for phaseIndex, phase in ipairs({ "before start", "after start" }) do
     for mutationIndex, mutation in ipairs(isolatedMutations) do
@@ -981,11 +1297,12 @@ for phaseIndex, phase in ipairs({ "before start", "after start" }) do
         local sourceCount, destinationCount = #fixture.source.items, #fixture.inventory.items
         if phaseIndex == 1 then
             fixture.action:start()
-            expect(fixture.stats.starts == 0 and fixture.action.stopped and fixture.stats.stops == 1,
+            fixture.action:perform()
+            expect(fixture.stats.starts == 0 and fixture.stats.transfers == 0 and fixture.stats.stops == 0,
                 "isolated pre-start race blocks native start: " .. mutation[1])
         else
-            if mutationIndex % 2 == 0 then fixture.action:perform() else fixture.action:transferItem(fixture.item) end
-            expect(fixture.stats.transfers == 0 and fixture.action.stopped and fixture.stats.stops == 1,
+            fixture.action:perform()
+            expect(fixture.stats.transfers == 0 and fixture.stats.stops == 0,
                 "isolated post-start race blocks native transfer: " .. mutation[1])
         end
         expect(#fixture.source.items == sourceCount and #fixture.inventory.items == destinationCount

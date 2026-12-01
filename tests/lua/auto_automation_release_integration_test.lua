@@ -62,8 +62,10 @@ local function item(fullType, category, bag)
     function value:isFavorite() return false end
     function value:isHumanCorpse() return false end
     function value:getIsCraftingConsumed() return false end
-    function value:getActualWeight() return 1 end
-    function value:getUnequippedWeight() return 1 end
+    function value:getWeight() return 0.05 end
+    function value:getActualWeight() return 0.05 end
+    function value:getUnequippedWeight() return 0.05 end
+    function value:getCount() return 1 end
     function value:hasModData() return next(self.data) ~= nil end
     function value:getModData() return self.data end
     return value
@@ -88,7 +90,7 @@ put(root, bag)
 local existing = item("Base.Apple", "Food")
 put(bag.inventory, existing)
 local engine = {}
-player = { data = { modelusAutoLootAllowlist = "Base.Apple" } }
+player = { data = { modelusAutoLootAllowlist = "Base.Apple|Base.Nails" } }
 function player:getInventory() return root end
 function player:getModData() return self.data end
 function player:getPlayerNum() return 0 end
@@ -130,8 +132,10 @@ put(disabled, disabledDirect)
 put(disabled, disabledRemaining)
 put(disabled, nestedBag)
 put(nestedBag.inventory, disabledNested)
-local acquired = item("Base.Apple", "Food")
+local acquired = item("Base.Nails", "Food")
+local acquiredSecond = item("Base.Nails", "Food")
 put(enabled, acquired)
+put(enabled, acquiredSecond)
 square = {}
 local cell = {}
 function cell:getGridSquare(x, y, z) if x == 0 and y == 0 and z == 0 then return square end end
@@ -184,17 +188,29 @@ function native:derive(name)
 end
 function native:new(character, value, source, destination)
     return setmetatable({ character = character, item = value, srcContainer = source,
-        destContainer = destination, queueList = { { items = { value } } } }, self)
+        destContainer = destination, maxTime = 10,
+        queueList = { { items = { value }, type = value:getFullType(), time = 10 } } }, self)
 end
 function native:isValid() return self.srcContainer:contains(self.item) end
 function native:start() end
 function native:update() end
 function native:perform()
-    if #self.queueList > 0 then self:transferItem(self.item) end
+    local group = table.remove(self.queueList, 1)
+    if group then
+        for _, value in ipairs(group.items) do
+            self.item = value
+            if not self:isValid() then break end
+            self:transferItem(value)
+        end
+    end
 end
 function native:transferItem(value) move(value, self.srcContainer, self.destContainer) end
 function native:forceStop() error("unexpected force stop") end
-function native:canMergeAction() return false end
+function native:canMergeAction(other)
+    return self.Type == other.Type and self.srcContainer == other.srcContainer
+        and self.destContainer == other.destContainer and self.allowMissingItems == other.allowMissingItems
+        and not self.onCompleteFunc and not other.onCompleteFunc
+end
 local nativeMenu = { getContainers = function() return {} end }
 for _, name in ipairs({ "onEjectMagazine", "onInsertMagazine", "onRackGun",
         "onLoadBulletsIntoFirearm", "onUnloadBulletsFromFirearm", "onLoadBulletsInMagazine",
@@ -222,6 +238,7 @@ local env = setmetatable({
     ISDropWorldItemAction = constructor, ISInventoryTransferUtil = { newInventoryTransferAction = function() end },
     ISInventoryPage = { GetFloorContainer = function() return floor end, checkExplored = function() end },
     isClient = function() return false end, isServer = function() return false end,
+    round = function(value, places) local n = 10 ^ places; return math.floor(value * n + 0.5) / n end,
     getSpecificPlayer = function(num) if num == 0 then return player end end,
     getPlayerLoot = function() return { controlsUI = { getDisplayedContainer = function() return displayed end } } end,
     getPlayerInventory = function() return { isVisible = function() return true end,
@@ -292,30 +309,42 @@ selected = acquired
 local typeMenu = menu()
 displayed = enabled
 dispatch(events.OnFillInventoryObjectContextMenu, 0, typeMenu, { acquired })
-expect(option(typeMenu, "ContextMenu_ModelusAutoLootStop Base.Apple") ~= nil,
+expect(option(typeMenu, "ContextMenu_ModelusAutoLootStop Base.Nails") ~= nil,
     "existing type allowlist menu remains available")
 selected = nil
 for _ = 1, 60 do lootUpdate(player) end
 expect(#queueApi.history == 1 and queue.current and queue.current.item == acquired,
     "Auto Loot skips disabled root and queues enabled item")
+expect(#queue.current.queueList == 1 and #queue.current.queueList[1].items == 2
+    and queue.current.queueList[1].items[1] == acquired and queue.current.queueList[1].items[2] == acquiredSecond,
+    "one Loot action seeds both original nails")
+expect(env.ModelusAutoTidyRuntime.transactions[player] == nil and env.ModelusAutoTidyRuntime.context == nil,
+    "automatic acquisition is external to Tidy transactions")
 expect(#queue.queue == 1 and #engine == 1 and engine[1]:getTable() == queue.current,
     "acquisition is present in both native-shaped queues")
-local carried = item("Base.Apple", "Food")
-put(root, carried)
 for _ = 1, 30 do tidyUpdate(player) end
 expect(#queueApi.history == 1 and queue.current.item == acquired,
     "routing does not enqueue while acquisition remains pending")
 finish()
-expect(acquired.container == root and root:contains(acquired), "acquisition reaches root by exact identity")
+expect(acquired.container == root and root:contains(acquired) and acquiredSecond.container == root
+    and root:contains(acquiredSecond), "both acquired nails reach root by exact identity")
+local carried = item("Base.Apple", "Food")
+put(root, carried)
 for _ = 1, 30 do tidyUpdate(player) end
 expect(#queueApi.history == 2 and queue.current and queue.current.destContainer == bag.inventory,
     "first root item routes to equipped bag")
+expect(#queue.current.queueList == 1 and #queue.current.queueList[1].items == 2
+    and queue.current.queueList[1].items[1] == acquired and queue.current.queueList[1].items[2] == acquiredSecond,
+    "one idle Tidy action routes the same original nails")
+expect(env.ModelusAutoTidyRuntime.transactions[player] == nil and env.ModelusAutoTidyRuntime.context == nil,
+    "category routing is external and creates no borrow transaction")
 finish()
 for _ = 1, 30 do tidyUpdate(player) end
 expect(#queueApi.history == 3 and queue.current and queue.current.destContainer == bag.inventory,
     "second root item routes independently")
 finish()
-expect(acquired.container == bag.inventory and carried.container == bag.inventory, "both exact items filed")
+expect(acquired.container == bag.inventory and acquiredSecond.container == bag.inventory
+    and carried.container == bag.inventory, "all exact items filed")
 move(disabledDirect, disabled, root)
 for _ = 1, 30 do tidyUpdate(player) end
 expect(#queueApi.history == 4 and queue.current.item == disabledDirect, "manual pickup remains routable")
@@ -329,7 +358,7 @@ local counts = {}
 for _, entry in ipairs(moves) do
     if entry.destination == bag.inventory then counts[entry.item] = (counts[entry.item] or 0) + 1 end
 end
-expect(counts[acquired] == 1 and counts[carried] == 1 and counts[disabledDirect] == 1,
+expect(counts[acquired] == 1 and counts[acquiredSecond] == 1 and counts[carried] == 1 and counts[disabledDirect] == 1,
     "each matching root item enters the bag exactly once")
 expect(#queue.queue == 0 and #engine == 0 and queue.current == nil, "both queues settle")
 return assertions

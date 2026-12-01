@@ -3,6 +3,7 @@ local Categories = require "modelus-core/InventoryCategories"
 local Selection = require "modelus-core/ItemSelection"
 local Transfers = require "modelus-core/InventoryTransfers"
 local Tables = require "modelus-core/Tables"
+local traceOk, Trace = pcall(require, "auto-tidy/AutoTidyDiagnostics")
 local Routing = {}
 local states = {}
 local DATA_KEY = "modelusAutoTidyCategories"
@@ -54,6 +55,8 @@ function Routing.canInstall()
     return type(ISInventoryPane) == "table" and type(ISInventoryPane.getActualItems) == "function"
         and type(ISContextMenu) == "table" and type(ISContextMenu.getNew) == "function"
         and type(ISInventoryTransferAction) == "table" and type(ISInventoryTransferAction.derive) == "function"
+        and type(ISInventoryTransferAction.new) == "function" and type(ISInventoryTransferAction.perform) == "function"
+        and type(ISInventoryTransferAction.transferItem) == "function" and type(Transfers.newGuardedBatch) == "function"
         and type(ISTimedActionQueue) == "table" and type(ISTimedActionQueue.add) == "function"
         and type(ISTimedActionQueue.queues) == "table" and type(getScriptManager) == "function"
 end
@@ -129,16 +132,50 @@ end
 local function settle(player, current)
     local pending = current.pending
     if not pending then return true end
-    if Transfers.isPending(player, pending.action) ~= false then return false end
+    local present = Transfers.isPending(player, pending.action)
+    if present == true then pending.accepted = true end
+    if present ~= false then return false end
     current.pending = nil
-    if Inventory.containsDirect(pending.destination, pending.item) then
-        current.failed[pending.item] = nil
-    elseif Inventory.containsDirect(pending.source, pending.item) then
-        current.failed[pending.item] = pending.fingerprint
-    else
-        current.failed[pending.item] = nil
+    for _, record in ipairs(pending.records) do
+        local item = record.item
+        if Inventory.containsDirect(pending.destination, item) or not Inventory.containsDirect(pending.source, item) then
+            current.failed[item] = nil
+        elseif Transfers.batchAttempted(pending.action, item) then
+            current.failed[item] = record.fingerprint
+        else
+            current.failed[item] = nil
+        end
+    end
+    local summary = Transfers.batchSummary(pending.action)
+    if summary and traceOk and Trace and type(Trace.emit) == "function" then
+        summary.actions = pending.accepted and 1 or (summary.attempted > 0 and 1 or 0)
+        pcall(Trace.emit, "routing.batch", summary)
     end
     return true
+end
+
+local function candidatesFor(player, current, root, assigned, item)
+    local actual, unequipped = Inventory.actualWeight(item), Inventory.unequippedWeight(item)
+    local key = Categories.key(item)
+    local candidates = {}
+    if not actual or not unequipped or not key or Inventory.isProtectedRoutingItem(player, item) then return candidates end
+    for _, destination in ipairs(assigned) do
+        local tier = candidateTier(destination.item, key, item)
+        local free = tier and Transfers.room(player, root, destination.container, item)
+        if free then
+            local candidate = { bag=destination.item, destination=destination.container,
+                itemId=destination.itemId, order=destination.order, free=free, key=key,
+                actual=actual, unequipped=unequipped, tier=tier }
+            if not same(current.failed[item], candidate) then
+                local index = #candidates + 1
+                while index > 1 and earlier(candidate, candidates[index - 1]) do
+                    candidates[index] = candidates[index - 1]; index = index - 1
+                end
+                candidates[index] = candidate
+            end
+        end
+    end
+    return candidates
 end
 
 function Routing.update(player, enabledCheck, contextClear)
@@ -165,52 +202,48 @@ function Routing.update(player, enabledCheck, contextClear)
                 or candidateTier(failure.bag, failure.key, item) ~= failure.tier then current.failed[item] = nil end
     end
     if #assigned == 0 then return end
-    for _, item in ipairs(Inventory.directItems(root)) do
-        local actual, unequipped = Inventory.actualWeight(item), Inventory.unequippedWeight(item)
-        local key = Categories.key(item)
-        if actual and unequipped and key and not Inventory.isProtectedRoutingItem(player, item) then
-            local candidates = {}
-            for _, destination in ipairs(assigned) do
-                local tier = candidateTier(destination.item, key, item)
-                if tier then
-                    local free = Transfers.room(player, root, destination.container, item)
-                    if free then
-                        local candidate = { bag=destination.item, destination=destination.container,
-                            itemId=destination.itemId, order=destination.order, free=free, key=key,
-                            actual=actual, unequipped=unequipped, tier=tier }
-                        local index = #candidates + 1
-                        while index > 1 and earlier(candidate, candidates[index - 1]) do
-                            candidates[index] = candidates[index - 1]; index = index - 1
-                        end
-                        candidates[index] = candidate
-                    end
+    local items = Inventory.directItems(root)
+    local function mayContinue()
+        return states[player] == current and Inventory.canAutoMove(player)
+            and allowed(enabledCheck, player) and allowed(contextClear, player) and Inventory.root(player) == root
+    end
+    local function record(item, candidate)
+        return { item=item, source=root, destination=candidate.destination, fingerprint=candidate,
+            eligible=function(value)
+                return value == item and Inventory.containsDirect(root, item)
+                    and not Inventory.isProtectedRoutingItem(player, item)
+                    and Categories.key(item) == candidate.key
+                    and candidateTier(candidate.bag, candidate.key, item) == candidate.tier
+                    and Inventory.routingContainer(player, candidate.bag) == candidate.destination
+                    and Transfers.room(player, root, candidate.destination, item) ~= nil
+            end }
+    end
+    for index, item in ipairs(items) do
+        for _, candidate in ipairs(candidatesFor(player, current, root, assigned, item)) do
+            local followerIndex = index
+            local function nextCandidate()
+                while followerIndex < #items do
+                    followerIndex = followerIndex + 1
+                    local follower = items[followerIndex]
+                    local winner = candidatesFor(player, current, root, assigned, follower)[1]
+                    if winner and winner.destination == candidate.destination then return record(follower, winner) end
                 end
             end
-            for _, candidate in ipairs(candidates) do
-                if not same(current.failed[item], candidate) then
-                    local function eligible()
-                        return states[player] == current and Inventory.canAutoMove(player)
-                            and allowed(enabledCheck, player) and allowed(contextClear, player)
-                            and Inventory.root(player) == root and Inventory.containsDirect(root, item)
-                            and not Inventory.isProtectedRoutingItem(player, item)
-                            and Categories.key(item) == key and candidateTier(candidate.bag, key, item) == candidate.tier
-                            and Inventory.routingContainer(player, candidate.bag) == candidate.destination
-                            and Transfers.room(player, root, candidate.destination, item) ~= nil
-                    end
-                    local action = Transfers.newGuardedSingle(player, item, root, candidate.destination, eligible)
-                    if action then
-                        local pending = { action=action, item=item, source=root,
-                            destination=candidate.destination, fingerprint=candidate }
-                        current.pending = pending
-                        local attempted = Transfers.enqueue(action, function()
-                            return states[player] == current and current.pending == pending
-                                and Inventory.canAutoMove(player) and allowed(enabledCheck, player)
-                                and Transfers.isIdle(player) and allowed(contextClear, player)
-                        end)
-                        if not attempted then current.pending = nil end
-                        return
-                    end
+            local action, records = Transfers.newGuardedBatch(player, record(item, candidate), nextCandidate, mayContinue)
+            if action then
+                local pending = { action=action, records=records, source=root, destination=candidate.destination }
+                current.pending = pending
+                local attempted, result = Transfers.enqueue(action, function()
+                    return current.pending == pending and mayContinue() and Transfers.isIdle(player)
+                end)
+                if not attempted then
+                    current.pending = nil
+                else
+                    local present = Transfers.isPending(player, action)
+                    pending.accepted = (result ~= nil and result ~= false) or present == true
+                    if not pending.accepted and present == false then settle(player, current) end
                 end
+                return
             end
         end
     end

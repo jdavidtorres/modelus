@@ -1,8 +1,9 @@
 local sourceRoot = os.getenv("MODELUS_VANILLA_LUA_DIR")
-if not sourceRoot or sourceRoot == "" then
+if not sourceRoot then
     print("SKIP Auto Tidy tailoring native-source suite: MODELUS_VANILLA_LUA_DIR is not set")
     return 0
 end
+assert(sourceRoot ~= "", "Auto Tidy tailoring native-source suite: MODELUS_VANILLA_LUA_DIR is empty")
 if not setfenv then
     function setfenv(chunk, environment)
         local index = 1
@@ -23,7 +24,7 @@ local function expect(value, message)
 end
 local function read(path)
     local file = assert(io.open(sourceRoot .. "/" .. path, "r"),
-        "missing installed native source: " .. sourceRoot .. "/" .. path)
+        "Auto Tidy tailoring native-source suite: missing installed native source: " .. sourceRoot .. "/" .. path)
     local value = file:read("*a")
     file:close()
     return value
@@ -1522,6 +1523,93 @@ expect(#mergeLeader.queueList == 1 and #mergeLeader.queueList[1].items == 2
     and mergeLeader.queueList[1].items[2] == smallB and #queue.queue == 1
     and queue.queue[1] == mergeLeader and mergeFollower.item == nil,
     "installed checkQueueList merges matching small items from the same source and destination")
+
+do
+    setup()
+    local source = newBag("batch origin")
+    local a, b, c, outsider = item("Base.Nail", source), item("Base.Nail", source),
+        item("Base.Nail", source), item("Base.Nail", source)
+    for _, value in ipairs({a, b, c, outsider}) do
+        function value:getWeight() return 0.05 end
+        function value:getCount() return 1 end
+        function value:isUnwanted() return false end
+    end
+    tidyEnv.round = transferEnv.round
+    local transfers = tidyEnv.require("modelus-core/InventoryTransfers")
+    local function makeBatch(values)
+        local index = 1
+        local function record(value)
+            return {item=value, source=source, destination=root, eligible=function() return true end}
+        end
+        return transfers.newGuardedBatch(player, record(values[1]), function()
+            index = index + 1
+            if values[index] then return record(values[index]) end
+        end, function() return true end)
+    end
+    local batch, records = makeBatch({a, b, c})
+    expect(batch and #records == 3, "explicit real-native batch admits three original items")
+    expect(batch:setOnComplete(function() error("sealed callback") end) == false
+        and batch.onCompleteFunc == nil, "sealed batch rejects onComplete registration")
+    local tx
+    runtime.withOperation(player, "tailoring", nil, nil, function()
+        tx = runtime.context
+        expect(nativeQueue.add(batch) ~= nil, "transaction submits batch through queue hook")
+        runtime.observeAction(batch)
+    end)
+    b.getWeight = function() return 1 end
+    batch:perform()
+    expect(batch.item == c and a:getContainer() == root and c:getContainer() == root
+        and b:getContainer() == source and outsider:getContainer() == source,
+        "invalid middle member does not block the last native transfer")
+    expect(tx.origins[a] and tx.origins[a].container == source
+        and tx.origins[c] and tx.origins[c].container == source
+        and not tx.origins[b] and not tx.origins[outsider],
+        "batch commits each moved identity to its physical source, independent of final self.item")
+    runtime.update(player)
+    local returns = {}
+    for _, action in ipairs(tx.restoreActions or {}) do
+        returns[action.item] = action
+        expect(not action:canMergeAction({}) and action.onCompleteFunc == nil,
+            "legacy return remains nonmergeable without an injected onComplete")
+    end
+    expect(returns[a] and returns[c] and not returns[b] and not returns[outsider],
+        "only moved batch members receive guarded returns")
+    while queue.queue[1] do
+        local action = queue.queue[1]
+        action:perform()
+        queue:onCompleted(action)
+    end
+    runtime.update(player)
+    expect(a:getContainer() == source and c:getContainer() == source,
+        "guarded returns restore both originals to their source")
+
+    setup()
+    source = newBag("rejected batch origin")
+    local shared, exclusive = item("Base.Nail", source), item("Base.Nail", source)
+    for _, value in ipairs({shared, exclusive}) do
+        function value:getWeight() return 0.05 end
+        function value:getCount() return 1 end
+        function value:isUnwanted() return false end
+    end
+    local rejected = makeBatch({shared, exclusive})
+    expect(rejected ~= nil, "rejected fixture constructs a batch")
+    local originalAddAfter = runtime.queueOriginals.addAfter
+    runtime.queueOriginals.addAfter = function() return nil end
+    runtime.withOperation(player, "tailoring", nil, nil, function()
+        tx = runtime.context
+        local other = nativeTransferUtil.newInventoryTransferAction(player, shared, source, root)
+        runtime.observeAction(other)
+        expect(tx.pendingOrigins[shared] ~= nil, "other observed action owns a shared pending origin")
+        expect(nativeQueue.addAfter(other, rejected) == nil, "first batch addAfter is rejected")
+        expect(tx.pendingOrigins[shared] ~= nil and tx.pendingOrigins[exclusive] == nil,
+            "rejected batch clears only its exclusive pending origin")
+    end)
+    runtime.queueOriginals.addAfter = originalAddAfter
+    runtime.abort(player, "rejected-batch-cleanup")
+    queue.queue = {}
+    runtime.update(player)
+    expect(not tx.origins[shared] and not tx.origins[exclusive], "aborted observation commits no origins")
+end
 
 local function runNativeNoCompleteTransfer(moveOnPerform, holdEngineAction)
     setup()

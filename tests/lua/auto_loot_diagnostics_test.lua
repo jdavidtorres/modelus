@@ -19,6 +19,40 @@ local function frames(diagnostics, count, accepted, fields)
 end
 
 local diagnostics, lines = freshSink()
+do
+    local batch, captured = freshSink()
+    local cases = {
+        { actions=1, itemType="Base.Nails", objects=20, attempted=20, moved=20, units=20, movedUnits=20 },
+        { actions=1, itemType="Base.Nails", objects=1, attempted=1, moved=1, units=100, movedUnits=100 },
+        { actions=1, itemType="Base.Nails", objects=3, attempted=2, moved=1, units="unknown", movedUnits=1 },
+        { actions=0, itemType="Base.Nails", objects=2, attempted=0, moved=0, units=2, movedUnits=0 },
+    }
+    for index, summary in ipairs(cases) do
+        batch.batchResult(summary)
+        expect(#captured == index and captured[index]:find("stage=batch.result", 1, true),
+            "one terminal batch line per outcome")
+        for _, key in ipairs({"actions", "itemType", "objects", "attempted", "moved", "units", "movedUnits"}) do
+            local actual = captured[index]:match(key .. "=([^%s]+)")
+            expect(actual == tostring(summary[key]), "exact batch field " .. key)
+        end
+    end
+    for _ = 1, 40 do batch.batchResult(cases[1]) end
+    expect(#captured == 32, "batch results have a separate 32-line budget")
+    batch.observe("poll.begin", {}); batch.finishPoll("first"); batch.onFrame(0, {}, true)
+    for index = 1, 20 do
+        batch.observe("poll.begin", {}); batch.observe("walk", {containers=index}); batch.finishPoll("change")
+        frames(batch, 120)
+    end
+    local polls, batches = 0, 0
+    for _, line in ipairs(captured) do
+        if line:find("stage=batch.result", 1, true) then batches = batches + 1 else polls = polls + 1 end
+    end
+    expect(batches == 32 and polls == 20, "batch budget does not consume the 20-line poll budget")
+    batch.reset()
+    batch.batchResult(cases[1])
+    expect(#captured == 53 and captured[#captured]:find("stage=batch.result", 1, true),
+        "reset renews the batch budget")
+end
 expect(type(diagnostics.reset) == "function" and type(diagnostics.onFrame) == "function"
     and type(diagnostics.observe) == "function" and type(diagnostics.finishPoll) == "function",
     "four protected public recorder functions are available")

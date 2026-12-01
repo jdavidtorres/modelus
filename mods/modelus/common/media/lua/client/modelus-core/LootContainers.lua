@@ -1,3 +1,4 @@
+local Tables = require "modelus-core/Tables"
 local LootContainers = {}
 
 local function integer(value)
@@ -321,7 +322,7 @@ function LootContainers.installOccupiedWhitespaceContext(namespace, appendOption
         paneScope = false
         buildScope = false
         if scope and playerNum == 0 and isInInventory == false
-                and type(items) == "table" and next(items) == nil then
+                and type(items) == "table" and not Tables.hasEntries(items) then
             buildScope = { playerNum = playerNum, items = items }
         end
         local active = buildScope

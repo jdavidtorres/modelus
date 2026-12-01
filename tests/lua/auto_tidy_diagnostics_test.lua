@@ -22,6 +22,32 @@ local helperEnv = setmetatable({
 setfenv(helperChunk, helperEnv)
 local trace = helperChunk()
 
+do
+    local fields = { actions=1, itemType="Base.Nails", objects=20, attempted=19,
+        moved=18, units="unknown", movedUnits=18 }
+    local start = #output
+    trace.emit("routing.batch", fields)
+    expect(#output == start + 1 and output[#output]:find("event=routing.batch", 1, true),
+        "routing batch emits exactly one record")
+    for _, key in ipairs({"actions", "itemType", "objects", "attempted", "moved", "units", "movedUnits"}) do
+        expect(output[#output]:match(key .. "=([^%s]+)") == tostring(fields[key]),
+            "routing batch exact scalar " .. key)
+    end
+    trace.enabled = false
+    trace.emit("routing.batch", fields)
+    expect(#output == start + 1, "disabled tracing suppresses routing batches")
+    trace.enabled = true
+    trace.emit("tailoring.poll", {resetStandalone=true})
+    for i=1,511 do trace.emit("budget.detail", {index=i}) end
+    local before = #output
+    trace.emit("routing.batch", fields)
+    trace.emit("routing.batch", fields)
+    expect(#output == before + 1 and output[#output]:find("event=trace.limit", 1, true),
+        "routing batches obey the existing standalone budget")
+    trace.emit("tailoring.poll", {resetStandalone=true})
+end
+output = {}
+
 local first = { getID=function() return 11 end, getFullType=function() return "Base.Thread" end }
 local second = { getID=function() return 12 end, getFullType=function() return "Base.Thread" end }
 expect(trace.item(first) ~= trace.item(second), "same-type item references receive distinct identifiers")

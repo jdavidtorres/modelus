@@ -408,11 +408,18 @@ local reservedTransaction
 runtime.withOperation(player, "tailoring", clothing, nil, function()
     reservedTransaction = runtime.context
     for _, item in ipairs({ fabricB, threadB }) do
-        environment.ISTimedActionQueue.add(environment.ISInventoryTransferUtil
-            .newInventoryTransferAction(player, item, item:getContainer(), root))
+        local action = environment.ISInventoryTransferUtil
+            .newInventoryTransferAction(player, item, item:getContainer(), root)
+        expect(action:canMergeAction({}), "portable native legacy transfer fixture is mergeable")
+        environment.ISTimedActionQueue.add(action)
+        expect(not action:canMergeAction({}), "observed legacy borrow cannot merge")
     end
 end)
 while queue.queue[1] do executeAction(queue.queue[1], false) end
+runtime.update(player)
+for _, action in ipairs(reservedTransaction.restoreActions or {}) do
+    expect(not action:canMergeAction({}), "guarded legacy return cannot merge")
+end
 restoreAndFinish(runtime)
 expect(reservedTransaction.origins[fabricB] and reservedTransaction.origins[threadB]
     and fabricB:getContainer() == secondBag and threadB:getContainer() == secondBag

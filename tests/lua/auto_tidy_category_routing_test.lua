@@ -56,6 +56,10 @@ local function item(category, isBag)
     function value:getIsCraftingConsumed(...) observe("getIsCraftingConsumed", 0, ...); if self.consumed == nil then return false end; return self.consumed end
     function value:getActualWeight() return self.actual end
     function value:getUnequippedWeight() return self.unequipped end
+    function value:getWeight(...) observe("getWeight", 0, ...); return 0.1 end
+    function value:getCount(...) observe("getCount", 0, ...); return 1 end
+    function value:getFullType() return "Base." .. self.category end
+    function value:isUnwanted(...) observe("isUnwanted", 1, ...); return self.unwanted == true end
     function value:hasModData() return next(self.data) ~= nil end
     function value:getModData() return self.data end
     function value:getID() return self.id end
@@ -87,13 +91,28 @@ function native:derive(name)
 end
 function native:new(character, value, source, destination)
     return setmetatable({ character=character, item=value, srcContainer=source,
-        destContainer=destination, queueList={{items={value}}} }, { __index=self })
+        destContainer=destination, maxTime=10, queueList={{items={value}, type=value:getFullType(), time=10}} }, { __index=self })
 end
 function native:isValid() return true end
 function native:start() end
 function native:update() end
-function native:perform() end
-function native:transferItem() end
+function native:perform()
+    for _, group in ipairs(self.queueList) do
+        for _, value in ipairs(group.items) do
+            self.item = value
+            if not self:isValid() then break end
+            self:transferItem(value)
+        end
+    end
+end
+function native:transferItem(value)
+    if value.noMove then return end
+    for index, existing in ipairs(self.srcContainer.items) do
+        if existing == value then table.remove(self.srcContainer.items, index); break end
+    end
+    self.destContainer.items[#self.destContainer.items + 1] = value
+    value.owner = self.destContainer
+end
 
 local scripts = {}
 for index = 1, 82 do
@@ -101,11 +120,15 @@ for index = 1, 82 do
     scripts[#scripts + 1] = { getDisplayCategory=function() return key end }
 end
 local menus = {}
+local traceLines = {}
 local env = setmetatable({
-    math=math, string=string, table={}, ISTimedActionQueue=queueApi, ISInventoryTransferAction=native,
+    math=math, string=string, table={sort=table.sort, concat=table.concat},
+    ISTimedActionQueue=queueApi, ISInventoryTransferAction=native,
     ItemType={KEY="key"}, ItemTag={LOCK="lock"},
     isClient=function() return false end, isServer=function() return false end,
+    round=function(value, places) local n = 10 ^ places; return math.floor(value * n + 0.5) / n end,
     getSpecificPlayer=function() return player end,
+    print=function(line) traceLines[#traceLines + 1] = line end,
     instanceof=function(value, kind)
         return kind == "InventoryItem" and value and value.owner ~= nil
             or kind == "InventoryContainer" and value and value.bag == true
@@ -126,7 +149,16 @@ local env = setmetatable({
     end },
 }, { __index=function(_, key) if key ~= "next" then return _G[key] end end })
 local loader = assert(loadfile("tests/lua/support/modelus_core_loader.lua"))()
+local trace
 loader.install(env, function(name)
+    if name == "auto-tidy/AutoTidyDiagnostics" then
+        if not trace then
+            local traceChunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-tidy/AutoTidyDiagnostics.lua"))
+            setfenv(traceChunk, env)
+            trace = traceChunk()
+        end
+        return trace
+    end
     if name == "ISUI/ISInventoryPane" or name == "TimedActions/ISInventoryTransferAction" then return true end
     error("unexpected require: " .. name)
 end)
@@ -250,12 +282,12 @@ food.favorite = true
 observations = {}
 local mutations, transferItem = 0, native.transferItem
 native.transferItem = function() mutations = mutations + 1 end
-pending:transferItem(food)
-expect(pending.modelusSkipped and #pending.queueList == 0 and mutations == 0,
+pending:perform()
+expect(not transfers.batchAttempted(pending, food) and mutations == 0,
     "new favorite is skipped before native transfer")
 local favoriteRead
 for _, seen in ipairs(observations) do
-    expect(seen.count == (seen.method == "isEquipped" and 1 or 0), "guard uses valid native arity")
+    expect(seen.count == ((seen.method == "isEquipped" or seen.method == "isUnwanted") and 1 or 0), "guard uses valid native arity")
     if seen.method == "isFavorite" then favoriteRead = seen end
 end
 expect(favoriteRead and favoriteRead.count == 0, "guard checks favorite with zero arguments")
@@ -268,7 +300,8 @@ for _ = 1, 60 do routing.update(player, enabled, clear) end
 expect(queueApi.calls == 2, "pending action prevents additional submissions")
 expect(queue.queue[1]:isValid(), "queued route has non-destructive validator")
 bag.equipped = false
-expect(queue.queue[1]:isValid() and #queue.queue[1].queueList == 0,
+queue.queue[1]:perform()
+expect(not transfers.batchAttempted(queue.queue[1], food),
     "unequipped destination invalidates only the route")
 expect(not routing.toggleCategory(player, bag, "Food"), "stale callback cannot edit bag")
 queue.queue, queue.current = {}, nil
@@ -294,6 +327,9 @@ queue.queue, queue.current = {}, nil
 for _ = 1, 60 do routing.update(player, enabled, clear) end
 expect(queueApi.calls == count + 1, "engine-only pending action prevents new work")
 engine[1] = nil
+food.noMove = true
+held:perform()
+food.noMove = nil
 for _ = 1, 30 do routing.update(player, enabled, clear) end
 expect(queueApi.calls == count + 1, "unchanged unsuccessful action is suppressed")
 food.unequipped = 2
@@ -445,19 +481,23 @@ bag.inner.isItemAllowed = function() return true end
 root.items = {ring, key}
 local stale = choose()
 ring.data.modelusAutoTidyCategories = {Security=true}
-expect(stale:isValid() and #stale.queueList == 0, "changed implicit tier vetoes pending action")
+stale:perform()
+expect(not transfers.batchAttempted(stale, key), "changed implicit tier vetoes pending action")
 ring.data.modelusAutoTidyCategories = nil
 stale = choose()
 ring.data.modelusAutoTidyCategories = {Security=false}
-expect(stale:isValid() and #stale.queueList == 0, "preference change vetoes pending action")
+stale:perform()
+expect(not transfers.batchAttempted(stale, key), "preference change vetoes pending action")
 ring.data.modelusAutoTidyCategories = nil
 stale = choose()
 ring.owner = nil
-expect(stale:isValid() and #stale.queueList == 0, "moving ring vetoes pending action")
+stale:perform()
+expect(not transfers.batchAttempted(stale, key), "moving ring vetoes pending action")
 ring.owner = root
 stale = choose()
 key.favorite = true
-expect(stale:isValid() and #stale.queueList == 0, "newly protected key vetoes pending action")
+stale:perform()
+expect(not transfers.batchAttempted(stale, key), "newly protected key vetoes pending action")
 key.favorite = nil
 ring.data.modelusAutoTidyCategories = "invalid"
 expect(not routing.categorySelected(ring, "Security") and not routing.toggleCategory(player, ring, "Security")
@@ -512,7 +552,7 @@ env.require = function(name)
     if name == "auto-tidy/AutoTidyAdapters" then return adapters end
     if name == "auto-tidy/AutoTidyCategoryRouting" then return routing end
     if name == "ISUI/ISInventoryPaneContextMenu" then return true end
-    if name == "auto-tidy/AutoTidyDiagnostics" then error("optional trace unavailable") end
+    if name == "auto-tidy/AutoTidyDiagnostics" then return trace end
     return loadedRequire(name)
 end
 env.ISInventoryPaneContextMenu = {}
@@ -533,7 +573,8 @@ runtime.context = nil
 for _ = 1, 30 do callbacks.OnPlayerUpdate(player) end
 expect(queueApi.calls == before + 1, "registered updates route after gates clear")
 expect(auto.setEnabled(player, false), "real global toggle disables routing")
-expect(queue.queue[1]:isValid() and #queue.queue[1].queueList == 0,
+queue.queue[1]:perform()
+expect(not transfers.batchAttempted(queue.queue[1], food),
     "disable invalidates already queued route without invalidating queue")
 callbacks.OnGameStart()
 expect(auto.setEnabled(player, true), "routing re-enabled for lifecycle checks")
@@ -547,7 +588,8 @@ for _, eventName in ipairs({"OnPlayerDeath", "OnGameStart"}) do
     local transferItem = native.transferItem
     native.transferItem = function() mutations = mutations + 1 end
     if eventName == "OnPlayerDeath" then callbacks[eventName](player) else callbacks[eventName]() end
-    expect(pending:isValid() and #pending.queueList == 0 and routing.categorySelected(bag, "Food"),
+    pending:perform()
+    expect(not transfers.batchAttempted(pending, food) and routing.categorySelected(bag, "Food"),
         eventName .. " invalidates pending action without deleting rule")
     pending:transferItem(food)
     expect(mutations == 0 and food.owner == root, eventName .. " prevents stale transfer")
@@ -593,6 +635,160 @@ for _, unavailable in ipairs({"require-error", "canInstall-false"}) do
     legacy.install()
     expect(diagnostics == 1, unavailable .. " produces at most one install diagnostic")
     diagnostic.writeLine = originalWrite
+end
+queue.queue, queue.current, engine = {}, nil, {}
+routing.reset(player)
+bag.owner, bag.equipped = root, true
+bag.data.modelusAutoTidyCategories = {Food=true}
+bag.inner.items, bag.inner.free = {}, 20
+root.items = {bag}
+local mass = {}
+for i = 1, 100 do
+    mass[i] = item("Food", false)
+    root.items[#root.items + 1] = mass[i]
+end
+local massStart = queueApi.calls
+for _ = 1, 30 do routing.update(player, enabled, function() return false end) end
+expect(queueApi.calls == massStart, "occupied context blocks mass group")
+for _ = 1, 29 do routing.update(player, enabled, clear) end
+expect(queueApi.calls == massStart, "mass routing waits 30 ticks")
+for group = 1, 5 do
+    routing.update(player, enabled, clear)
+    local action = queue.queue[1]
+    expect(queueApi.calls == massStart + group and #transfers.batchItems(action) == 20, "mass group has 20 originals")
+    for _ = 1, 40 do routing.update(player, enabled, clear) end
+    expect(queueApi.calls == massStart + group, "multi-object pending blocks another group")
+    if group == 1 then
+        queue.queue, queue.current = {}, nil
+        local getActions = player.getCharacterActions
+        player.getCharacterActions = function() error("engine membership unavailable") end
+        for _ = 1, 30 do routing.update(player, enabled, clear) end
+        expect(queueApi.calls == massStart + group, "unknown membership blocks a second group")
+        player.getCharacterActions = getActions
+    end
+    action:perform()
+    queue.queue, queue.current = {}, nil
+    if group < 5 then for _ = 1, 29 do routing.update(player, enabled, clear) end end
+end
+for _, value in ipairs(mass) do
+    expect(inventory.containsDirect(bag.inner, value) and not inventory.containsDirect(root, value),
+        "mass original reached bag directly")
+end
+queue.queue, queue.current = {}, nil
+routing.reset(player)
+bag.inner.items = {}
+local a, b, c = item("Food", false), item("Food", false), item("Food", false)
+root.items = {bag, a, b, c}
+for _ = 1, 30 do routing.update(player, enabled, clear) end
+local partial = queue.queue[1]
+expect(#transfers.batchItems(partial) == 3, "partial group captures three originals")
+b.noMove = true
+local originalRoom = bag.inner.hasRoomFor
+bag.inner.hasRoomFor = function(_, _, value) return value ~= c end
+partial:perform()
+expect(transfers.batchMoved(partial, a) and transfers.batchAttempted(partial, b)
+    and not transfers.batchAttempted(partial, c), "partial outcomes are per original")
+bag.inner.hasRoomFor = originalRoom
+queue.queue, queue.current = {}, nil
+for _ = 1, 30 do routing.update(player, enabled, clear) end
+local retry = queue.queue[1]
+expect(retry and retry.item == c and #transfers.batchItems(retry) == 1, "unattempted C retries; failed B and moved A do not")
+retry:perform()
+queue.queue, queue.current = {}, nil
+b.noMove = nil
+b.unequipped = 2
+for _ = 1, 30 do routing.update(player, enabled, clear) end
+expect(queue.queue[1] and queue.queue[1].item == b, "changed B fingerprint permits retry")
+queue.queue, queue.current = {}, nil
+routing.reset(player)
+bag.inner.items, another.inner.items = {}, {}
+another.owner, another.equipped = root, true
+another.data.modelusAutoTidyCategories = {Tools=true}
+bag.data.modelusAutoTidyCategories = {Food=true}
+bag.inner.free, another.inner.free = 40, 20
+local anchor, follower = item("Food", false), item("Tools", false)
+function follower:getFullType() return "Base.Food" end
+root.items = {bag, another, anchor, follower}
+expect(bag.inner:isItemAllowed(follower), "anchor bag physically accepts the differently routed follower")
+for _ = 1, 30 do routing.update(player, enabled, clear) end
+local preferred = queue.queue[1]
+expect(preferred and preferred.destContainer == bag.inner and #transfers.batchItems(preferred) == 1
+    and transfers.batchItems(preferred)[1] == anchor, "follower preferring another bag is not coerced")
+preferred:perform()
+queue.queue, queue.current = {}, nil
+for _ = 1, 30 do routing.update(player, enabled, clear) end
+expect(queue.queue[1] and queue.queue[1].item == follower
+    and queue.queue[1].destContainer == another.inner, "follower routes to its own bag in the next cycle")
+queue.queue, queue.current = {}, nil
+routing.reset(player)
+
+do
+    local function setupTraceCase()
+        trace.emit("tailoring.poll", {resetStandalone=true})
+        traceLines = {}
+        queue.queue, queue.current, engine = {}, nil, {}
+        routing.reset(player)
+        bag.inner.items = {}
+        bag.data.modelusAutoTidyCategories = {Food=true}
+        local first, second = item("Food", false), item("Food", false)
+        root.items = {bag, first, second}
+        return first, second
+    end
+    local function batches()
+        local lines = {}
+        for _, line in ipairs(traceLines) do
+            if line:find("event=routing.batch", 1, true) then lines[#lines + 1] = line end
+        end
+        return lines
+    end
+    local function checkFields(line, fields)
+        expect(line ~= nil, "routing settlement emits batch line")
+        for key, value in pairs(fields) do
+            expect(line:match(key .. "=([^%s]+)") == tostring(value), "routing settlement field " .. key)
+        end
+    end
+    setupTraceCase()
+    for _ = 1, 30 do routing.update(player, enabled, clear) end
+    local action = queue.queue[1]
+    expect(action and #transfers.batchItems(action) == 2, "trace case enqueues two originals")
+    action:perform()
+    queue.queue, queue.current = {}, nil
+    routing.update(player, enabled, clear)
+    expect(#batches() == 1, "accepted batch emits one terminal line")
+    checkFields(batches()[1], {actions=1, itemType="Base.Food", objects=2,
+        attempted=2, moved=2, units=2, movedUnits=2})
+
+    setupTraceCase()
+    local originalAdd = queueApi.add
+    queueApi.add = function() queueApi.calls = queueApi.calls + 1; return nil end
+    for _ = 1, 30 do routing.update(player, enabled, clear) end
+    queueApi.add = originalAdd
+    expect(#batches() == 1, "definitively rejected add emits one terminal line")
+    checkFields(batches()[1], {actions=0, itemType="Base.Food", objects=2,
+        attempted=0, moved=0, units=2, movedUnits=0})
+
+    setupTraceCase()
+    local gateCalls = 0
+    local function rejectLate() gateCalls = gateCalls + 1; return gateCalls < 3 end
+    local beforeCalls = queueApi.calls
+    for _ = 1, 30 do routing.update(player, enabled, rejectLate) end
+    expect(queueApi.calls == beforeCalls and #batches() == 0, "submission predicate emits no batch line")
+
+    for _, mode in ipairs({"disabled", "budget"}) do
+        setupTraceCase()
+        if mode == "disabled" then trace.enabled = false
+        else
+            for _ = 1, 511 do trace.emit("detail", {}) end
+        end
+        for _ = 1, 30 do routing.update(player, enabled, clear) end
+        action = queue.queue[1]
+        expect(action ~= nil, mode .. " trace does not prevent enqueue")
+        action:perform()
+        queue.queue, queue.current = {}, nil
+        routing.update(player, enabled, clear)
+        expect(#batches() == 0, mode .. " suppresses the actual routing batch call")
+        trace.enabled = true
+    end
 end
 categories.clearCache()
 return assertions

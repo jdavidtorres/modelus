@@ -6,6 +6,8 @@ local Origins = require "auto-tidy/AutoTidyOrigins"
 local Actions = require "auto-tidy/AutoTidyActions"
 local Policy = require "auto-tidy/AutoTidyPolicy"
 local Lists = require "modelus-core/Lists"
+local Inventory = require "modelus-core/Inventory"
+local Transfers = require "modelus-core/InventoryTransfers"
 local traceOk, Trace = pcall(require, "auto-tidy/AutoTidyDiagnostics")
 local traceMethods = { "emit", "id", "item", "action", "begin", "associate", "finish" }
 if traceOk and type(Trace) == "table" then
@@ -230,38 +232,59 @@ local function observeTransfer(action, transaction)
     transaction.transferActions = transaction.transferActions or {}
     transaction.pendingOrigins = transaction.pendingOrigins or {}
     if transaction.transferActions[action] then return end
-    transaction.transferActions[action] = true
+    local batch = Transfers.batchItems(action)
+    local items = batch or { item }
+    transaction.transferActions[action] = items
     Trace.associate(transaction, action)
-    Trace.associate(transaction, item)
     Trace.associate(transaction, action.srcContainer)
     Trace.associate(transaction, action.destContainer)
-    if transaction.origins[item] then return end
-    local record = transaction.pendingOrigins[item]
-    if not record then
-        record = Origins.captureOrigin(transaction.player, item, action.srcContainer)
-        if record then
-            transaction.pendingOrigins[item] = record
-            Trace.associate(transaction, record)
-            Trace.emit("origin.pending", { transaction=transaction, item=item,
-                source=action.srcContainer, destination=action.destContainer })
-        else
-            Trace.emit("origin.reject", { transaction=transaction, item=item, reason="capture-failed" })
+    local records = {}
+    for _, original in ipairs(items) do
+        Trace.associate(transaction, original)
+        if not transaction.origins[original] then
+            local record = transaction.pendingOrigins[original]
+            if not record and (not batch or Inventory.containsDirect(action.srcContainer, original)) then
+                record = Origins.captureOrigin(transaction.player, original, action.srcContainer)
+                if record then
+                    transaction.pendingOrigins[original] = record
+                    Trace.associate(transaction, record)
+                    Trace.emit("origin.pending", { transaction=transaction, item=original,
+                        source=action.srcContainer, destination=action.destContainer })
+                end
+            end
+            if record then
+                records[original] = record
+            else
+                Trace.emit("origin.reject", { transaction=transaction, item=original, reason="capture-failed" })
+            end
         end
     end
-    if not record then return end
     local originalPerform = action.perform
     if type(originalPerform) == "function" then
         action.perform = function(self, ...)
             local result = pack(originalPerform(self, ...))
             local inventory = transaction.player:getInventory()
-            if self.item == item and item:getContainer() == inventory and inventory:contains(item) then
-                transaction.origins[item] = record
-                transaction.pendingOrigins[item] = nil
-                Trace.emit("origin.commit", { transaction=transaction, item=item,
-                    source=record.container, destination=inventory })
-            else
-                Trace.emit("origin.reject", { transaction=transaction, item=item,
-                    reason="not-observed-in-root-after-perform", source=record.container })
+            for _, original in ipairs(items) do
+                local record = records[original]
+                if record and not transaction.origins[original] and transaction.pendingOrigins[original] == record then
+                    local proven
+                    if batch then
+                        proven = transaction.state ~= "aborted" and transaction.state ~= "finished"
+                            and Runtime.transactions[transaction.player] == transaction
+                            and Transfers.batchMoved(action, original) and Inventory.containsDirect(inventory, original)
+                    else
+                        proven = self.item == original and original:getContainer() == inventory and inventory:contains(original)
+                    end
+                    if proven then
+                        transaction.origins[original] = record
+                        transaction.pendingOrigins[original] = nil
+                        Trace.emit("origin.commit", { transaction=transaction, item=original,
+                            source=record.container, destination=inventory })
+                    else
+                        Trace.emit("origin.reject", { transaction=transaction, item=original,
+                            reason="not-observed-in-root-after-perform", source=record.container })
+                    end
+                end
             end
             return unpackValues(result, 1, result.n)
         end
@@ -272,16 +295,24 @@ local function observeTransfer(action, transaction)
 end
 
 local function rejectObservedTransfer(action, transaction)
-    local item = action and action.item
-    if not item or not transaction.transferActions then return end
+    if not action or not transaction.transferActions then return end
+    local items = transaction.transferActions[action]
+    if not items then return end
     transaction.transferActions[action] = nil
-    if transaction.origins[item] or not transaction.pendingOrigins or not transaction.pendingOrigins[item] then return end
-    for otherAction in pairs(transaction.transferActions) do
-        if otherAction.item == item then return end
+    for _, item in ipairs(items) do
+        local shared = false
+        for _, otherItems in pairs(transaction.transferActions) do
+            for _, other in ipairs(otherItems) do
+                if other == item then shared = true; break end
+            end
+            if shared then break end
+        end
+        if not shared and not transaction.origins[item] and transaction.pendingOrigins and transaction.pendingOrigins[item] then
+            transaction.pendingOrigins[item] = nil
+            Trace.emit("origin.reject", { transaction=transaction, action=action, item=item,
+                reason="transfer-queue-rejected" })
+        end
     end
-    transaction.pendingOrigins[item] = nil
-    Trace.emit("origin.reject", { transaction=transaction, action=action, item=item,
-        reason="transfer-queue-rejected" })
 end
 
 local function isLiveTransaction(transaction)
