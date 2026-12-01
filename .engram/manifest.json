@@ -16,6 +16,14 @@
       "sessions": 1,
       "memories": 48,
       "prompts": 0
+    },
+    {
+      "id": "d8d1792c",
+      "created_by": "local",
+      "created_at": "2026-12-01T20:59:28.294687066Z",
+      "sessions": 3,
+      "memories": 20,
+      "prompts": 0
     }
   ]
 }
