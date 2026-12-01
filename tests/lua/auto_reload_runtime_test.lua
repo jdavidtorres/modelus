@@ -9,9 +9,9 @@ do
     local source = file:read("*a")
     file:close()
     local expected = {
-        getWornItem = { "ItemBodyLocation.AMMO_STRAP" },
-        hasEquippedTag = { "ItemTag.RELOAD_FAST_SHELLS", "ItemTag.RELOAD_FAST_BULLETS", "ItemTag.RELOAD_FAST_MAGAZINES", "ItemTag.RELOAD_FAST_SHELLS", "ItemTag.RELOAD_FAST_BULLETS" },
-        hasWornTag = { "ItemTag.RELOAD_FAST_MAGAZINES", "ItemTag.RELOAD_FAST_SHELLS", "ItemTag.RELOAD_FAST_BULLETS" }
+        getWornItem = { "ItemBodyLocation.AMMO_STRAP", "ItemBodyLocation.AMMO_STRAP" },
+        hasEquippedTag = { "ItemTag.RELOAD_FAST_SHELLS", "ItemTag.RELOAD_FAST_BULLETS", "ItemTag.RELOAD_FAST_MAGAZINES", "ItemTag.RELOAD_FAST_SHELLS", "ItemTag.RELOAD_FAST_BULLETS", "ItemTag.RELOAD_FAST_MAGAZINES", "ItemTag.RELOAD_FAST_SHELLS", "ItemTag.RELOAD_FAST_BULLETS" },
+        hasWornTag = { "ItemTag.RELOAD_FAST_MAGAZINES", "ItemTag.RELOAD_FAST_MAGAZINES", "ItemTag.RELOAD_FAST_SHELLS", "ItemTag.RELOAD_FAST_BULLETS" }
     }
     for method, arguments in pairs(expected) do
         local i = 0
@@ -27,8 +27,10 @@ local function newScenario(options)
     options = options or {}
     local native = { start = 0, rack = 0, stop = 0, perform = 0, complete = 0, animEvent = 0, eject = 0 }
     local events = {}
-    events.OnPlayerUpdate = { Add = function(fn) events.OnPlayerUpdate.callback = fn end }
-    events.OnGameStart = { Add = function(fn) events.OnGameStart.callback = fn end }
+    events.OnPlayerUpdate = { handlers = {} }
+    events.OnPlayerUpdate.Add = function(fn) table.insert(events.OnPlayerUpdate.handlers, fn) end
+    events.OnGameStart = { handlers = {} }
+    events.OnGameStart.Add = function(fn) table.insert(events.OnGameStart.handlers, fn) end
     events.OnTick = { Add = function() end }
     local queue = { queue = {} }
     local rejectAdd = false
@@ -267,7 +269,7 @@ local function newScenario(options)
         getDebug = function() return options.debug == true end,
         print = function(line)
             if options.failSink then error("sink failed") end
-            diagnosticLines[#diagnosticLines + 1] = line
+            if line:find("[Modelus][AutoReload]", 1, true) then diagnosticLines[#diagnosticLines + 1] = line end
         end,
         ipairs = ipairs, pairs = pairs, type = type, tostring = tostring, tonumber = tonumber,
         string = string, table = table, math = math, pcall = pcall, assert = assert,
@@ -302,7 +304,9 @@ local function newScenario(options)
     local chunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-reload/AutoReload.lua"))
     setfenv(chunk, environment)
     chunk()
-    expect(type(events.OnGameStart.callback) == "function", "fallback installer registered at game start")
+    expect(#events.OnGameStart.handlers == 1, "library registers one game-start handler")
+    expect(#events.OnPlayerUpdate.handlers == 2, "library and Auto Reload register separate update handlers")
+    events.OnPlayerUpdate.callback = events.OnPlayerUpdate.handlers[2]
 
     local scenario = {
         auto = environment.AutoReload,

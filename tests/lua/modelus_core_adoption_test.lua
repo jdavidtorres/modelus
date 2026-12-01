@@ -133,6 +133,10 @@ end
 
 -- Exact native integration sites, retained behind their feature-triggered installers.
 local eventIntegrationExceptions = {
+    ["client/modelus-core/FirearmActionSafety.lua"] = {
+        'register(Events and Events.OnGameStart, "Events.OnGameStart.Add", onGameStart)',
+        'register(Events and Events.OnPlayerUpdate, "Events.OnPlayerUpdate.Add", onFirstPlayerUpdate)',
+    },
     ["client/modelus-core/ContainerDefinitionTuning.lua"] = {
         "Events.OnInitWorld.Add(onInitWorld)", "Events.OnGameStart.Add(onGameStart)",
     }, -- World-init and game-start tuning.
