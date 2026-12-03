@@ -32,6 +32,14 @@
       "sessions": 2,
       "memories": 5,
       "prompts": 0
+    },
+    {
+      "id": "cb6e440a",
+      "created_by": "local",
+      "created_at": "2026-12-03T20:39:48.316985957Z",
+      "sessions": 1,
+      "memories": 15,
+      "prompts": 0
     }
   ]
 }
