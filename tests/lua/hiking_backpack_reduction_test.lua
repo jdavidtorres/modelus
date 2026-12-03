@@ -416,8 +416,8 @@ satchels.setPlayer(satchelPlayer)
 satchels.start()
 satchels.update(satchelPlayer, 30)
 expect(satchel.reduction == 100 and satchel:getInventory().reduction == 100 and satchel.writes == 1
-    and satchel:getInventory().capacity == 12 and satchel:getInventory().capacityWrites == 0,
-    "satchel reduction normalized once without capacity change")
+    and satchel:getInventory().capacity == 20 and satchel:getInventory().capacityWrites == 1,
+    "satchel reduction and capacity normalized once")
 expect(photo.reduction == 65 and photo:getInventory().reduction == 65 and photo.writes == 0
     and photo:getInventory().capacity == 12 and photo:getInventory().capacityWrites == 0
     and outsideSatchel.reduction == 65 and outsideSatchel.writes == 0,

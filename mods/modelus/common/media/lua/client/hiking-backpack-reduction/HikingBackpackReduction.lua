@@ -14,6 +14,7 @@ local supported = {
     ["Base.Bag_FannyPackBack_Tarp"] = true,
 }
 local capacities = {
+    ["Base.Bag_Satchel"] = 20,
     ["Base.Bag_NormalHikingBag"] = 50,
     ["Base.Bag_HikingBag_Travel"] = 50,
     ["Base.Bag_FannyPackFront"] = 50,
