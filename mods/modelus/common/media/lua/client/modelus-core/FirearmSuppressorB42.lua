@@ -242,15 +242,17 @@ end
 
 function FirearmSuppressorB42.containerOf(item)
     local ok, container = call(item, "getContainer")
-    if not ok then return nil end
-    return container
+    return container, ok
 end
 
 function FirearmSuppressorB42.removeFromContainer(container, item)
-    if not container or not item then return false end
+    if not container or not item or not Inventory.containsDirect(container, item) then return false end
     local removed = call(container, "Remove", item)
+    local owner, readable = FirearmSuppressorB42.containerOf(item)
+    if not removed or not readable or (owner ~= nil and owner ~= container)
+            or Inventory.directListingContains(container, item) ~= false then return false end
     pcall(function() sendRemoveItemFromContainer(container, item) end)
-    return removed
+    return true
 end
 
 function FirearmSuppressorB42.addToContainer(container, item)
@@ -263,6 +265,58 @@ end
 function FirearmSuppressorB42.useOnce(item)
     if not item then return false end
     return pcall(function() item:Use() end)
+end
+
+function FirearmSuppressorB42.restoreToContainer(origin, item)
+    if not origin or not item then return false end
+    if Inventory.containsDirect(origin, item) then return true end
+    local owner, readable = FirearmSuppressorB42.containerOf(item)
+    if not readable or (owner ~= nil and owner ~= origin)
+            or Inventory.directListingContains(origin, item) ~= false then return false end
+    if not FirearmSuppressorB42.addToContainer(origin, item) then return false end
+    return Inventory.containsDirect(origin, item)
+end
+
+function FirearmSuppressorB42.verifyTapeUse(origin, item, beforeUses)
+    local owner, readable = FirearmSuppressorB42.containerOf(item)
+    local listed = Inventory.directListingContains(origin, item)
+    if not readable or (owner ~= nil and owner ~= origin) or listed == nil then return false end
+    if listed then
+        if owner ~= origin then return false end
+        local facts = FirearmSuppressorB42.partFacts(item)
+        return facts ~= nil and facts.currentUses == beforeUses - 1
+    end
+    return beforeUses == 1
+end
+
+function FirearmSuppressorB42.menuPlayer(playerNum)
+    local player = getSpecificPlayer(playerNum)
+    if Inventory.isLocalSinglePlayer(player) then return player end
+end
+
+function FirearmSuppressorB42.queueAction(action)
+    ISTimedActionQueue.add(action)
+end
+
+function FirearmSuppressorB42.isTimedActionInstant(character)
+    local ok, instant = pcall(function() return character:isTimedActionInstant() == true end)
+    return ok and instant == true
+end
+
+function FirearmSuppressorB42.addTranslatedMenuOption(context, labelKey, target, onSelect, playerNum, reasonKeys)
+    local disabled = #reasonKeys > 0
+    local callback = onSelect
+    if disabled then callback = nil end
+    local option = context:addOption(getText(labelKey), target, callback, playerNum)
+    if disabled then
+        option.notAvailable = true
+        local reasons = {}
+        for _, key in ipairs(reasonKeys) do reasons[#reasons + 1] = getText(key) end
+        local tooltip = ISInventoryPaneContextMenu.addToolTip()
+        tooltip.description = table.concat(reasons, "<LINE>")
+        option.toolTip = tooltip
+    end
+    return option
 end
 
 function FirearmSuppressorB42.setDisplayName(item, name)
@@ -459,7 +513,7 @@ local function classifyMarkedPistol(character, weapon, policy)
         logIntegrationFailure("shot", "classify.part_type", "exception", isWeaponPart)
         return false
     end
-    if not isWeaponPart or partType ~= "Canon" or fullType ~= policy.CHOKE_TYPE then return false end
+    if not isWeaponPart or partType ~= "Canon" or not policy.isSupportedChoke(fullType) then return false end
 
     local marker, readable = Inventory.readItemData(part, policy.MARKER_KEY)
     if readable ~= true then

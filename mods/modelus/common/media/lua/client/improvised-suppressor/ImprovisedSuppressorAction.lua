@@ -19,29 +19,28 @@ function Action:new(character, inputs)
 end
 
 function Action:getDuration()
-    local character = self.character
-    if character then
-        local ok, instant = pcall(function() return character:isTimedActionInstant() == true end)
-        if ok and instant == true then return 1 end
-    end
+    if FirearmSuppressorB42.isTimedActionInstant(self.character) then return 1 end
     return 50
 end
 
-function Action:isValid()
-    local character = self.character
-    if not character then return false end
-    if not Inventory.isLocalSinglePlayer(character) then return false end
+function Action.resolveInputs(character, inputs)
+    if not Inventory.isLocalSinglePlayer(character) or type(inputs) ~= "table"
+            or not inputs.choke or not inputs.bottle or not inputs.tape then return nil end
     local root = Inventory.root(character)
-    if not root then return false end
-    if not self.choke or not self.bottle or not self.tape then return false end
-    if not Inventory.containsDirect(root, self.choke) then return false end
-    if not Inventory.containsDirect(root, self.bottle) then return false end
-    if not Inventory.containsDirect(root, self.tape) then return false end
-    local chokeFacts = FirearmSuppressorB42.partFacts(self.choke)
-    local bottleFacts = FirearmSuppressorB42.partFacts(self.bottle)
-    local tapeFacts = FirearmSuppressorB42.partFacts(self.tape)
-    if not Policy.canConvert(chokeFacts, bottleFacts, tapeFacts) then return false end
-    return true
+    if not root or not Inventory.containsDirect(root, inputs.choke) then return nil end
+    local _, origins = Inventory.carriedItemOrigins(character)
+    local bottleOrigin, tapeOrigin = origins[inputs.bottle], origins[inputs.tape]
+    if not bottleOrigin or not tapeOrigin then return nil end
+    local chokeFacts = FirearmSuppressorB42.partFacts(inputs.choke)
+    local bottleFacts = FirearmSuppressorB42.partFacts(inputs.bottle)
+    local tapeFacts = FirearmSuppressorB42.partFacts(inputs.tape)
+    if not Policy.canConvert(chokeFacts, bottleFacts, tapeFacts) then return nil end
+    return { root = root, chokeFacts = chokeFacts, bottleOrigin = bottleOrigin,
+        tapeOrigin = tapeOrigin, tapeUses = tapeFacts.currentUses }
+end
+
+function Action:isValid()
+    return Action.resolveInputs(self.character, self) ~= nil
 end
 
 function Action:perform()
@@ -49,14 +48,13 @@ function Action:perform()
 end
 
 function Action:complete()
-    if not self:isValid() then return false end
-    local character = self.character
-    local root = Inventory.root(character)
-    if not root then return false end
+    local resolved = Action.resolveInputs(self.character, self)
+    if not resolved then return false end
+    local root = resolved.root
     local choke, bottle, tape = self.choke, self.bottle, self.tape
 
     local snapshot = {
-        tapeUses = nil,
+        tapeUses = resolved.tapeUses,
         name = nil,
         customName = false,
         hadModData = false,
@@ -65,8 +63,6 @@ function Action:complete()
         customNameKeyPresent = false,
         customNameKeyValue = nil,
     }
-    local tapeFacts = FirearmSuppressorB42.partFacts(tape)
-    if tapeFacts then snapshot.tapeUses = tapeFacts.currentUses end
     local state = FirearmSuppressorB42.partState(choke)
     if state then
         snapshot.name = state.name
@@ -82,19 +78,15 @@ function Action:complete()
 
     local function restoreBottle()
         if not touched.bottle then return true end
-        if FirearmSuppressorB42.containerOf(bottle) ~= nil then return true end
-        return FirearmSuppressorB42.addToContainer(root, bottle)
+        return FirearmSuppressorB42.restoreToContainer(resolved.bottleOrigin.container, bottle)
     end
 
     local function restoreTape()
         if not touched.tape then return true end
-        local ok = true
-        if snapshot.tapeUses ~= nil then
-            if not FirearmSuppressorB42.setCurrentUses(tape, snapshot.tapeUses) then ok = false end
-        end
-        if FirearmSuppressorB42.containerOf(tape) == nil then
-            if not FirearmSuppressorB42.addToContainer(root, tape) then ok = false end
-        end
+        local ok = FirearmSuppressorB42.restoreToContainer(resolved.tapeOrigin.container, tape)
+        if not FirearmSuppressorB42.setCurrentUses(tape, snapshot.tapeUses) then ok = false end
+        local facts = FirearmSuppressorB42.partFacts(tape)
+        if not facts or facts.currentUses ~= snapshot.tapeUses then ok = false end
         return ok
     end
 
@@ -135,17 +127,15 @@ function Action:complete()
     end
 
     touched.bottle = true
-    FirearmSuppressorB42.removeFromContainer(root, bottle)
-    if Inventory.containsDirect(root, bottle) then return fail("bottle removal") end
+    if not FirearmSuppressorB42.removeFromContainer(resolved.bottleOrigin.container, bottle) then
+        return fail("bottle removal")
+    end
 
+    if not Inventory.containsDirect(resolved.tapeOrigin.container, tape) then return fail("tape origin") end
     touched.tape = true
     if not FirearmSuppressorB42.useOnce(tape) then return fail("tape use") end
-    if Inventory.containsDirect(root, tape) then
-        local after = FirearmSuppressorB42.partFacts(tape)
-        if after == nil or after.currentUses == nil or snapshot.tapeUses == nil
-                or after.currentUses ~= snapshot.tapeUses - 1 then
-            return fail("tape charge")
-        end
+    if not FirearmSuppressorB42.verifyTapeUse(resolved.tapeOrigin.container, tape, snapshot.tapeUses) then
+        return fail("tape charge")
     end
 
     if not FirearmSuppressorB42.markConverted(choke) then return fail("marker") end
@@ -164,6 +154,8 @@ function Action:complete()
     if currentState == nil or currentState.name ~= displayName then return fail("name check") end
     if not FirearmSuppressorB42.verifyRehydratedPart(choke, Policy.PISTOL_TYPES) then return fail("instance check") end
 
+    Diagnostics.log("Suppressor", "INFO", "conversion complete choke=" .. resolved.chokeFacts.fullType
+        .. " bottleDepth=" .. resolved.bottleOrigin.depth .. " tapeDepth=" .. resolved.tapeOrigin.depth)
     return true
 end
 

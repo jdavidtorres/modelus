@@ -8,6 +8,7 @@ if not path then
     print("SKIP Auto Cook native-source suite: MODELUS_VANILLA_LUA_DIR is not set")
     return 0
 end
+assert(path ~= "", "Auto Cook native-source suite: MODELUS_VANILLA_LUA_DIR fixture is empty")
 local env = setmetatable({}, { __index = _G })
 env.require = function() end
 local function class()
@@ -415,6 +416,14 @@ local bridge = {
     addMenuHandler = function(handler) env.Events.OnFillInventoryObjectContextMenu.Add(handler); return true end,
     isMenuHandlerActive = function() return true end, installPrefillRehydration = function() return true end,
     installAttackDispatcher = function() return true end, partFacts = function(item) return facts[item] end,
+    menuPlayer = function(playerNum)
+        local actor = env.getSpecificPlayer(playerNum)
+        if env.require("modelus-core/Inventory").isLocalSinglePlayer(actor) then return actor end
+    end,
+    addTranslatedMenuOption = function(context, labelKey, target, callback, playerNum, reasonKeys)
+        if #reasonKeys > 0 then callback = nil end
+        return context:addOption(env.getText(labelKey), target, callback, playerNum)
+    end,
 }
 local coreRequire = env.require
 env.require = function(name)

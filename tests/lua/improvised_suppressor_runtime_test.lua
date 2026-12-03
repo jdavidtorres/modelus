@@ -404,7 +404,7 @@ function mockPane.getActualItems(items)
     return result
 end
 env.ISInventoryPane = mockPane
-env.ISInventoryPaneContextMenu = {}
+env.ISInventoryPaneContextMenu = { addToolTip = function() return {} end }
 
 local originalCalls = 0
 local originalReturn = "stock-result"
@@ -450,7 +450,8 @@ local FirearmSuppressorB42 = env.require("modelus-core/FirearmSuppressorB42")
 
 -- ---------------------------------------------------------------- policy ----
 
-expect(policy.CHOKE_TYPE == "Base.ChokeTubeImproved", "policy choke type is the vanilla improved choke")
+expect(policy.CHOKE_TYPES[1] == "Base.ChokeTubeImproved" and policy.CHOKE_TYPES[2] == "Base.ChokeTubeFull",
+    "policy supports both vanilla chokes")
 expect(policy.BOTTLE_TYPES[1] == "Base.PopBottle" and policy.BOTTLE_TYPES[2] == "Base.PopBottleRare",
     "policy bottle types are the two soda bottles")
 expect(policy.PISTOL_TYPES[1] == "Base.Pistol" and policy.PISTOL_TYPES[2] == "Base.Pistol2"
@@ -466,8 +467,8 @@ local eligibleFacts = { fullType = "Base.ChokeTubeImproved", partType = "Canon",
 expect(policy.isEligibleChoke(eligibleFacts), "eligible choke facts are accepted")
 expect(not policy.isEligibleChoke({ fullType = "Base.ChokeTubeImproved", partType = "Scope", broken = false, converted = false }),
     "non canon part is rejected")
-expect(not policy.isEligibleChoke({ fullType = "Base.ChokeTubeFull", partType = "Canon", broken = false, converted = false }),
-    "choke tube full is rejected")
+expect(policy.isEligibleChoke({ fullType = "Base.ChokeTubeFull", partType = "Canon", broken = false, converted = false }),
+    "choke tube full is accepted")
 expect(not policy.isEligibleChoke({ fullType = "Base.ChokeTubeImproved", partType = "Canon", broken = true, converted = false }),
     "broken choke is rejected")
 expect(not policy.isEligibleChoke({ fullType = "Base.ChokeTubeImproved", partType = "Canon", broken = false, converted = true }),
@@ -677,7 +678,7 @@ local checkPart = shotWeapon:getWeaponPart("Canon")
 local checkMarker, checkReadable = env.require("modelus-core/Inventory").readItemData(checkPart, policy.MARKER_KEY)
 expect(env.instanceof(shotCharacter, "IsoPlayer") and policy.isSupportedPistol(shotWeapon:getFullType())
     and env.instanceof(checkPart, "WeaponPart") and checkPart:getPartType() == "Canon"
-    and checkPart:getFullType() == policy.CHOKE_TYPE and checkMarker == true and checkReadable == true,
+    and checkPart:getFullType() == policy.CHOKE_TYPES[1] and checkMarker == true and checkReadable == true,
     "the marked-shot fixture satisfies every identity predicate")
 expect(nativeActionModule.canShoot(shotCharacter, shotWeapon), "the marked-shot fixture can shoot")
 originalCalls = 0
@@ -1040,7 +1041,8 @@ expect(#menuContext.options == 1, "the option is still offered for the same elig
 
 menuContext.options = {}
 menuHandler(0, menuContext, { menuBottle })
-expect(#menuContext.options == 0, "the option is not offered for a bottle")
+expect(#menuContext.options == 1 and menuContext.options[1].onSelect ~= nil,
+    "the option is offered for an empty bottle")
 
 menuContext.options = {}
 local markedForMenu = newItem({ classes = { "InventoryItem", "WeaponPart" }, fullType = "Base.ChokeTubeImproved",
@@ -1064,7 +1066,8 @@ local fullForMenu = newItem({ classes = { "InventoryItem", "WeaponPart" }, fullT
     category = "WeaponPart", partType = "Canon" })
 menuContainer:AddItem(fullForMenu)
 menuHandler(0, menuContext, { fullForMenu })
-expect(#menuContext.options == 0, "the option is not offered for a choke tube full")
+expect(#menuContext.options == 1 and menuContext.options[1].onSelect ~= nil,
+    "the option is offered for a choke tube full")
 
 menuContext.options = {}
 local bag = newItem({ classes = { "InventoryItem", "InventoryContainer" }, fullType = "Base.DuffelBag" })
@@ -1089,9 +1092,236 @@ local exhaustedTape = newItem({ classes = { "InventoryItem" }, fullType = "Base.
 menuContainer:AddItem(exhaustedTape)
 menuContainer:Remove(menuTape)
 menuHandler(0, menuContext, { menuChoke })
-expect(#menuContext.options == 0, "the option is not offered when the tape is exhausted")
+expect(#menuContext.options == 1 and menuContext.options[1].notAvailable == true
+    and menuContext.options[1].onSelect == nil
+    and menuContext.options[1].toolTip.description == "ContextMenu_ModelusSuppressorNeedsTape",
+    "the option explains when tape is exhausted")
+
+do
+    local root, part, spare, roll, character = conversionKit()
+    local bag = newItem({ classes = { "InventoryItem", "InventoryContainer" }, fullType = "Base.Bag" })
+    local inner = newContainer()
+    function bag:getInventory() return inner end
+    function inner:getContainingItem() return bag end
+    function character:isEquipped(item) return item == bag end
+    root:AddItem(bag)
+    local selected = newItem({ fullType = "Base.PopBottle", fluidContainer = true, fluidEmpty = true })
+    inner:AddItem(selected)
+    root:Remove(roll)
+    inner:AddItem(roll)
+    part.fullType = "Base.ChokeTubeFull"
+    player = character
+    local Inventory = env.require("modelus-core/Inventory")
+    local ordered, origins = Inventory.carriedItemOrigins(character)
+    expect(origins[spare].depth == 0 and origins[selected].depth == 1 and origins[roll].depth == 1,
+        "carried materials retain original depth")
+    expect(ordered[1].item == part and not Inventory.containsDirect(root, selected),
+        "root order wins and nested item is not direct")
+    menuContext.options = {}
+    menuHandler(0, menuContext, { selected })
+    expect(#menuContext.options == 1 and menuContext.options[1].onSelect ~= nil,
+        "selected nested bottle enables the shared option")
+    local option = menuContext.options[1]
+    option.onSelect(option.target, option.param1)
+    local chosen = queuedActions[#queuedActions]
+    expect(chosen.bottle == selected and chosen.tape == roll and chosen.choke == part,
+        "bottle entry preserves the selected instance despite a root spare")
+    expect(chosen:complete(), "full choke converts using equipped bag materials")
+    expect(not inner:contains(selected) and root:contains(spare) and roll.uses == 3 and roll.useCount == 1,
+        "conversion consumes the chosen bottle and one tape use")
+    expect(part.maxRange == 0 and part.spreadModifier == 0 and #part.mountOn == 3,
+        "full choke has the usual mounts and zero modifiers")
+    expect(not chosen:complete() and roll.useCount == 1, "repeated completion consumes nothing")
+end
+
+do
+    local root, part, bottle, roll, character = conversionKit()
+    local bag = newItem({ classes = { "InventoryItem", "InventoryContainer" }, fullType = "Base.Bag" })
+    local inner = newContainer()
+    function bag:getInventory() return inner end
+    function inner:getContainingItem() return bag end
+    function character:isEquipped(item) return item == bag end
+    root:AddItem(bag)
+    root:Remove(bottle); inner:AddItem(bottle)
+    root:Remove(roll); inner:AddItem(roll)
+    roll.uses = 1
+    part.failSetName = true
+    player = character
+    local attempt = SuppressorAction:new(character, { choke = part, bottle = bottle, tape = roll })
+    expect(not attempt:complete(), "late failure aborts nested conversion")
+    expect(inner:contains(bottle) and inner:contains(roll) and roll.uses == 1,
+        "rollback restores both exact materials and the last tape use in their origin")
+    expect(not root:contains(bottle) and not root:contains(roll), "rollback does not move materials to root")
+end
+
+do
+    local root, part, bottle, roll, character = conversionKit()
+    player = character
+    root:Remove(bottle); root:Remove(roll)
+    menuContext.options = {}
+    menuHandler(0, menuContext, { part })
+    local disabled = menuContext.options[1]
+    expect(#menuContext.options == 1 and disabled.notAvailable and disabled.onSelect == nil,
+        "missing materials leave a disabled option")
+    expect(disabled.toolTip.description == "ContextMenu_ModelusSuppressorNeedsEmptyBottle<LINE>ContextMenu_ModelusSuppressorNeedsTape",
+        "missing bottle and tape reasons appear in order")
+    menuContext.options = {}
+    menuHandler(0, menuContext, { bottle })
+    expect(menuContext.options[1].toolTip.description ==
+        "ContextMenu_ModelusSuppressorMoveSelectedBottle<LINE>ContextMenu_ModelusSuppressorNeedsTape",
+        "outside selected bottle is not replaced and its scope reason precedes tape")
+end
+
+do
+    local root, part, bottle, roll, character = conversionKit()
+    player = character
+    local calls = 0
+    function root:Remove(item) calls = calls + 1 end
+    local attempt = SuppressorAction:new(character, { choke = part, bottle = bottle, tape = roll })
+    expect(not attempt:complete() and calls == 1, "a no-op removal fails after one attempt")
+    expect(root:contains(bottle) and roll.useCount == 0 and roll.uses == 4,
+        "a no-op removal leaves bottle and tape untouched")
+end
 
 -- ------------------------------------------------- fail closed installation ---
+
+(function()
+    local root, part, bottle, roll, character = conversionKit()
+    root:Remove(part)
+    root:Remove(bottle)
+    root:Remove(roll)
+    player = character
+    menuContext.options = {}
+    menuHandler(0, menuContext, { bottle })
+    local option = menuContext.options[1]
+    expect(option and option.notAvailable and option.onSelect == nil,
+        "out-of-scope bottle with missing choke and tape is disabled")
+    expect(option.toolTip.description == "ContextMenu_ModelusSuppressorNeedsChoke<LINE>"
+        .. "ContextMenu_ModelusSuppressorMoveSelectedBottle<LINE>ContextMenu_ModelusSuppressorNeedsTape",
+        "all three reasons retain choke, bottle scope, tape ordering")
+end)()
+
+(function()
+    local root, part, bottle, roll, character = conversionKit()
+    local bag = newItem({ classes = { "InventoryItem", "InventoryContainer" }, fullType = "Base.Bag" })
+    local inner = newContainer()
+    function bag:getInventory() return inner end
+    function inner:getContainingItem() return bag end
+    function character:isEquipped(item) return item == bag end
+    root:AddItem(bag)
+    root:Remove(part)
+    inner:AddItem(part)
+    player = character
+    local action = SuppressorAction:new(character, { choke = part, bottle = bottle, tape = roll })
+    expect(not action:isValid() and not action:complete(), "nested choke is rejected by the action")
+    expect(root:contains(bottle) and bottle.container == root and root:contains(roll)
+        and roll.container == root and roll.uses == 4 and roll.useCount == 0,
+        "rejected nested choke leaves bottle and tape untouched")
+    expect(inner:contains(part) and part:getName() == "Choke (Improved)",
+        "rejected nested choke is unchanged")
+end)()
+
+(function()
+    local root, part, bottle, roll, character = conversionKit()
+    local function bag(parent)
+        local item = newItem({ classes = { "InventoryItem", "InventoryContainer" }, fullType = "Base.Bag" })
+        local inner = newContainer()
+        function item:getInventory() return inner end
+        function inner:getContainingItem() return item end
+        parent:AddItem(item)
+        return item, inner
+    end
+    local first, firstInner = bag(root)
+    local second, secondInner = bag(root)
+    local _, deep = bag(firstInner)
+    local shallowA, shallowB, deepItem = newItem({ fullType = "Base.A" }),
+        newItem({ fullType = "Base.B" }), newItem({ fullType = "Base.C" })
+    firstInner:AddItem(shallowA)
+    secondInner:AddItem(shallowB)
+    deep:AddItem(deepItem)
+    function character:isEquipped(item) return item == first or item == second end
+    player = character
+    local Inventory = env.require("modelus-core/Inventory")
+    local ordered, origins = Inventory.carriedItemOrigins(character)
+    local positions = {}
+    for i, record in ipairs(ordered) do positions[record.item] = i end
+    expect(positions[bottle] < positions[shallowA] and positions[shallowA] < positions[shallowB]
+        and positions[shallowB] < positions[deepItem], "root precedes stable breadth-first equipped bag order")
+    expect(origins[deepItem].depth == 2 and origins[shallowB].depth == 1
+        and not Inventory.containsDirect(root, deepItem), "nested depth and direct-root contract remain distinct")
+    root:Remove(bottle); firstInner:AddItem(bottle)
+    root:Remove(roll); secondInner:AddItem(roll)
+    roll.uses = 1
+    part.failSetName = true
+    local action = SuppressorAction:new(character, { choke = part, bottle = bottle, tape = roll })
+    expect(not action:complete(), "late failure with separate origins aborts")
+    expect(firstInner:contains(bottle) and secondInner:contains(roll) and roll.uses == 1,
+        "rollback restores each exact item to its separate origin")
+    expect(not root:contains(bottle) and not root:contains(roll), "rollback never adds nested items to root")
+end)()
+
+do
+    local root, part, bottle, roll, character = conversionKit()
+    local originalRemove = root.Remove
+    function root:Remove(item)
+        originalRemove(self, item)
+        error("injected removal exception")
+    end
+    player = character
+    local start = #diagnosticLines + 1
+    local attempt = SuppressorAction:new(character, { choke = part, bottle = bottle, tape = roll })
+    expect(not attempt:complete(), "detaching Remove exception aborts")
+    expect(root:contains(bottle) and bottle.container == root, "throwing removal restores the exact bottle")
+    expect(root:contains(roll) and roll.useCount == 0 and roll.uses == 4, "untouched tape is unchanged")
+    expect(not loggedLine(diagnosticLines, "conversion complete", start), "failed removal emits no success")
+end
+
+do
+    local root, part, bottle, roll, character = conversionKit()
+    player = character
+    function roll:Use()
+        self.useCount = self.useCount + 1
+        self.uses = self.uses - 1
+        error("injected use exception")
+    end
+    local attempt = SuppressorAction:new(character, { choke = part, bottle = bottle, tape = roll })
+    expect(not attempt:complete(), "throwing Use aborts")
+    expect(root:contains(bottle) and root:contains(roll) and roll.uses == 4 and roll.useCount == 1,
+        "throwing Use restores both exact inputs and charge")
+end
+
+do
+    local root, part, bottle, roll, character = conversionKit()
+    player = character
+    function root:AddItem() error("injected restore failure") end
+    function roll:Use() self.uses = self.uses - 1; error("use failure") end
+    local start = #diagnosticLines + 1
+    local attempt = SuppressorAction:new(character, { choke = part, bottle = bottle, tape = roll })
+    expect(not attempt:complete(), "restoration failure aborts")
+    expect(not root:contains(bottle) and root:contains(roll) and roll.uses == 4,
+        "failure to restore bottle does not skip restoration of tape")
+    expect(loggedLine(diagnosticLines, "conversion rollback failed", start) ~= nil,
+        "restoration failure is reported")
+    expect(not loggedLine(diagnosticLines, "conversion complete", start), "rollback failure is not logged as success")
+end
+
+do
+    local root, part, bottle, roll, character = conversionKit()
+    player = character
+    menuContext.options = {}
+    menuHandler(0, menuContext, { part })
+    local option = menuContext.options[1]
+    local before = #queuedActions
+    feature.installed = false
+    option.onSelect(option.target, option.param1)
+    feature.installed = true
+    expect(#queuedActions == before, "stale callback cannot queue after feature deactivation")
+    local active = FirearmSuppressorB42.isMenuHandlerActive
+    FirearmSuppressorB42.isMenuHandlerActive = function() return false end
+    option.onSelect(option.target, option.param1)
+    FirearmSuppressorB42.isMenuHandlerActive = active
+    expect(#queuedActions == before, "stale callback cannot queue with inactive handler")
+end
 
 -- A sandbox whose Hook.Attack registry is seeded with the stock callback exactly like the
 -- shipped engine does when the vanilla reload action registers itself at load time.

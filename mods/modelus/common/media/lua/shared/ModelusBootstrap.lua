@@ -22,6 +22,7 @@ local function modelusBootstrap()
     CoreDiagnostics.writeLine("[Modelus] auto-tidy:          registered (supported firearm, eating, drinking and tailoring contexts)")
     CoreDiagnostics.writeLine("[Modelus] nearby-loot:        active (manual nearby container contents)")
     CoreDiagnostics.writeLine("[Modelus] clothing-comfort:   registered (Nimble 5 and Strength 5)")
+    CoreDiagnostics.writeLine("[Modelus] improvised-suppressor: right-click a choke with an empty soda bottle and duct tape to make a suppressor")
     CoreDiagnostics.writeLine("[Modelus] Bootstrap complete (Lua-only runtime)")
 end
 

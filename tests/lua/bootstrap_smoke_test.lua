@@ -41,9 +41,10 @@ local expectedLines = {
     "[Modelus] auto-tidy:          registered (supported firearm, eating, drinking and tailoring contexts)",
     "[Modelus] nearby-loot:        active (manual nearby container contents)",
     "[Modelus] clothing-comfort:   registered (Nimble 5 and Strength 5)",
+    "[Modelus] improvised-suppressor: right-click a choke with an empty soda bottle and duct tape to make a suppressor",
     "[Modelus] Bootstrap complete (Lua-only runtime)",
 }
-expect(#bootLines == 23, "bootstrap retains all 23 existing messages")
+expect(#bootLines == 24, "bootstrap emits all 24 messages")
 for index, line in ipairs(expectedLines) do
     expect(bootLines[index] == line, "bootstrap line " .. tostring(index) .. " remains byte-identical and ordered")
 end
@@ -57,13 +58,14 @@ local throwingBootChunk = assert(loadfile("mods/modelus/common/media/lua/shared/
 setfenv(throwingBootChunk, throwingBootEnv)
 throwingBootChunk()
 local bootOk = pcall(bootCallback)
-expect(bootOk and throwingBootAttempts == 23,
+expect(bootOk and throwingBootAttempts == 24,
     "throwing bootstrap output sink does not interrupt the full boot callback")
 
 local metadata = assert(io.open("mods/modelus/common/mod.info", "r"))
 local metadataText = metadata:read("*a")
 metadata:close()
 local expectedVersion = assert(metadataText:match("modversion=([%d%.]+)"))
+local expectedText = "Modelus v" .. expectedVersion .. " | Suppressor: right-click a choke with an empty soda bottle and duct tape"
 local originalCalls, drawn = 0, nil
 local mainScreen = {
     render = function() originalCalls = originalCalls + 1 end,
@@ -86,7 +88,7 @@ local mainEnvironment = setmetatable({
         } end,
         MeasureStringX = function(_, font, text)
             expect(font == "medium", "MainScreen measures text with the existing font")
-            expect(text == "Modelus v" .. expectedVersion, "rendered version comes from mod metadata")
+            expect(text == expectedText, "rendered version and hint match mod metadata")
             return 50
         end,
     } end,
@@ -97,7 +99,7 @@ setfenv(mainChunk, mainEnvironment)
 mainChunk()
 mainScreen:render()
 expect(originalCalls == 1, "patched MainScreen render invokes the original once")
-expect(drawn[1] == "Modelus v" .. expectedVersion and drawn[2] == 790 and drawn[3] == 563
+expect(drawn[1] == expectedText and drawn[2] == 790 and drawn[3] == 563
     and drawn[4] == 0.4 and drawn[5] == 0.8 and drawn[6] == 1.0 and drawn[7] == 1.0
     and drawn[8] == "medium", "MainScreen retains version text, coordinates, font, and colors")
 expect(#mainLines == 1

@@ -8,5 +8,9 @@
   "ContextMenu_ModelusChangeBandage": "Change bandage",
   "ContextMenu_ModelusEquippedActionItem": "%1 (%2)",
   "ContextMenu_ModelusMakeImprovisedSuppressor": "Make improvised suppressor",
+  "ContextMenu_ModelusSuppressorNeedsChoke": "Put an unmodified, working Improved or Full choke in your main inventory.",
+  "ContextMenu_ModelusSuppressorNeedsEmptyBottle": "You need an empty soda bottle.",
+  "ContextMenu_ModelusSuppressorMoveSelectedBottle": "Put this empty soda bottle in your inventory or an equipped bag.",
+  "ContextMenu_ModelusSuppressorNeedsTape": "You need duct tape with at least one use left.",
   "ContextMenu_ModelusAutoCookRecipe": "Auto Cook: %1"
 }

@@ -13,25 +13,16 @@ local ImprovisedSuppressor = ModelusImprovisedSuppressor
 
 pcall(require, "ISUI/ISInventoryPane")
 
-local function firstMaterial(root, matches)
-    for _, item in ipairs(Inventory.directItems(root)) do
-        local facts = FirearmSuppressorB42.partFacts(item)
-        if facts and matches(facts) then return item end
+local function firstMaterial(ordered, matches, rootOnly)
+    for _, record in ipairs(ordered) do
+        local facts = FirearmSuppressorB42.partFacts(record.item)
+        if (not rootOnly or record.depth == 0) and facts and matches(facts) then return record.item end
     end
     return nil
 end
 
 function ImprovisedSuppressor.validateInputs(player, inputs)
-    if not player or type(inputs) ~= "table" then return false end
-    local root = Inventory.root(player)
-    if not root then return false end
-    for _, item in ipairs({ inputs.choke, inputs.bottle, inputs.tape }) do
-        if not item or not Inventory.containsDirect(root, item) then return false end
-    end
-    local chokeFacts = FirearmSuppressorB42.partFacts(inputs.choke)
-    local bottleFacts = FirearmSuppressorB42.partFacts(inputs.bottle)
-    local tapeFacts = FirearmSuppressorB42.partFacts(inputs.tape)
-    return Policy.canConvert(chokeFacts, bottleFacts, tapeFacts)
+    return SuppressorAction.resolveInputs(player, inputs) ~= nil
 end
 
 function ImprovisedSuppressor.onFillInventoryObjectContextMenu(playerNum, context, items)
@@ -40,31 +31,52 @@ function ImprovisedSuppressor.onFillInventoryObjectContextMenu(playerNum, contex
                 ImprovisedSuppressor.onFillInventoryObjectContextMenu) then
         return
     end
-    local player = getSpecificPlayer(playerNum)
+    local player = FirearmSuppressorB42.menuPlayer(playerNum)
     if not player then return end
-    if not Inventory.isLocalSinglePlayer(player) then return end
     local selected = ItemSelection.getSingleContextItem(items)
     if not selected then return end
     local root = Inventory.root(player)
     if not root then return end
     local facts = FirearmSuppressorB42.partFacts(selected)
-    if not Policy.isEligibleChoke(facts) then return end
-    if not Inventory.containsDirect(root, selected) then return end
-    local bottle = firstMaterial(root, Policy.isEmptySodaBottle)
-    if not bottle then return end
-    local tape = firstMaterial(root, Policy.isUsableTape)
-    if not tape then return end
-    local inputs = { choke = selected, bottle = bottle, tape = tape }
+    local ordered, origins = Inventory.carriedItemOrigins(player)
+    local choke, bottle, source
+    if Policy.isEligibleChoke(facts) and Inventory.containsDirect(root, selected) then
+        source, choke = "choke", selected
+        bottle = firstMaterial(ordered, Policy.isEmptySodaBottle)
+    elseif Policy.isEmptySodaBottle(facts) then
+        source, bottle = "bottle", selected
+        choke = firstMaterial(ordered, Policy.isEligibleChoke, true)
+    else
+        return
+    end
+    local tape = firstMaterial(ordered, Policy.isUsableTape)
+    local reasons, tokens = {}, {}
+    local function missing(key, token)
+        reasons[#reasons + 1], tokens[#tokens + 1] = key, token
+    end
+    if not choke then missing("ContextMenu_ModelusSuppressorNeedsChoke", "choke") end
+    if not bottle then
+        missing("ContextMenu_ModelusSuppressorNeedsEmptyBottle", "bottle")
+    elseif source == "bottle" and not origins[bottle] then
+        missing("ContextMenu_ModelusSuppressorMoveSelectedBottle", "bottle_scope")
+    end
+    if not tape then missing("ContextMenu_ModelusSuppressorNeedsTape", "tape") end
+    local inputs = { choke = choke, bottle = bottle, tape = tape }
     local function onSelect(target, selectedPlayerNum)
-        if not ImprovisedSuppressor.installed then return end
-        local targetPlayer = getSpecificPlayer(selectedPlayerNum)
+        if not ImprovisedSuppressor.installed or not FirearmSuppressorB42.isMenuHandlerActive(
+                ImprovisedSuppressor.onFillInventoryObjectContextMenu) then return end
+        local targetPlayer = FirearmSuppressorB42.menuPlayer(selectedPlayerNum)
         if not targetPlayer then return end
-        if not Inventory.isLocalSinglePlayer(targetPlayer) then return end
         if not ImprovisedSuppressor.validateInputs(targetPlayer, inputs) then return end
         local action = SuppressorAction:new(targetPlayer, inputs)
-        ISTimedActionQueue.add(action)
+        FirearmSuppressorB42.queueAction(action)
     end
-    context:addOption(getText("ContextMenu_ModelusMakeImprovisedSuppressor"), selected, onSelect, playerNum)
+    if #reasons > 0 then
+        Diagnostics.debug("Suppressor", "menu source=" .. source .. " result=disabled missing="
+            .. table.concat(tokens, ","))
+    end
+    FirearmSuppressorB42.addTranslatedMenuOption(context, "ContextMenu_ModelusMakeImprovisedSuppressor",
+        selected, onSelect, playerNum, reasons)
 end
 
 function ImprovisedSuppressor.unregisterMenuHandler(phase)

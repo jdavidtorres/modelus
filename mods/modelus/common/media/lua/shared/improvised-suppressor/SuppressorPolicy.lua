@@ -1,6 +1,6 @@
 local SuppressorPolicy = {}
 
-SuppressorPolicy.CHOKE_TYPE = "Base.ChokeTubeImproved"
+SuppressorPolicy.CHOKE_TYPES = { "Base.ChokeTubeImproved", "Base.ChokeTubeFull" }
 SuppressorPolicy.BOTTLE_TYPES = { "Base.PopBottle", "Base.PopBottleRare" }
 SuppressorPolicy.PISTOL_TYPES = { "Base.Pistol", "Base.Pistol2", "Base.Pistol3" }
 SuppressorPolicy.MARKER_KEY = "ModelusImprovisedSuppressorV1"
@@ -22,9 +22,13 @@ function SuppressorPolicy.isConverted(facts)
     return facts ~= nil and facts.converted == true
 end
 
+function SuppressorPolicy.isSupportedChoke(fullType)
+    return contains(SuppressorPolicy.CHOKE_TYPES, fullType)
+end
+
 function SuppressorPolicy.isEligibleChoke(facts)
     if facts == nil then return false end
-    if facts.fullType ~= SuppressorPolicy.CHOKE_TYPE then return false end
+    if not SuppressorPolicy.isSupportedChoke(facts.fullType) then return false end
     if facts.partType ~= "Canon" then return false end
     if facts.broken ~= false then return false end
     if facts.converted ~= false then return false end

@@ -30,6 +30,14 @@ function Inventory.containsDirect(container, item)
     return valid and found == true
 end
 
+function Inventory.directListingContains(container, item)
+    local read, items = call(container, "getItems")
+    if not read or not items then return nil end
+    local valid, found = pcall(Lists.contains, items, item)
+    if not valid then return nil end
+    return found == true
+end
+
 function Inventory.equippedContainer(player, item)
     local root = Inventory.root(player)
     if not root or not Inventory.containsDirect(root, item) then return nil end
@@ -53,6 +61,51 @@ function Inventory.equippedContainers(player)
         end
     end
     return result
+end
+
+function Inventory.carriedItemOrigins(player)
+    local ordered, byItem = {}, {}
+    local root = Inventory.root(player)
+    if not root then return ordered, byItem end
+    local seenContainers = { [root] = true }
+    local queue = {}
+    local function scan(container, depth, descend)
+        for _, item in ipairs(Inventory.directItems(container)) do
+            local ok, owner = call(item, "getContainer")
+            if ok and owner == container and not byItem[item] then
+                local record = { item = item, container = container, depth = depth }
+                ordered[#ordered + 1] = record
+                byItem[item] = record
+                if descend then
+                    local valid, isContainer = pcall(instanceof, item, "InventoryContainer")
+                    if valid and isContainer then
+                        local innerOk, inner = call(item, "getInventory")
+                        if innerOk and inner and not seenContainers[inner] then
+                            local ownerOk, containing = call(inner, "getContainingItem")
+                            if ownerOk and containing == item then
+                                seenContainers[inner] = true
+                                queue[#queue + 1] = { container = inner, depth = depth + 1 }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    scan(root, 0, false)
+    for _, entry in ipairs(Inventory.equippedContainers(player)) do
+        if not seenContainers[entry.container] then
+            seenContainers[entry.container] = true
+            queue[#queue + 1] = { container = entry.container, depth = 1 }
+        end
+    end
+    local index = 1
+    while index <= #queue do
+        local entry = queue[index]
+        scan(entry.container, entry.depth, true)
+        index = index + 1
+    end
+    return ordered, byItem
 end
 
 function Inventory.equippedActionItems(player)
