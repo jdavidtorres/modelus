@@ -1199,7 +1199,7 @@ end
     expect(option.toolTip.description == "ContextMenu_ModelusSuppressorNeedsChoke<LINE>"
         .. "ContextMenu_ModelusSuppressorMoveSelectedBottle<LINE>ContextMenu_ModelusSuppressorNeedsTape",
         "all three reasons retain choke, bottle scope, tape ordering")
-end)()
+end)();
 
 (function()
     local root, part, bottle, roll, character = conversionKit()
@@ -1219,7 +1219,7 @@ end)()
         "rejected nested choke leaves bottle and tape untouched")
     expect(inner:contains(part) and part:getName() == "Choke (Improved)",
         "rejected nested choke is unchanged")
-end)()
+end)();
 
 (function()
     local root, part, bottle, roll, character = conversionKit()

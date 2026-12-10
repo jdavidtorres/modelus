@@ -492,6 +492,13 @@ tidyEnv.require = function(name)
         end
         return tidyEnv.ModelusAutoTidyPolicy
     end
+    if name == "modelus-core/SatchelWear" then
+        if not tidyEnv.ModelusTestSatchelWear then
+            local chunk = assert(loadfile("mods/modelus/common/media/lua/client/modelus-core/SatchelWear.lua"))
+            setfenv(chunk, tidyEnv); tidyEnv.ModelusTestSatchelWear = chunk()
+        end
+        return tidyEnv.ModelusTestSatchelWear
+    end
     if name == "modelus-core/Inventory" or name == "modelus-core/Numbers"
             or name == "modelus-core/Lists" or name == "modelus-core/Varargs" then
         local key = name == "modelus-core/Inventory" and "ModelusTestInventory"
@@ -2223,4 +2230,492 @@ for index = invalidTraceStart + 1, #traceOutput do
 end
 expect(not invalidRestoreSubmitted,
     "uncommitted invalid transfer produces no synthetic restoration submission")
+
+;(function()
+    local tokens = setmetatable({}, { __index = function(t, key)
+        local value = {}; rawset(t, key, value); return value
+    end })
+    tidyEnv.ItemBodyLocation, tidyEnv.ItemTag = tokens, { WEARABLE = {}, REPLACE_PRIMARY = {} }
+    local slot = { multi = false }
+    function slot:setMultiItem(value) self.multi = value end
+    function slot:isMultiItem() return self.multi end
+    local group = {}
+    function group:getOrCreateLocation() return slot end
+    function group:getLocation() return slot end
+    tidyEnv.BodyLocations = { getGroup = function() return group end }
+    tidyEnv.Events.OnGameBoot = { Add = function() end, Remove = function() end }
+    tidyEnv.Events.OnGameStart.Remove = function() end
+    tidyEnv.getSpecificPlayer = function() return nil end
+    tidyEnv.getCell = function() return {} end
+    tidyEnv.triggerEvent = function() end
+    tidyEnv.getPlayerInventory = function() return { refreshBackpacks = function() end } end
+    tidyEnv.ISBaseObject = nativeEnv.ISBaseObject
+    local priorRequire = tidyEnv.require
+    tidyEnv.require = function(name)
+        if name == "ISBaseObject" then return end
+        return priorRequire(name)
+    end
+    for _, name in ipairs({ "ISWearClothing", "ISUnequipAction", "ISEquipWeaponAction", "ISTransferAction" }) do
+        loadNative("shared/TimedActions/" .. name .. ".lua", tidyEnv)
+    end
+    local adapter = tidyEnv.require("modelus-core/SatchelWear")
+    local specialTypes = {
+        ["Base.Bag_Satchel_Medical"] = true, ["Base.Bag_Satchel_Military"] = true,
+        ["Base.Bag_Satchel_Fishing"] = true,
+    }
+    expect(adapter.install({ specialTypes = specialTypes, maxWorn = 2 }),
+        "real satchel adapter installs with real timed-action classes")
+    tidyEnv.getSpecificPlayer = function(index) return index == 0 and player or nil end
+    local origins = tidyEnv.require("auto-tidy/AutoTidyOrigins")
+    local actions = tidyEnv.require("auto-tidy/AutoTidyActions")
+    local function fixture()
+        setup()
+        local worn = { entries = {}, unreadable = false }
+        function worn:size() if self.unreadable then error("unreadable") end; return #self.entries end
+        function worn:getItemByIndex(index) return self.entries[index + 1] and self.entries[index + 1].item end
+        function worn:getLocation(value)
+            for _, entry in ipairs(self.entries) do if entry.item == value then return entry.location end end
+        end
+        function worn:getBodyLocationGroup() return group end
+        function worn:remove(value)
+            for index, entry in ipairs(self.entries) do
+                if entry.item == value then table.remove(self.entries, index); return end
+            end
+        end
+        function worn:setItem(location, value)
+            self:remove(value)
+            if not slot.multi then
+                for index = #self.entries, 1, -1 do
+                    if self.entries[index].location == location then table.remove(self.entries, index) end
+                end
+            end
+            if value then self.entries[#self.entries + 1] = { location = location, item = value } end
+        end
+        player.getWornItems = function() return worn end
+        player.getWornItem = function(_, location)
+            for _, entry in ipairs(worn.entries) do if entry.location == location then return entry.item end end
+        end
+        player.setWornItem = function(_, location, value) worn:setItem(location, value) end
+        player.removeFromHands = function() return true end
+        player.onWornItemsChanged = function() end
+        player.getCell = function() return { addToProcessItems = function() end } end
+        player.getHumanVisual = function() return { getHairModel = function()
+            return { contains = function() return false end }
+        end } end
+        local function bag(name, location)
+            local value = item(name, root)
+            value.nativeClass = "InventoryContainer"
+            value.isBroken = function(self) return self.broken == true end
+            value.canBeEquipped = function() return location or tokens.SATCHEL end
+            value.IsInventoryContainer = function() return true end
+            value.IsClothing = function() return false end
+            value.getClothingItem = function() return nil end
+            return value
+        end
+        return worn, bag
+    end
+    local function transaction(worn, mutation, beforeMutation)
+        local tx, operation
+        runtime.withOperation(player, "tailoring", nil, nil, function()
+            tx = runtime.context
+            operation = { character = player, complete = function()
+                if mutation then mutation() end
+                return true
+            end }
+            queue.queue, queue.current = { operation }, operation
+            runtime.observeAction(operation)
+        end)
+        if beforeMutation then beforeMutation() end
+        operation:complete()
+        queue.queue, queue.current = {}, nil
+        return tx
+    end
+    local worn, bag = fixture()
+    local a, b = bag("Base.Bag_Satchel_Medical"), bag("Base.Bag_Satchel_Fishing")
+    worn:setItem(tokens.SATCHEL, a); worn:setItem(tokens.SATCHEL, b)
+    local snap = origins.snapshotEquipment(player)
+    expect(snap.worn[tokens.SATCHEL][a] and snap.worn[tokens.SATCHEL][b]
+        and snap.wornOrder[1].item == a and snap.wornOrder[2].item == b
+        and snap.wornLocations[a] == tokens.SATCHEL and snap.wornLocations[b] == tokens.SATCHEL,
+        "snapshot preserves two exact ordered satchel identities")
+    local tx = transaction(worn, function() worn:remove(b) end)
+    expect(tx.equipment.worn[tokens.SATCHEL] ~= tx.expectedEquipment.worn[tokens.SATCHEL]
+        and tx.expectedEquipment.worn[tokens.SATCHEL][a]
+        and not tx.expectedEquipment.worn[tokens.SATCHEL][b]
+        and tx.equipment.worn[tokens.SATCHEL][b], "owned removal retains A and deep copies original set")
+    local restore = actions.buildRestoration(player, tx)
+    expect(#restore == 1 and restore[1].item == b, "single missing original queues exact B")
+    expect(restore[1]:complete() == true and worn:getLocation(a) == tokens.SATCHEL
+        and worn:getLocation(b) == tokens.SATCHEL, "real wear restores B without displacing A")
+
+    worn, bag = fixture()
+    a, b = bag("Base.Bag_Satchel_Medical"), bag("Base.Bag_Satchel_Fishing")
+    worn:setItem(tokens.SATCHEL, a); worn:setItem(tokens.SATCHEL, b)
+    tx = transaction(worn)
+    expect(#actions.buildRestoration(player, tx) == 0, "unchanged pair queues no wear")
+    tx.expectedEquipment.worn[tokens.SATCHEL][a] = nil
+    expect(tx.equipment.worn[tokens.SATCHEL][a], "expected set mutation cannot alter snapshot")
+
+    worn, bag = fixture()
+    a, b = bag("Base.Bag_Satchel_Medical"), bag("Base.Bag_Satchel_Fishing")
+    worn:setItem(tokens.SATCHEL, a); worn:setItem(tokens.SATCHEL, b)
+    tx = transaction(worn, function() worn:remove(a); worn:remove(b) end)
+    restore = actions.buildRestoration(player, tx)
+    expect(#restore == 2 and restore[1].item == a and restore[2].item == b,
+        "two missing originals are queued in snapshot order")
+    local priorPerform, preflight = base.perform, false
+    base.perform = function()
+        preflight = restore[2]:isValid() and not restore[2].modelusGuardSkipped
+    end
+    restore[1]:perform()
+    base.perform = priorPerform
+    expect(preflight, "follower preflight during native predecessor perform tolerates pending state")
+    expect(restore[1]:complete() == true and restore[2]:complete() == true
+        and worn:getLocation(a) == tokens.SATCHEL and worn:getLocation(b) == tokens.SATCHEL,
+        "follower completes only after verified predecessor")
+
+    worn, bag = fixture()
+    a, b = bag("Base.Bag_Satchel_Medical"), bag("Base.Bag_Satchel_Fishing")
+    worn:setItem(tokens.SATCHEL, a); worn:setItem(tokens.SATCHEL, b)
+    tx = transaction(worn, function() worn:remove(a); worn:remove(b) end)
+    restore = actions.buildRestoration(player, tx)
+    restore[1].modelusGuardSkipped = true
+    restore[1]:complete()
+    worn:setItem(tokens.SATCHEL, a)
+    restore[2]:complete()
+    expect(restore[2].modelusGuardSkipped and worn:getLocation(b) == nil,
+        "failed predecessor plus external A cannot authorize follower")
+    worn, bag = fixture()
+    a, b = bag("Base.Bag_Satchel_Medical"), bag("Base.Bag_Satchel_Fishing")
+    worn:setItem(tokens.SATCHEL, a); worn:setItem(tokens.SATCHEL, b)
+    tx = transaction(worn, function() worn:remove(a); worn:remove(b) end)
+    local nativeComplete = tidyEnv.ISWearClothing.complete
+    tidyEnv.ISWearClothing.complete = function() return false, nil, "sentinel" end
+    restore = actions.buildRestoration(player, tx)
+    tidyEnv.ISWearClothing.complete = nativeComplete
+    local first, middle, last = restore[1]:complete()
+    worn:setItem(tokens.SATCHEL, a)
+    restore[2]:complete()
+    expect(first == false and middle == nil and last == "sentinel"
+        and not restore[1].modelusGuardSkipped and restore[2].modelusGuardSkipped
+        and not worn:getLocation(b), "false predecessor preserves tagged returns and cannot authorize follower")
+    worn, bag = fixture()
+    a, b = bag("Base.Bag_Satchel_Medical"), bag("Base.Bag_Satchel_Fishing")
+    worn:setItem(tokens.SATCHEL, a); worn:setItem(tokens.SATCHEL, b)
+    tx = transaction(worn, function() worn:remove(a); worn:remove(b) end)
+    restore = actions.buildRestoration(player, tx)
+    restore[2]:complete()
+    expect(restore[2].modelusGuardSkipped and not worn:getLocation(b),
+        "follower cannot complete before its predecessor")
+
+    local trace = tidyEnv.ModelusAutoTidyDiagnostics
+    local oldEmit, reasons = trace.emit, {}
+    trace.emit = function(event, fields)
+        if event == "restore.exclude" then reasons[#reasons + 1] = fields.reason end
+        return oldEmit(event, fields)
+    end
+    local function hasReason(reason)
+        for _, value in ipairs(reasons) do if value == reason then return true end end
+        return false
+    end
+    local function pair()
+        local list, make = fixture()
+        local first, second = make("Base.Bag_Satchel_Medical"), make("Base.Bag_Satchel_Fishing")
+        list:setItem(tokens.SATCHEL, first); list:setItem(tokens.SATCHEL, second)
+        reasons = {}
+        return list, make, first, second
+    end
+    worn, bag, a, b = pair()
+    tx = transaction(worn)
+    expect(#actions.buildRestoration(player, tx) == 0 and not hasReason("worn-state-unreadable")
+        and not hasReason("worn-set-diverged") and not hasReason("worn-original-unavailable")
+        and not hasReason("worn-slot-not-restorable"),
+        "unchanged pair emits no new worn exclusion diagnostics")
+    worn, bag, a, b = pair()
+    local other = bag("Base.Jacket", tokens.BACK)
+    worn:setItem(tokens.BACK, other)
+    local primary, secondary
+    player.getPrimaryHandItem = function() return primary end
+    player.getSecondaryHandItem = function() return secondary end
+    tx = transaction(worn, function()
+        worn:remove(b); primary = other
+    end)
+    expect(tx.expectedEquipment.worn[tokens.BACK][other]
+        and tx.expectedEquipment.worn[tokens.SATCHEL][a]
+        and not tx.expectedEquipment.worn[tokens.SATCHEL][b]
+        and tx.expectedEquipment.primary == other and tx.expectedEquipment.secondary == nil,
+        "tracked removal preserves other buckets and observes hand delta")
+    local added = bag("Base.Other", tokens.BACK)
+    tx = nil
+    runtime.transactions[player] = nil
+    tx = transaction(worn, function() worn:setItem(tokens.BACK, added); secondary = added end)
+    expect(tx.expectedEquipment.worn[tokens.BACK][other] and tx.expectedEquipment.worn[tokens.BACK][added]
+        and tx.expectedEquipment.worn[tokens.SATCHEL][a] and tx.expectedEquipment.secondary == added,
+        "tracked addition merges only the new identity and observes secondary hand delta")
+
+    worn, bag, a, b = pair()
+    tx = transaction(worn, function() worn:remove(b); worn.unreadable = true end)
+    worn.unreadable = false
+    expect(tx.expectedEquipment.wornUnreadable and tx.expectedEquipment.worn[tokens.SATCHEL][b]
+        and #actions.buildRestoration(player, tx) == 0 and hasReason("worn-state-unreadable"),
+        "unreadable after-state never learns removal or restores worn")
+    worn, bag, a, b = pair()
+    tx = transaction(worn, function() worn.unreadable = false; worn:remove(b) end,
+        function() worn.unreadable = true end)
+    expect(tx.expectedEquipment.wornUnreadable and tx.expectedEquipment.worn[tokens.SATCHEL][b]
+        and #actions.buildRestoration(player, tx) == 0 and hasReason("worn-state-unreadable"),
+        "unreadable before-state never learns removal")
+
+    worn, bag, a, b = pair()
+    local clone = bag("Base.Bag_Satchel_Fishing")
+    tx = transaction(worn, function() worn:remove(b) end)
+    worn:setItem(tokens.SATCHEL, clone)
+    expect(#actions.buildRestoration(player, tx) == 0 and hasReason("worn-set-diverged"),
+        "same-type foreign clone diverges by identity")
+    worn, bag, a, b = pair()
+    tx = transaction(worn, function() worn:remove(b) end)
+    worn:remove(a)
+    expect(#actions.buildRestoration(player, tx) == 0 and hasReason("worn-set-diverged"),
+        "missing expected member fails closed")
+    worn, bag, a, b = pair()
+    local extra = bag("Base.Bag_Satchel_Military")
+    tx = transaction(worn, function() worn:remove(b); worn:setItem(tokens.SATCHEL, extra) end)
+    expect(#actions.buildRestoration(player, tx) == 0 and hasReason("worn-set-diverged"),
+        "tracked foreign variant is not evicted to restore a pair")
+    worn, bag, a, b = pair()
+    extra = bag("Base.Bag_Satchel_Military")
+    tx = transaction(worn, function() worn:remove(b) end, function() worn:setItem(tokens.SATCHEL, extra) end)
+    expect(#actions.buildRestoration(player, tx) == 0 and hasReason("worn-set-diverged"),
+        "external difference before tracked completion is not learned")
+    for _, mode in ipairs({ "moved", "consumed", "broken" }) do
+        worn, bag, a, b = pair()
+        tx = transaction(worn, function() worn:remove(b) end)
+        if mode == "moved" then move(b, container("outside root"))
+        elseif mode == "consumed" then root.items[b], b.container = nil, nil
+        else b.broken = true end
+        expect(#actions.buildRestoration(player, tx) == 0 and hasReason("worn-original-unavailable"),
+            mode .. " original is not restored")
+    end
+    worn, bag, a, b = pair()
+    tx = transaction(worn, function() worn:remove(b) end)
+    worn:setItem(tokens.BACK, b)
+    expect(#actions.buildRestoration(player, tx) == 0 and hasReason("worn-original-unavailable"),
+        "original already worn at another location is unavailable")
+
+    worn, bag, a, b = pair()
+    tx = transaction(worn, function() worn:remove(b) end)
+    restore = actions.buildRestoration(player, tx)
+    worn.unreadable = true
+    restore[1]:complete()
+    worn.unreadable = false
+    expect(restore[1].modelusGuardSkipped and not worn:getLocation(b), "guard rejects unreadable live snapshot")
+    worn, bag, a, b = pair()
+    tx = transaction(worn, function() worn:remove(b) end)
+    restore = actions.buildRestoration(player, tx)
+    worn:setItem(tokens.SATCHEL, bag("Base.Bag_Satchel_Fishing"))
+    restore[1]:complete()
+    expect(restore[1].modelusGuardSkipped and not worn:getLocation(b), "guard rejects late foreign identity")
+    worn, bag, a, b = pair()
+    tx = transaction(worn, function() worn:remove(b) end)
+    restore = actions.buildRestoration(player, tx)
+    worn:setItem(tokens.SATCHEL, bag("Base.Bag_Satchel_Fishing"))
+    restore[1]:start()
+    expect(restore[1].modelusGuardSkipped and not worn:getLocation(b),
+        "start guard rereads and rejects late foreign identity")
+
+    worn, bag = fixture()
+    a, b = bag("Base.Bag_Satchel_Medical"), bag("Base.Bag_Satchel_Military")
+    worn:setItem(tokens.SATCHEL, a)
+    tx = transaction(worn, function() worn:remove(a); worn:setItem(tokens.SATCHEL, b) end)
+    reasons = {}
+    expect(#actions.buildRestoration(player, tx) == 0 and hasReason("worn-slot-not-restorable"),
+        "special singleton cannot be appended over another special")
+    worn, bag = fixture()
+    a, b = bag("Base.Bag_Satchel"), bag("Base.Bag_Satchel_Military")
+    worn:setItem(tokens.SATCHEL, a)
+    tx = transaction(worn, function() worn:remove(a); worn:setItem(tokens.SATCHEL, b) end)
+    restore = actions.buildRestoration(player, tx)
+    expect(#restore == 1 and restore[1].item == a and restore[1]:complete() == true
+        and worn:getLocation(a) == tokens.SATCHEL and not worn:getLocation(b),
+        "ordinary singleton replaces exactly expected special using real native wear")
+    worn, bag = fixture()
+    a, b = bag("Base.Bag_Satchel"), bag("Base.Bag_Satchel_Military")
+    worn:setItem(tokens.SATCHEL, a)
+    tx = transaction(worn, function() worn:remove(a); worn:setItem(tokens.SATCHEL, b) end)
+    restore = actions.buildRestoration(player, tx)
+    worn.unreadable = true
+    restore[1]:complete()
+    worn.unreadable = false
+    expect(restore[1].modelusGuardSkipped and worn:getLocation(b) == tokens.SATCHEL,
+        "ordinary singleton guard fails closed on unreadable worn state")
+    worn, bag = fixture()
+    a, b = bag("Base.Bag_Satchel_Medical"), bag("Base.Bag_Satchel")
+    worn:setItem(tokens.SATCHEL, a)
+    tx = transaction(worn, function() worn:remove(a); worn:setItem(tokens.SATCHEL, b) end)
+    restore = actions.buildRestoration(player, tx)
+    expect(#restore == 1 and restore[1]:complete() == true and worn:getLocation(a) == tokens.SATCHEL
+        and not worn:getLocation(b), "special singleton can replace an expected ordinary satchel")
+    worn, bag = fixture()
+    a, b = bag("Base.BackpackA", tokens.BACK), bag("Base.BackpackB", tokens.BACK)
+    worn:setItem(tokens.BACK, a)
+    tx = transaction(worn, function() worn:remove(a); worn:setItem(tokens.BACK, b) end)
+    restore = actions.buildRestoration(player, tx)
+    expect(#restore == 1 and restore[1].item == a,
+        "ordinary singleton retains canRestoreSlot replacement behavior")
+    worn, bag = fixture()
+    a, b = bag("Base.Bag_Satchel"), bag("Base.Bag_Satchel_Military")
+    worn:setItem(tokens.SATCHEL, a)
+    tx = transaction(worn)
+    worn:remove(a); worn:setItem(tokens.SATCHEL, b)
+    reasons = {}
+    expect(#actions.buildRestoration(player, tx) == 0 and hasReason("worn-set-diverged"),
+        "untracked singleton replacement is not overwritten")
+    for _, mode in ipairs({ "aborted", "superseded", "disabled" }) do
+        worn, bag, a, b = pair()
+        tx = transaction(worn, function() worn:remove(b) end)
+        restore = actions.buildRestoration(player, tx)
+        if mode == "aborted" then tx.state = "aborted"
+        elseif mode == "superseded" then tx.superseded = true
+        else tx.enabledCheck = function() return false end end
+        restore[1]:complete()
+        expect(restore[1].modelusGuardSkipped and not worn:getLocation(b),
+            mode .. " transaction vetoes queued restoration")
+    end
+    do
+        local function readDefinitions(filename)
+            local path = sourceRoot .. "/../scripts/generated/items/" .. filename
+            local file = assert(io.open(path, "r"),
+                "Auto Tidy tailoring native-source suite: missing installed item script: " .. path)
+            local text = file:read("*a")
+            file:close()
+            expect(text:match("^%s*module%s+Base%s*{") ~= nil, path .. " declares module Base")
+            local result = {}
+            for name, body in text:gmatch("item%s+([%w_]+)%s*(%b{})") do
+                local function field(key)
+                    return body:match("[\r\n]%s*" .. key .. "%s*=%s*([^,%s]+)%s*,")
+                end
+                result["Base." .. name] = {
+                    fullType = "Base." .. name, itemType = field("ItemType"),
+                    canBeEquipped = field("CanBeEquipped"), bodyLocation = field("BodyLocation"),
+                    tags = field("Tags"),
+                }
+            end
+            return result
+        end
+        local clothing = readDefinitions("clothing.txt")
+        local containers = readDefinitions("container.txt")
+        local carriers, specials = {}, {}
+        for _, name in ipairs({ "Base.Bag_LeatherWaterBag", "Base.CanteenCowboy" }) do
+            local definition = clothing[name]
+            expect(definition and definition.fullType == name and definition.itemType == "base:clothing"
+                and definition.bodyLocation == "base:satchel" and definition.canBeEquipped == nil
+                and not (definition.tags or ""):find("base:wearable", 1, true),
+                name .. " is Clothing bound to base:satchel via BodyLocation")
+            expect(not adapter.isSpecial(definition.fullType, specialTypes),
+                name .. " is not a configured special")
+            carriers[#carriers + 1] = definition
+        end
+        for _, name in ipairs({ "Base.Bag_Satchel_Medical", "Base.Bag_Satchel_Military",
+                "Base.Bag_Satchel_Fishing" }) do
+            local definition = containers[name]
+            expect(definition and definition.fullType == name and definition.itemType == "base:container"
+                and definition.canBeEquipped == "base:satchel"
+                and adapter.isSpecial(definition.fullType, specialTypes),
+                name .. " is a special container bound via CanBeEquipped")
+            specials[#specials + 1] = definition
+        end
+        local function fromScript(make, definition)
+            local value = make(definition.fullType)
+            if definition.itemType == "base:clothing" then
+                value.nativeClass = "Clothing"
+                value.getCategory = function() return "Clothing" end
+                value.getBodyLocation = function()
+                    return definition.bodyLocation == "base:satchel" and tokens.SATCHEL or nil
+                end
+                value.canBeEquipped = function() return "" end
+                value.IsClothing = function() return true end
+                value.IsInventoryContainer = function() return false end
+            else
+                value.canBeEquipped = function()
+                    return definition.canBeEquipped == "base:satchel" and tokens.SATCHEL or nil
+                end
+            end
+            return value
+        end
+        for _, definition in ipairs(carriers) do
+            local fullType = definition.fullType
+            worn, bag, a, b = pair()
+            local water = fromScript(bag, definition)
+            tx = transaction(worn, function()
+                worn:remove(b)
+                local wear = tidyEnv.ISWearClothing:new(player, water)
+                local saved = base.perform
+                base.perform = function() end
+                wear:perform()
+                base.perform = saved
+                expect(wear:complete() == true,
+                    "tracked native wear replaces special with " .. fullType)
+            end)
+            expect(#actions.buildRestoration(player, tx) == 0 and hasReason("worn-set-diverged")
+                and worn:getLocation(water) == tokens.SATCHEL and not worn:getLocation(a),
+                "pair restoration does not evict tracked " .. fullType)
+            worn, bag = fixture()
+            water, b = fromScript(bag, definition), bag("Base.Bag_Satchel_Medical")
+            worn:setItem(tokens.SATCHEL, water)
+            tx = transaction(worn, function()
+                local wear = tidyEnv.ISWearClothing:new(player, b)
+                local saved = base.perform
+                base.perform = function() end
+                wear:perform()
+                base.perform = saved
+                expect(wear:complete() == true,
+                    "tracked native wear replaces " .. fullType .. " with special")
+            end)
+            restore = actions.buildRestoration(player, tx)
+            if restore[1] then
+                local saved = base.perform
+                base.perform = function() end
+                restore[1]:perform()
+                base.perform = saved
+            end
+            expect(#restore == 1 and restore[1].item == water and restore[1]:complete() == true
+                and worn:getLocation(water) == tokens.SATCHEL and not worn:getLocation(b),
+                "singleton " .. fullType .. " replaces tracked special")
+            worn, bag = fixture()
+            water, b = fromScript(bag, definition), bag("Base.Bag_Satchel_Medical")
+            worn:setItem(tokens.SATCHEL, water)
+            tx = transaction(worn)
+            worn:remove(water); worn:setItem(tokens.SATCHEL, b)
+            reasons = {}
+            expect(#actions.buildRestoration(player, tx) == 0 and hasReason("worn-set-diverged"),
+                "external special cannot replace original " .. fullType .. " unnoticed")
+        end
+        for _, definition in ipairs(carriers) do
+            local list, make = fixture()
+            local water = fromScript(make, definition)
+            local medical = fromScript(make, specials[1])
+            local military = fromScript(make, specials[2])
+            list:setItem(tokens.SATCHEL, water)
+            expect(adapter.permitsSingletonRestore(player, tokens.SATCHEL, medical, water)
+                and not adapter.permitsSingletonRestore(player, tokens.SATCHEL, medical, military),
+                definition.fullType .. " allows singleton restoration unlike a second special")
+            local wear = tidyEnv.ISWearClothing:new(player, medical)
+            expect(wear:complete() == true and list:getLocation(medical) == tokens.SATCHEL
+                and list:getLocation(water) == nil,
+                "native wear replaces worn " .. definition.fullType .. " instead of stacking")
+
+            list, make = fixture()
+            water = fromScript(make, definition)
+            medical, military = fromScript(make, specials[1]), fromScript(make, specials[2])
+            list:setItem(tokens.SATCHEL, medical)
+            list:setItem(tokens.SATCHEL, military)
+            wear = tidyEnv.ISWearClothing:new(player, water)
+            expect(wear:complete() == false and list:getLocation(water) == nil
+                and list:getLocation(medical) == tokens.SATCHEL
+                and list:getLocation(military) == tokens.SATCHEL and list:size() == 2,
+                definition.fullType .. " is rejected at cap without displacing either special")
+        end
+    end
+    trace.emit = oldEmit
+end)()
 return assertions

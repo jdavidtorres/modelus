@@ -30,6 +30,30 @@ function Inventory.containsDirect(container, item)
     return valid and found == true
 end
 
+function Inventory.wornEntries(player)
+    local ok, entries, worn = pcall(function()
+        local collection = player:getWornItems()
+        if not collection or type(collection.size) ~= "function"
+                or type(collection.getItemByIndex) ~= "function"
+                or type(collection.getLocation) ~= "function" then
+            error("missing worn capability")
+        end
+        local size = collection:size()
+        if not Numbers.isNonNegativeInteger(size) then error("invalid worn size") end
+        local result, seen = {}, {}
+        for index = 0, size - 1 do
+            local item = collection:getItemByIndex(index)
+            if not item or seen[item] then error("invalid worn item") end
+            local location = collection:getLocation(item)
+            if not location then error("invalid worn location") end
+            seen[item] = true
+            result[#result + 1] = {item = item, location = location}
+        end
+        return result, collection
+    end)
+    if ok then return entries, worn end
+end
+
 function Inventory.directListingContains(container, item)
     local read, items = call(container, "getItems")
     if not read or not items then return nil end

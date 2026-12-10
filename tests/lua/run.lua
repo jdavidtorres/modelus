@@ -18,6 +18,8 @@ local nativeSetfenv = setfenv
 local loaderChunk = assert(loadfile("tests/lua/support/modelus_core_loader.lua"))
 local CoreLoader = loaderChunk()
 local coreConsumers = {
+    ["client/multi-satchel/MultiSatchel.lua"] = true,
+    ["client/modelus-core/SatchelWear.lua"] = true,
     ["client/modelus-core/FirearmActionSafety.lua"] = true,
     ["client/modelus-core/EvolvedRecipePreparation.lua"] = true,
     ["client/auto-cook/AutoCook.lua"] = true,
@@ -31,6 +33,7 @@ local coreConsumers = {
     ["client/modelus-core/InventoryCategories.lua"] = true,
     ["client/modelus-core/LootContainers.lua"] = true,
     ["client/auto-tidy/AutoTidyCategoryRouting.lua"] = true,
+    ["client/auto-tidy/AutoTidyActions.lua"] = true,
     ["shared/modelus-core/Inventory.lua"] = true,
     ["client/modelus-core/CarryThreshold.lua"] = true,
     ["client/strength-carry-bonus/StrengthCarryBonus.lua"] = true,
@@ -95,6 +98,10 @@ end
 
 local root = "."
 local syntaxFiles = {
+    "tests/lua/multi_satchel_vanilla_test.lua",
+    "mods/modelus/common/media/lua/client/multi-satchel/MultiSatchel.lua",
+    "tests/lua/multi_satchel_policy_test.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/SatchelWear.lua",
     "tests/lua/manual_firearm_init_fallback_test.lua",
     "mods/modelus/common/media/lua/client/modelus-core/EvolvedRecipePreparation.lua",
     "mods/modelus/common/media/lua/client/auto-cook/AutoCook.lua",
@@ -253,6 +260,8 @@ for _, path in ipairs(syntaxFiles) do
 end
 
 local suites = {
+    "tests/lua/multi_satchel_vanilla_test.lua",
+    "tests/lua/multi_satchel_policy_test.lua",
     "tests/lua/manual_firearm_init_fallback_test.lua",
     "tests/lua/auto_cook_runtime_test.lua",
     "tests/lua/auto_cook_vanilla_test.lua",

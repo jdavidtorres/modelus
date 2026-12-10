@@ -12,6 +12,7 @@ local files = {
     Adapters = "mods/modelus/common/media/lua/client/auto-tidy/AutoTidyAdapters.lua",
     Trace = "mods/modelus/common/media/lua/client/auto-tidy/AutoTidyDiagnostics.lua",
     Inventory = "mods/modelus/common/media/lua/shared/modelus-core/Inventory.lua",
+    SatchelWear = "mods/modelus/common/media/lua/client/modelus-core/SatchelWear.lua",
     Numbers = "mods/modelus/common/media/lua/shared/modelus-core/Numbers.lua",
     ConsolidationPolicy = "mods/modelus/common/media/lua/shared/auto-consolidate/ConsolidationPolicy.lua",
     AutoConsolidate = "mods/modelus/common/media/lua/client/auto-consolidate/AutoConsolidate.lua",
@@ -49,6 +50,7 @@ environment.require = function(name)
         or name == "TimedActions/ISDropWorldItemAction"
         or name == "ISUI/ISInventoryPaneContextMenu" then return end
     if name == "modelus-core/Inventory" then return loadModule("Inventory") end
+    if name == "modelus-core/SatchelWear" then return loadModule("SatchelWear") end
     if name == "modelus-core/Numbers" then return loadModule("Numbers") end
     if name == "auto-consolidate/ConsolidationPolicy" then
         environment.ModelusConsolidationPolicy = environment.ModelusConsolidationPolicy or {}

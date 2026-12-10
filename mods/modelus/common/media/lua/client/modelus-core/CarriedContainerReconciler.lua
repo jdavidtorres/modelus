@@ -4,7 +4,7 @@ local Numbers = require "modelus-core/Numbers"
 
 local CarriedContainerReconciler = {}
 
-function CarriedContainerReconciler.install(reductionTypes, capacities, warningComponent)
+function CarriedContainerReconciler.install(reductionTypes, capacities, warningComponent, signatureRestores)
     local warnings, counter, needsInitial = {}, 0, true
 
     local function warn(key, stage)
@@ -25,6 +25,31 @@ function CarriedContainerReconciler.install(reductionTypes, capacities, warningC
             fullType = item:getFullType()
             local reduction = reductionTypes[fullType]
             local target = capacities[fullType]
+            local restore = signatureRestores and signatureRestores[fullType]
+            if restore then
+                stage = "restore_read"
+                local inner = item:getInventory()
+                if inner:getCapacity() ~= restore.fromCapacity
+                        or item:getWeightReduction() ~= restore.fromReduction
+                        or inner:getWeightReduction() ~= restore.fromReduction then return end
+                if type(item.getCapacity) ~= "function" or type(item.setCapacity) ~= "function"
+                        or type(item.setWeightReduction) ~= "function" then
+                    error("missing restore capability")
+                end
+                stage = "restore_capacity_write"
+                item:setCapacity(restore.toCapacity)
+                stage = "restore_capacity_verify"
+                if item:getCapacity() ~= restore.toCapacity or inner:getCapacity() ~= restore.toCapacity then
+                    error("invalid capacity readback")
+                end
+                stage = "restore_reduction_write"
+                item:setWeightReduction(restore.toReduction)
+                stage = "restore_reduction_verify"
+                if item:getWeightReduction() ~= restore.toReduction or inner:getWeightReduction() ~= restore.toReduction then
+                    error("invalid reduction readback")
+                end
+                return
+            end
             if not reduction and not target then return end
             stage = reduction and "reduction_read" or "capacity_read"
             local inner = item:getInventory()
@@ -52,7 +77,10 @@ function CarriedContainerReconciler.install(reductionTypes, capacities, warningC
                 end
             end
         end)
-        if not ok then warn((reductionTypes[fullType] or capacities[fullType]) and fullType or "unknown", stage) end
+        if not ok then
+            warn((reductionTypes[fullType] or capacities[fullType]
+                or (signatureRestores and signatureRestores[fullType])) and fullType or "unknown", stage)
+        end
     end
 
     local function reconcile(player)

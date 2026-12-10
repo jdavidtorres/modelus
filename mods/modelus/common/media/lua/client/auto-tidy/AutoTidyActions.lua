@@ -8,6 +8,9 @@ ModelusAutoTidyActions = ModelusAutoTidyActions or {}
 local Actions = ModelusAutoTidyActions
 local Origins = require "auto-tidy/AutoTidyOrigins"
 local Policy = require "auto-tidy/AutoTidyPolicy"
+local Inventory = require "modelus-core/Inventory"
+local SatchelWear = require "modelus-core/SatchelWear"
+local Varargs = require "modelus-core/Varargs"
 local traceOk, Trace = pcall(require, "auto-tidy/AutoTidyDiagnostics")
 local traceNames = { "emit", "id", "item", "action", "begin", "associate", "finish" }
 if traceOk and type(Trace) == "table" then
@@ -123,15 +126,32 @@ local function handsMatchExpected(player, transaction)
         and player:getSecondaryHandItem() == expected.secondary
 end
 
-local function wornMatchesExpected(player, transaction, location)
-    local expected = transaction.expectedEquipment.worn[location]
-    local worn = player:getWornItems()
-    for index = 0, worn:size() - 1 do
-        if worn:getLocation(worn:getItemByIndex(index)) == location then
-            return worn:getItemByIndex(index) == expected
-        end
+local function setsEqual(a, b)
+    a, b = a or {}, b or {}
+    for item in pairs(a) do if not b[item] then return false end end
+    for item in pairs(b) do if not a[item] then return false end end
+    return true
+end
+
+local function copySet(source)
+    local result = {}
+    for item in pairs(source or {}) do result[item] = true end
+    return result
+end
+
+local function firstTwo(source)
+    local first, second
+    for item in pairs(source or {}) do
+        if first then second = item; break end
+        first = item
     end
-    return expected == nil
+    return first, second
+end
+
+local function wornMatchesExpected(player, transaction, location, required)
+    if transaction.expectedEquipment.wornUnreadable then return false end
+    local live = Origins.snapshotEquipment(player)
+    return live and setsEqual(live.worn[location], required or transaction.expectedEquipment.worn[location])
 end
 
 local function addGuarded(action, player, transaction, item, record, operation)
@@ -142,7 +162,8 @@ end
 
 function Actions.buildRestoration(player, transaction)
     local result = {}
-    if not player or not transaction or transaction.state == "aborted" then return result end
+    if not player or not transaction or transaction.state == "aborted" or transaction.superseded
+            or (transaction.enabledCheck and not transaction.enabledCheck()) then return result end
     local snapshot = transaction.equipment
     local expected = transaction.expectedEquipment or snapshot
     if not snapshot then return result end
@@ -156,23 +177,94 @@ function Actions.buildRestoration(player, transaction)
             source=record and record.container, reason="origin-not-committed" })
     end
 
-    for location, original in pairs(snapshot.worn or {}) do
-        local worn = player:getWornItems()
-        local current
-        for index = 0, worn:size() - 1 do
-            if worn:getLocation(worn:getItemByIndex(index)) == location then current = worn:getItemByIndex(index); break end
-        end
-        if Policy.canRestoreSlot(original, expected.worn and expected.worn[location], current, true)
-                and player:getInventory():contains(original) then
-            local action = ISWearClothing:new(player, original)
-            Actions.guardAction(action, transaction, function()
-                return eligible(player, transaction, original, nil, "wear")
-                    and wornMatchesExpected(player, transaction, location)
-            end)
-            result[#result + 1] = action
-        else
-            Trace.emit("restore.exclude", { transaction=transaction, item=original, reason="worn-slot-not-restorable",
-                source=original })
+    local live = Origins.snapshotEquipment(player)
+    local ordered = {}
+    for _, entry in ipairs(snapshot.wornOrder or {}) do
+        ordered[entry.location] = ordered[entry.location] or {}
+        table.insert(ordered[entry.location], entry.item)
+    end
+    for location, originals in pairs(ordered) do
+        local current = live and live.worn[location]
+        local reason
+        if expected.wornUnreadable or not live then reason = "worn-state-unreadable"
+        elseif not setsEqual(current, expected.worn[location]) then reason = "worn-set-diverged"
+        elseif setsEqual(current, snapshot.worn[location]) then
+            -- The original membership already needs no restoration.
+        elseif #originals == 1 then
+            local original = originals[1]
+            local occupant, more = firstTwo(current)
+            if not more and Policy.canRestoreSlot(original, occupant, occupant, true)
+                    and SatchelWear.permitsSingletonRestore(player, location, original, occupant)
+                    and player:getInventory():contains(original) then
+                local action = ISWearClothing:new(player, original)
+                Actions.guardAction(action, transaction, function()
+                    local fresh = Origins.snapshotEquipment(player)
+                    if not fresh or expected.wornUnreadable then return false end
+                    local slot = fresh.worn[location]
+                    local now, another = firstTwo(slot)
+                    return eligible(player, transaction, original, nil, "wear")
+                        and not another and setsEqual(slot, expected.worn[location])
+                        and Policy.canRestoreSlot(original, now, now, true)
+                        and SatchelWear.permitsSingletonRestore(player, location, original, now)
+                end)
+                result[#result + 1] = action
+            else reason = "worn-slot-not-restorable" end
+        elseif #originals == 2 and SatchelWear.canRestorePair(player, location, originals) then
+            local originalSet = { [originals[1]] = true, [originals[2]] = true }
+            for item in pairs(current or {}) do
+                if not originalSet[item] then reason = "worn-set-diverged" end
+            end
+            local missing = {}
+            for _, item in ipairs(originals) do
+                if not (current and current[item]) then
+                    local ok, broken = pcall(function() return item:isBroken() end)
+                    if not Inventory.containsDirect(player:getInventory(), item) or not ok or broken ~= false
+                            or live.wornLocations[item] then reason = "worn-original-unavailable" end
+                    missing[#missing + 1] = item
+                end
+            end
+            if not reason then
+                local required = copySet(current)
+                local predecessor, predecessorState, firstRequired
+                for _, item in ipairs(missing) do
+                    local beforeSet = copySet(required)
+                    local prior = predecessor
+                    local action = ISWearClothing:new(player, item)
+                    Actions.guardAction(action, transaction, function(_, phase)
+                        if not eligible(player, transaction, item, nil, "wear")
+                                or not SatchelWear.canRestorePair(player, location, originals)
+                                or not Inventory.containsDirect(player:getInventory(), item) then return false end
+                        local fresh = Origins.snapshotEquipment(player)
+                        if not fresh or expected.wornUnreadable or fresh.wornLocations[item] then return false end
+                        local ok, broken = pcall(function() return item:isBroken() end)
+                        if not ok or broken ~= false then return false end
+                        if prior then
+                            if phase == "complete" and predecessorState ~= "success" then return false end
+                            if predecessorState == "pending" and (phase == "valid" or phase == "start")
+                                    and setsEqual(fresh.worn[location], firstRequired) then return true end
+                            if predecessorState ~= "success" then return false end
+                        end
+                        return setsEqual(fresh.worn[location], beforeSet)
+                    end)
+                    required[item] = true
+                    if #missing == 2 and not predecessor then
+                        predecessorState, firstRequired = "pending", beforeSet
+                        local afterSet = copySet(required)
+                        local complete = action.complete
+                        action.complete = function(self, ...)
+                            local values = Varargs.pack(complete(self, ...))
+                            predecessorState = not self.modelusGuardSkipped and values[1] == true
+                                and wornMatchesExpected(player, transaction, location, afterSet) and "success" or "failed"
+                            return Varargs.unpack(values)
+                        end
+                    end
+                    predecessor = action
+                    result[#result + 1] = action
+                end
+            end
+        else reason = "worn-slot-not-restorable" end
+        if reason then
+            Trace.emit("restore.exclude", { transaction=transaction, item=originals[1], reason=reason, source=originals[1] })
         end
     end
 

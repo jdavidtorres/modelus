@@ -716,11 +716,11 @@ worldItem = {
     setWorldYRotation = function(_, value) geometry.rotationY = value end,
     setWorldZRotation = function(_, value) geometry.rotationZ = value end,
 }
-local wornItem = {}
+local wornItem, secondWornItem = {}, {}
 local wornList = {
-    size = function() return 1 end,
-    getItemByIndex = function(_, index) return index == 0 and wornItem end,
-    getLocation = function(_, value) return value == wornItem and "Mask" end,
+    size = function() return 2 end,
+    getItemByIndex = function(_, index) return index == 0 and wornItem or index == 1 and secondWornItem or nil end,
+    getLocation = function(_, value) return (value == wornItem or value == secondWornItem) and "Mask" or nil end,
 }
 local floorInventory = {
     contains = function(_, value) return value == worldItem end,
@@ -746,7 +746,13 @@ local originsChunk = assert(loadfile("mods/modelus/common/media/lua/client/auto-
 setfenv(originsChunk, originsEnvironment)
 local origins = originsChunk()
 local equipmentSnapshot = origins.snapshotEquipment(sameSquarePlayer)
-expect(equipmentSnapshot.primary == item and equipmentSnapshot.worn.Mask == wornItem,
+expect(equipmentSnapshot.primary == item and equipmentSnapshot.worn.Mask[wornItem]
+    and equipmentSnapshot.worn.Mask[secondWornItem]
+    and #equipmentSnapshot.wornOrder == 2
+    and equipmentSnapshot.wornOrder[1].item == wornItem and equipmentSnapshot.wornOrder[1].location == "Mask"
+    and equipmentSnapshot.wornOrder[2].item == secondWornItem and equipmentSnapshot.wornOrder[2].location == "Mask"
+    and equipmentSnapshot.wornLocations[wornItem] == "Mask"
+    and equipmentSnapshot.wornLocations[secondWornItem] == "Mask",
     "equipment snapshot records exact hand and worn identities")
 local origin = origins.captureOrigin(sameSquarePlayer, worldItem, floor)
 expect(origin and origin.x == 0 and origin.y == 0 and origin.z == 0,

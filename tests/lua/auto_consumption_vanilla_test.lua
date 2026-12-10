@@ -503,6 +503,11 @@ local function runIntegratedTidyCase(kind, enabled, rootItem, outcome, hands, tr
                 return trace
             end
             if name == "auto-tidy/AutoTidyOrigins" then return origins end
+            if name == "modelus-core/Inventory" then
+                local chunk = assert(loadfile("mods/modelus/common/media/lua/shared/modelus-core/Inventory.lua"))
+                setfenv(chunk, environment)
+                return chunk()
+            end
             if name == "auto-tidy/AutoTidyActions" then return environment.ModelusAutoTidyActions end
             if name == "auto-tidy/AutoTidyPolicy" then return policy end
             error("unexpected integration require " .. tostring(name))

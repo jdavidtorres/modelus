@@ -3,6 +3,7 @@ ModelusAutoTidyOrigins = ModelusAutoTidyOrigins or {}
 local Origins = ModelusAutoTidyOrigins
 local Numbers = require "modelus-core/Numbers"
 local Lists = require "modelus-core/Lists"
+local Inventory = require "modelus-core/Inventory"
 local traceOk, Trace = pcall(require, "auto-tidy/AutoTidyDiagnostics")
 local methods = { "emit", "id", "item", "action", "begin", "associate", "finish" }
 if traceOk and type(Trace) == "table" then
@@ -45,20 +46,20 @@ end
 
 function Origins.snapshotEquipment(player)
     if not player then return nil end
+    local entries = Inventory.wornEntries(player)
+    if not entries then return nil end
     local snapshot = {
         primary = safeCall(player, "getPrimaryHandItem"),
         secondary = safeCall(player, "getSecondaryHandItem"),
         worn = {},
+        wornOrder = entries,
+        wornLocations = {},
     }
-    local worn = safeCall(player, "getWornItems")
-    if not worn or type(worn.size) ~= "function" or type(worn.getItemByIndex) ~= "function"
-            or type(worn.getLocation) ~= "function" then return nil end
-    for index = 0, worn:size() - 1 do
-        local item = worn:getItemByIndex(index)
-        if item then
-            local location = worn:getLocation(item)
-            if location ~= nil then snapshot.worn[location] = item end
-        end
+    for _, entry in ipairs(entries) do
+        local location, item = entry.location, entry.item
+        snapshot.worn[location] = snapshot.worn[location] or {}
+        snapshot.worn[location][item] = true
+        snapshot.wornLocations[item] = location
     end
     return snapshot
 end

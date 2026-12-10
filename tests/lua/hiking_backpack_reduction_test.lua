@@ -27,14 +27,16 @@ local function fixture(disabled)
         return { getItems = function()
             return {size=function() return #items end, get=function(_, index) return items[index+1] end}
         end, getWeightReduction=function(self) return self.reduction end,
-        capacity=20, capacityWrites=0,
+        capacity=20, capacityWrites=0, reductionWrites=0,
         getCapacity=function(self) return self.capacity end,
         setCapacity=function(self, value) self.capacityWrites=self.capacityWrites+1; self.capacity=value end }
     end
     local function bag(fullType, value, children)
         local inner = container(children or {})
         inner.reduction = value
-        if fullType == "Base.Bag_Satchel" or fullType == "Base.Bag_SatchelPhoto" then inner.capacity = 12 end
+        if fullType == "Base.Bag_Satchel" or fullType == "Base.Bag_SatchelPhoto"
+                or fullType == "Base.Bag_Satchel_Medical" or fullType == "Base.Bag_Satchel_Military"
+                or fullType == "Base.Bag_Satchel_Fishing" then inner.capacity = 12 end
         if fullType == "Base.Bag_BigHikingBag" or fullType == "Base.Bag_BigHikingBag_Travel" then inner.capacity = 22 end
         local item = {container=true, reduction=value, writes=0}
         function item:getFullType() return fullType end
@@ -44,11 +46,21 @@ local function fixture(disabled)
             self.writes = self.writes + 1
             if self.fail then error("private") end
             self.reduction, inner.reduction = value, value
+            inner.reductionWrites = inner.reductionWrites + 1
         end
         local function unexpected() error("unexpected item mutation or capability access") end
         item.setActualWeight, item.setWeight, item.setCapacity = unexpected, unexpected, unexpected
         item.getScriptItem, item.getModData = unexpected, unexpected
         inner.setWeight, inner.getModData = unexpected, unexpected
+        if fullType == "Base.Bag_Satchel" then
+            item.capacity, item.capacityWrites = 12, 0
+            function item:getCapacity() return inner:getCapacity() end
+            function item:setCapacity(value)
+                self.capacityWrites = self.capacityWrites + 1
+                self.capacity = value
+                inner:setCapacity(value)
+            end
+        end
         return item
     end
     local function ring(fullType, children)
@@ -405,26 +417,109 @@ end
 local satchels = fixture()
 local satchel = satchels.bag("Base.Bag_Satchel", 65)
 local photo = satchels.bag("Base.Bag_SatchelPhoto", 65)
-local outsideSatchel = satchels.bag("Base.Bag_Satchel", 65)
+local outsideSatchel = satchels.bag("Base.Bag_Satchel", 100)
+outsideSatchel:getInventory().capacity = 20
 local controlsSatchel = {
     satchels.bag("Base.Wallet_Female", 65),
     satchels.bag("Base.Handbag", 65),
-    satchels.bag("Base.Bag_Satchel_Medical", 65),
+    satchels.bag("Other.Bag_Satchel", 100),
 }
-local satchelPlayer = satchels.player(satchels.container({satchel, photo, controlsSatchel[1], controlsSatchel[2], controlsSatchel[3]}))
+controlsSatchel[3]:getInventory().capacity = 20
+local specials = {}
+for _, name in ipairs({"Medical", "Military", "Fishing", "Medical"}) do
+    specials[#specials + 1] = satchels.bag("Base.Bag_Satchel_" .. name, 65)
+end
+local satchelItems = {satchel, photo, controlsSatchel[1], controlsSatchel[2], controlsSatchel[3]}
+for _, item in ipairs(specials) do satchelItems[#satchelItems + 1] = item end
+local satchelPlayer = satchels.player(satchels.container(satchelItems))
 satchels.setPlayer(satchelPlayer)
 satchels.start()
 satchels.update(satchelPlayer, 30)
-expect(satchel.reduction == 100 and satchel:getInventory().reduction == 100 and satchel.writes == 1
-    and satchel:getInventory().capacity == 20 and satchel:getInventory().capacityWrites == 1,
-    "satchel reduction and capacity normalized once")
+expect(satchel.reduction == 65 and satchel:getInventory().reduction == 65 and satchel.writes == 0
+    and satchel:getInventory().capacity == 12 and satchel:getInventory().capacityWrites == 0
+    and satchel.capacityWrites == 0, "fresh normal remains vanilla")
 expect(photo.reduction == 65 and photo:getInventory().reduction == 65 and photo.writes == 0
     and photo:getInventory().capacity == 12 and photo:getInventory().capacityWrites == 0
-    and outsideSatchel.reduction == 65 and outsideSatchel.writes == 0,
+    and outsideSatchel.reduction == 100 and outsideSatchel.writes == 0
+    and outsideSatchel:getInventory().capacity == 20 and outsideSatchel.capacityWrites == 0,
     "photo and uncarried satchel remain unchanged")
 for _, item in ipairs(controlsSatchel) do
-    expect(item.reduction == 65 and item.writes == 0 and item:getInventory().capacityWrites == 0,
+    expect(item.writes == 0 and item:getInventory().capacityWrites == 0,
         "other item types remain unchanged")
+end
+for _, item in ipairs(specials) do
+    expect(item.reduction == 100 and item:getInventory().reduction == 100 and item.writes == 1
+        and item:getInventory().reductionWrites == 1 and item:getInventory().capacity == 20
+        and item:getInventory().capacityWrites == 1, "each special normalized once")
+end
+expect(#satchels.logs == 0, "fresh normal and photo produce no warnings")
+
+for _, startPath in ipairs({false, true}) do
+    local x = fixture()
+    local contents = {}
+    for i = 1, 13 do contents[i] = {} end
+    local old = x.bag("Base.Bag_Satchel", 100, contents)
+    old:getInventory().capacity = 20
+    old.worn = true
+    local p = x.player(x.container({old}))
+    x.setPlayer(p)
+    if startPath then x.start() else x.update(p, 1) end
+    expect(old.capacity == 12 and old:getCapacity() == 12 and old:getInventory().capacity == 12
+        and old.reduction == 65 and old:getInventory().reduction == 65
+        and old.capacityWrites == 1 and old:getInventory().capacityWrites == 1
+        and old.writes == 1 and old:getInventory().reductionWrites == 1,
+        "exact signature restored via outer setters on " .. (startPath and "start" or "live update"))
+    expect(old.worn and old:getInventory():getItems():size() == 13
+        and old:getInventory():getItems():get(0) == contents[1], "overfilled contents and worn identity preserved")
+    x.update(p, 30)
+    expect(old.capacityWrites == 1 and old:getInventory().capacityWrites == 1
+        and old.writes == 1 and old:getInventory().reductionWrites == 1 and #x.logs == 0,
+        "restoration is idempotent and silent")
+end
+
+for _, values in ipairs({{12,65,65}, {50,100,100}, {20,65,65}, {20,100,65}, {20,30,30}}) do
+    local x = fixture()
+    local old = x.bag("Base.Bag_Satchel", values[2])
+    old:getInventory().capacity, old:getInventory().reduction = values[1], values[3]
+    local p = x.player(x.container({old}))
+    x.setPlayer(p); x.start(); x.update(p, 30)
+    expect(old:getInventory().capacity == values[1] and old.reduction == values[2]
+        and old:getInventory().reduction == values[3] and old.capacityWrites == 0
+        and old:getInventory().capacityWrites == 0 and old.writes == 0
+        and old:getInventory().reductionWrites == 0 and #x.logs == 0, "nonmatching signature is silent no-op")
+end
+
+for _, mode in ipairs({"throw", "noop", "partial"}) do
+    local x = fixture()
+    local old = x.bag("Base.Bag_Satchel", 100)
+    old:getInventory().capacity = 20
+    local original = old.setCapacity
+    old.setCapacity = function(self, value)
+        if mode == "partial" then original(self, value); error("private") end
+        self.capacityWrites = self.capacityWrites + 1
+        if mode == "throw" then error("private") end
+    end
+    local sibling = x.bag("Base.Bag_Satchel_Medical", 65)
+    local p = x.player(x.container({old, sibling}))
+    x.setPlayer(p); x.start(); x.update(p, 30)
+    expect(#x.logs == 1 and x.logs[1]:find("[Modelus][HikingBackpackReduction] [WARN]", 1, true)
+        and x.logs[1]:find((mode == "noop" and "restore_capacity_verify" or "restore_capacity_write")
+            .. " Base.Bag_Satchel", 1, true)
+        and not x.logs[1]:find("private", 1, true) and old.writes == 0
+        and sibling:getInventory().capacity == 20 and sibling.reduction == 100,
+        "restore failure is bounded and sibling continues")
+    expect(old.capacityWrites == (mode == "partial" and 1 or 2),
+        "partial restore is not forced on a nonmatching signature")
+end
+
+for _, entry in ipairs({{"Base.Bag_NormalHikingBag", 51}, {"Base.Bag_FannyPackFront", 51}, {"Base.KeyRing", 11}}) do
+    local x = fixture()
+    local item = entry[1] == "Base.KeyRing" and x.ring(entry[1]) or x.bag(entry[1], 100)
+    item:getInventory().capacity = entry[2]
+    x.setPlayer(x.player(x.container({item}))); x.start()
+    expect(item:getInventory().capacity == entry[2] and item:getInventory().capacityWrites == 0
+        and #x.logs == 1 and x.logs[1]:find("capacity_read " .. entry[1], 1, true),
+        "legacy capacity above target is never lowered")
 end
 
 local rings = fixture()

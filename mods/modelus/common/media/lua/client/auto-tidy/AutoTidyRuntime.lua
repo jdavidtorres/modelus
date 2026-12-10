@@ -81,7 +81,10 @@ local function makeTransaction(player, kind, subject, openingRecipe)
     local snapshot = Origins.snapshotEquipment(player)
     if not snapshot then return nil end
     local expectedWorn = {}
-    for location, item in pairs(snapshot.worn) do expectedWorn[location] = item end
+    for location, bucket in pairs(snapshot.worn) do
+        expectedWorn[location] = {}
+        for item in pairs(bucket) do expectedWorn[location][item] = true end
+    end
     local transaction = {
         player = player, kind = kind, subject = subject, openingRecipe = openingRecipe,
         state = "collecting", collectionClosed = false, equipment = snapshot,
@@ -100,15 +103,30 @@ end
 local function updateEquipmentExpectation(transaction, before)
     local player = transaction.player
     local after = Origins.snapshotEquipment(player)
-    if not after then return end
     local expected = transaction.expectedEquipment
+    if not before or not after then
+        expected.wornUnreadable = true
+        return
+    end
     if before.primary ~= after.primary then expected.primary = after.primary end
     if before.secondary ~= after.secondary then expected.secondary = after.secondary end
-    for location, item in pairs(before.worn or {}) do
-        if (after.worn or {})[location] ~= item then expected.worn[location] = (after.worn or {})[location] end
+    for location, bucket in pairs(before.worn) do
+        for item in pairs(bucket) do
+            if not (after.worn[location] and after.worn[location][item]) and expected.worn[location] then
+                expected.worn[location][item] = nil
+                local empty = true
+                for _ in pairs(expected.worn[location]) do empty = false; break end
+                if empty then expected.worn[location] = nil end
+            end
+        end
     end
-    for location, item in pairs(after.worn or {}) do
-        if (before.worn or {})[location] ~= item then expected.worn[location] = item end
+    for location, bucket in pairs(after.worn) do
+        for item in pairs(bucket) do
+            if not (before.worn[location] and before.worn[location][item]) then
+                expected.worn[location] = expected.worn[location] or {}
+                expected.worn[location][item] = true
+            end
+        end
     end
 end
 
@@ -185,7 +203,7 @@ local function trackedAction(action, transaction)
                 if name == "complete" then
                     entry.completeSeen = true
                     if result[1] == false then entry.failed = true end
-                    if before then updateEquipmentExpectation(transaction, before) end
+                    updateEquipmentExpectation(transaction, before)
                     if not entry.failed then entry.settled = true end
                 elseif name == "perform" and not methods.complete then
                     entry.settled = true

@@ -14,6 +14,8 @@ local function countOccurrences(text, needle)
 end
 
 local productionFiles = {
+    "mods/modelus/common/media/lua/client/multi-satchel/MultiSatchel.lua",
+    "mods/modelus/common/media/lua/client/modelus-core/SatchelWear.lua",
     "mods/modelus/common/media/lua/client/modelus-core/ContainerDefinitionTuning.lua",
     "mods/modelus/common/media/lua/client/alice-gear-tuning/AliceGearTuning.lua",
     "mods/modelus/common/media/lua/client/modelus-core/EquippedHotbarActions.lua",
@@ -133,6 +135,7 @@ end
 
 -- Exact native integration sites, retained behind their feature-triggered installers.
 local eventIntegrationExceptions = {
+    ["client/modelus-core/SatchelWear.lua"] = { "local events = Events" },
     ["client/modelus-core/FirearmActionSafety.lua"] = {
         'register(Events and Events.OnGameStart, "Events.OnGameStart.Add", onGameStart)',
         'register(Events and Events.OnPlayerUpdate, "Events.OnPlayerUpdate.Add", onFirstPlayerUpdate)',
@@ -167,6 +170,10 @@ local eventIntegrationExceptions = {
     }, -- B42 menu event lookup, registration and rollback helpers.
 }
 local coreDependencyExceptions = {
+    ["client/modelus-core/SatchelWear.lua"] = {
+        "TimedActions/ISWearClothing", "TimedActions/ISUnequipAction",
+        "TimedActions/ISEquipWeaponAction", "TimedActions/ISTransferAction",
+    },
     -- Native recipe adapter prerequisites.
     ["client/modelus-core/EvolvedRecipePreparation.lua"] = {
         "ISUI/ISInventoryPaneContextMenu", "TimedActions/ISTimedActionQueue",
@@ -291,6 +298,8 @@ for _, forbidden in ipairs({"Events", "instanceof", ":setWeightReduction", ":set
 end
 
 for _, path in ipairs({
+    "tests/lua/multi_satchel_vanilla_test.lua",
+    "tests/lua/multi_satchel_policy_test.lua",
     "tests/lua/alice_gear_tuning_test.lua",
     "tests/lua/equipped_action_access_test.lua",
     "tests/lua/equipped_action_access_vanilla_test.lua",
