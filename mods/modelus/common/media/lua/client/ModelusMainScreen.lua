@@ -15,7 +15,7 @@ MainScreen.render = function(self)
     local font = UIFont.Medium
 
     -- The text we want to draw
-    local versionText = "Modelus v0.19.0" .. " | Suppressor: right-click a choke with an empty soda bottle and duct tape"
+    local versionText = "0.19.1"
 
     -- Get dimensions
     local textHeight = textManager:getFontFromEnum(font):getLineHeight()

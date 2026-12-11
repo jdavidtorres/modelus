@@ -11,7 +11,7 @@ $luaRoot = Join-Path $modRoot "common/media/lua/client"
 function Write-TestPayload([string]$Version = "0.9.1") {
     New-Item -ItemType Directory -Path $luaRoot -Force | Out-Null
     Set-Content -LiteralPath (Join-Path $modRoot "common/mod.info") -Value "modversion=$Version"
-    Set-Content -LiteralPath (Join-Path $luaRoot "ModelusMainScreen.lua") -Value ('local versionText = "Modelus v{0}"' -f $Version)
+    Set-Content -LiteralPath (Join-Path $luaRoot "ModelusMainScreen.lua") -Value ('local versionText = "{0}"' -f $Version)
     Set-Content -LiteralPath (Join-Path $luaRoot "AutoLoot.lua") -Value "print('Lua runtime')"
 }
 
@@ -28,6 +28,21 @@ try {
     if (Test-Path -LiteralPath (Join-Path $tempRoot "Zomboid")) {
         throw "ValidateOnly created a deployment target directory."
     }
+
+    $screenPath = Join-Path $luaRoot "ModelusMainScreen.lua"
+    $invalidDisplays = @(
+        'local other = "0.9.1"'
+        'local versionText = "Modelus v0.9.1"'
+        'local versionText = "v0.9.1"'
+        'local versionText = "0.9.1 description"'
+        'local versionText = "0.9.1" .. " | hint"'
+        "local versionText = `"0.9.1`"`nlocal versionText = `"0.9.1`""
+    )
+    foreach ($display in $invalidDisplays) {
+        Set-Content -LiteralPath $screenPath -Value $display
+        if ((Invoke-Validation) -eq 0) { throw "Invalid display declaration was accepted: $display" }
+    }
+    Write-TestPayload
 
     New-Item -ItemType Directory -Path (Join-Path $modRoot "common/media/java") | Out-Null
     Set-Content -LiteralPath (Join-Path $modRoot "common/media/java/test.jar") -Value "placeholder"

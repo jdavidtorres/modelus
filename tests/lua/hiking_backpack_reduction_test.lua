@@ -95,29 +95,43 @@ bags[1].worn = true
 local unrelated = f.bag("Base.OtherBag", 75, {bags[4]})
 local lookalike = f.bag("Other.Bag_NormalHikingBag", 75)
 local nonContainer = {getFullType=function() return names[1] end}
-local correct = f.bag(names[1], 100)
-local offTree = f.bag(names[1], 75)
+local correct = f.bag(names[4], 100)
+local offTree = f.bag(names[3], 75)
 local items = {bags[1], bags[2], bags[3], unrelated, correct, bags[1], lookalike, nonContainer}
 local player = f.player(f.container(items))
 f.setPlayer(player)
 f.callbacks.start()
 for _, bag in ipairs(bags) do
-    expect(bag.reduction == 100 and bag:getInventory():getWeightReduction() == 100 and bag.writes == 1, "target normalized once")
+    expect(bag.reduction == 100 and bag:getInventory():getWeightReduction() == 100 and bag.writes == 1
+        and bag:getInventory().reductionWrites == 1 and bag:getInventory().capacity == 50
+        and bag:getInventory().capacityWrites == 1, "target normalized once")
 end
-expect(bags[1]:getInventory().capacity == 50 and bags[2]:getInventory().capacity == 50
-    and bags[3]:getInventory().capacity == 22 and bags[4]:getInventory().capacity == 22
-    and bags[1]:getInventory().capacityWrites == 1 and bags[2]:getInventory().capacityWrites == 1
-    and bags[3]:getInventory().capacityWrites == 0 and bags[4]:getInventory().capacityWrites == 0
-    and correct:getInventory().capacity == 50 and correct.writes == 0,
-    "only mapped bags receive capacity including already reduced bags")
-expect(unrelated.reduction == 75 and correct.writes == 0 and offTree.reduction == 75 and lookalike.writes == 0,
+expect(correct:getInventory().capacity == 50 and correct:getInventory().capacityWrites == 1
+    and correct.writes == 0 and correct:getInventory().reductionWrites == 0,
+    "already reduced big travel bag receives capacity without reduction writes")
+expect(unrelated.reduction == 75 and offTree.reduction == 75 and offTree:getInventory().reduction == 75
+    and offTree:getInventory().capacity == 22 and offTree.writes == 0
+    and offTree:getInventory().capacityWrites == 0 and offTree:getInventory().reductionWrites == 0 and lookalike.writes == 0,
     "untargeted objects unchanged")
-local acquired = f.bag(names[1], 75)
+local acquired = f.bag(names[3], 75)
 items[#items+1] = acquired
 f.update(player, 29)
-expect(acquired.writes == 0, "no scan before 30th callback")
+expect(acquired.writes == 0 and acquired:getInventory().capacity == 22
+    and acquired:getInventory().capacityWrites == 0 and acquired:getInventory().reductionWrites == 0,
+    "no scan before 30th callback")
 f.update(player, 1)
-expect(acquired.writes == 1 and acquired:getInventory().capacity == 50, "30th callback scans")
+expect(acquired.writes == 1 and acquired.reduction == 100 and acquired:getInventory().reduction == 100
+    and acquired:getInventory().reductionWrites == 1 and acquired:getInventory().capacityWrites == 1
+    and acquired:getInventory().capacity == 50, "30th callback scans")
+f.update(player, 30)
+for _, bag in ipairs(bags) do
+    expect(bag.writes == 1 and bag:getInventory().reductionWrites == 1
+        and bag:getInventory().capacityWrites == 1, "startup bag remains normalized")
+end
+expect(acquired.writes == 1 and acquired:getInventory().reductionWrites == 1
+    and acquired:getInventory().capacityWrites == 1 and correct.writes == 0
+    and correct:getInventory().reductionWrites == 0 and correct:getInventory().capacityWrites == 1,
+    "subsequent scan does not rewrite normalized bags")
 local failing = f.bag(names[2], 75)
 local sibling = f.bag(names[3], 75)
 failing.fail = true
@@ -512,7 +526,8 @@ for _, mode in ipairs({"throw", "noop", "partial"}) do
         "partial restore is not forced on a nonmatching signature")
 end
 
-for _, entry in ipairs({{"Base.Bag_NormalHikingBag", 51}, {"Base.Bag_FannyPackFront", 51}, {"Base.KeyRing", 11}}) do
+for _, entry in ipairs({{"Base.Bag_NormalHikingBag", 51}, {"Base.Bag_BigHikingBag", 51},
+        {"Base.Bag_BigHikingBag_Travel", 51}, {"Base.Bag_FannyPackFront", 51}, {"Base.KeyRing", 11}}) do
     local x = fixture()
     local item = entry[1] == "Base.KeyRing" and x.ring(entry[1]) or x.bag(entry[1], 100)
     item:getInventory().capacity = entry[2]

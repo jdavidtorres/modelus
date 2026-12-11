@@ -65,7 +65,7 @@ local metadata = assert(io.open("mods/modelus/common/mod.info", "r"))
 local metadataText = metadata:read("*a")
 metadata:close()
 local expectedVersion = assert(metadataText:match("modversion=([%d%.]+)"))
-local expectedText = "Modelus v" .. expectedVersion .. " | Suppressor: right-click a choke with an empty soda bottle and duct tape"
+local expectedText = expectedVersion
 local originalCalls, drawn = 0, nil
 local mainScreen = {
     render = function() originalCalls = originalCalls + 1 end,
