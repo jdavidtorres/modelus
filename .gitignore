@@ -52,3 +52,5 @@ java/gradlew
 *.jar
 /.opencode/work/
 /.idea/
+/plan/
+/work/

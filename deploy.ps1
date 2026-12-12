@@ -14,10 +14,9 @@ function Get-ModelusVersion([string]$ModRoot) {
         throw "common/mod.info debe contener exactamente una declaración modversion válida."
     }
     $version = $versionLines[0].Matches[0].Groups[1].Value
-    $display = @(Select-String -LiteralPath $mainScreenPath -CaseSensitive -Pattern '^[ \t]*local[ \t]+versionText\b')
-    if ($display.Count -ne 1 -or
-        $display[0].Line -cnotmatch '^[ \t]*local[ \t]+versionText[ \t]*=[ \t]*"([0-9]+\.[0-9]+\.[0-9]+)"[ \t]*$' -or
-        $Matches[1] -cne $version) {
+    $display = Select-String -Path $mainScreenPath -Pattern 'local versionText = ".*"' |
+        Select-Object -First 1
+    if (-not $display -or $display.Matches[0].Groups[1].Value -ne $version) {
         throw "La versión visible no coincide con mod.info ($version)."
     }
     return $version
