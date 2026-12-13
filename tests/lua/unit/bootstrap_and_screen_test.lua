@@ -63,7 +63,7 @@ local environment = UnitEnvironment.new({
             return { getLineHeight = function() return 12 end }
         end,
         MeasureStringX = function(_, font, text)
-            expect(font == "medium" and text == "0.20.0", "screen measures version with existing font")
+            expect(font == "medium" and text == "0.20.1", "screen measures version with existing font")
             return 50
         end,
     } end,
@@ -71,7 +71,7 @@ local environment = UnitEnvironment.new({
 UnitEnvironment.loadFile("mods/modelus/common/media/lua/client/ModelusMainScreen.lua", environment)
 screen:render()
 expect(#order == 2 and order[1] == "vanilla" and order[2] == "draw", "vanilla render precedes drawing")
-expect(drawn[1] == "0.20.0" and drawn[2] == 790 and drawn[3] == 563
+expect(drawn[1] == "0.20.1" and drawn[2] == 790 and drawn[3] == 563
     and drawn[4] == 0.4 and drawn[5] == 0.8 and drawn[6] == 1 and drawn[7] == 1
     and drawn[8] == "medium", "screen retains version, coordinates, font, and colors")
 expect(#output == 1 and output[1] == "[Modelus] MainScreen monkey patched to show Modelus version.",

@@ -6,6 +6,7 @@ local suites = {
     "nearby_loot_model_test", "weight_reducer_fuel_test", "weight_reducer_fuel_mass_test",
     "catalog_data_test", "auto_loot_diagnostics_test", "auto_tidy_magazine_packing_test",
     "multi_satchel_test", "player_real_capacity_test", "bootstrap_and_screen_test",
+    "vehicle_part_replacement_test",
 }
 local failures = 0
 for _, name in ipairs(suites) do

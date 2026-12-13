@@ -8,6 +8,8 @@
   "ContextMenu_ModelusNearbyLoot": "Nearby containers",
   "ContextMenu_ModelusChangeBandage": "Change bandage",
   "ContextMenu_ModelusEquippedActionItem": "%1 (%2)",
+  "ContextMenu_ModelusReplaceVehiclePart": "Replace part",
+  "ContextMenu_ModelusReplaceVehiclePartWith": "Replace part with %1",
   "ContextMenu_ModelusMakeImprovisedSuppressor": "Make improvised suppressor",
   "ContextMenu_ModelusSuppressorNeedsChoke": "Put an unmodified, working Improved or Full choke in your main inventory.",
   "ContextMenu_ModelusSuppressorNeedsEmptyBottle": "You need an empty soda bottle.",
