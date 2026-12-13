@@ -166,6 +166,8 @@ local function fixture()
     end }
     mechanics.cheat=false
     mechanics.chr=player
+    mechanics.playerNum=0
+    mechanics.vehicle=vehicle
     local itemsRoot={}
     local Globals = {
         Vehicles={InstallTest={Default=function(_, facade)
@@ -241,6 +243,306 @@ local function fixture()
         setContextOverride=function(value) contextOverride=value end,
         newNative=newNative,
     }
+end
+
+local function wheelFixture(targetKind, corner, trailer)
+    local checks = { handlers={}, warnings=0, pathCallbacks=0, completed={}, diagnostics={},
+        nativeMutations=0, queueEvents={}, capacityChecks=0, installCommitOwnership={} }
+    local root = { contents={} }
+    function root:hasRoomFor() checks.capacityChecks=checks.capacityChecks+1; return true end
+    function root:getItems()
+        local values=self.contents
+        return {size=function() return #values end,get=function(_,i) return values[i+1] end}
+    end
+    local outsideBag={contents={}}
+    function outsideBag:getItems()
+        local values=self.contents
+        return {size=function() return #values end,get=function(_,i) return values[i+1] end}
+    end
+    local function item(id, condition)
+        return { id=id, condition=condition or 80, getCondition=function(self) return self.condition end,
+            getFullType=function(self) return "Base."..id end, getDisplayName=function(self) return id end,
+            getContainer=function(self) return self.container end,
+            setJobDelta=function(self, value) self.jobDelta=value end }
+    end
+    local old, spare, spare2, tireItem = item("old"), item("spare"), item("spare2"),
+        item("original-wheel", 77)
+    local lookalikeTire=item("original-wheel",61)
+    root.contents={spare,spare2,lookalikeTire}
+    spare.container,spare2.container,lookalikeTire.container=root,root,root
+    local parts, items = {}, { ["Base.spare"]={spare, spare2}, ["Base.spare2"]={spare2} }
+    local nativeAllowed=true
+    local player, vehicle
+    local function part(id, current, types, install, uninstall, canRemove)
+        local p = { id=id, item=current, install=install, uninstall=uninstall, canRemove=canRemove }
+        function p:getVehicle() return vehicle end
+        function p:getId() return self.id end
+        function p:getInventoryItem() return self.item end
+        function p:getItemType()
+            local values={}
+            for _, value in ipairs(types) do values[#values+1]=value end
+            return { size=function() return #values end, get=function(_, i) return values[i+1] end }
+        end
+        function p:getTable(name) return self[name] end
+        function p:getScriptPart() return {} end
+        parts[id]=p
+        return p
+    end
+    local targetId, tireId = targetKind..corner, "Tire"..corner
+    local companionId = (targetKind=="Brake" and "Suspension" or "Brake")..corner
+    local targetInstall={test="Vehicles.InstallTest.Default", area="Wheel"}
+    local targetUninstall={test="Vehicles.UninstallTest.Default", area="Wheel",
+        requireUninstalled=tireId}
+    local tireInstall={test="Vehicles.InstallTest.Default", complete="Vehicles.InstallComplete.Tire",
+        requireInstalled=trailer and ("Suspension"..corner) or ("Brake"..corner..";Suspension"..corner),
+        area="Wheel"}
+    local tireUninstall={test="Vehicles.UninstallTest.Default", complete="Vehicles.UninstallComplete.Tire",
+        area="Wheel"}
+    local target=part(targetId, old, {"Base.spare"},targetInstall,targetUninstall,false)
+    local tire=part(tireId,tireItem,{"Base.original-wheel"},tireInstall,tireUninstall,true)
+    local companion
+    local companionItem
+    if not trailer or targetKind=="Brake" then
+        companionItem=item("companion")
+        companion=part(companionId,companionItem,{"Base.companion"},
+            {test="Vehicles.InstallTest.Default"},{test="Vehicles.UninstallTest.Default"},true)
+    end
+    if trailer and targetKind=="Suspension" then parts["Brake"..corner]=nil end
+    local otherCorner=corner=="RearLeft" and "FrontRight" or "RearLeft"
+    local otherWheelItem=item("other-corner-wheel",68)
+    local otherWheel=part("Tire"..otherCorner,otherWheelItem,{"Base.other-corner"},
+        {test="Vehicles.InstallTest.Default",complete="Vehicles.InstallComplete.Tire"},
+        {test="Vehicles.UninstallTest.Default",complete="Vehicles.UninstallComplete.Tire"},true)
+    local square={getMovingObjects=function() return {size=function() return 1 end,get=function() return vehicle end} end}
+    vehicle={
+        getSquare=function() return square end,
+        getPartById=function(_, id) return parts[id] end,
+        isSeatOccupied=function() return false end,
+        canUninstallPart=function(_, _, p)
+            if p==target then return tire.item==nil end
+            return p.canRemove
+        end,
+        canInstallPart=function(_, _, p) return p.item==nil end,
+    }
+    player={ getInventory=function() return root end,getPlayerNum=function() return 0 end,
+        isDead=function() return false end,isAsleep=function() return false end,
+        getVehicle=function() return nil end,isDraggingCorpse=function() return false end,
+        isMechanicsCheat=function() return false end }
+    target.getVehicle=function() return vehicle end
+    local function defaultPredicate(projectedVehicle, subject, actor)
+        checks.predicates=(checks.predicates or 0)+1
+        if not nativeAllowed then return false end
+        local id=subject:getId()
+        local install=subject:getTable("install")
+        local emptyRequirement=install and install.requireEmpty
+        if emptyRequirement then
+            for requiredId in tostring(emptyRequirement):gmatch("[^;]+") do
+                local requiredPart=projectedVehicle:getPartById(requiredId)
+                if requiredPart and requiredPart:getInventoryItem()~=nil then return false end
+            end
+        end
+        local projectedTarget=projectedVehicle:getPartById(targetId)
+        local projectedTire=projectedVehicle:getPartById(tireId)
+        if id==targetId then
+            if subject:getInventoryItem()==nil then return true end
+            return projectedTire:getInventoryItem()==nil
+        elseif id==tireId then
+            if subject:getInventoryItem()==nil then return true end
+            local targetPresent=projectedTarget:getInventoryItem()~=nil
+            local companionPresent=not (targetKind=="Brake" and companion)
+                or projectedVehicle:getPartById(companionId):getInventoryItem()~=nil
+            return targetPresent and companionPresent
+        end
+        return true
+    end
+    local Base={}
+    function Base:new(character) return setmetatable({character=character},{__index=self}) end
+    function Base:perform()
+        local q=self.queue
+        if q then
+            for index, action in ipairs(q.queue) do
+                if action==self then table.remove(q.queue,index); break end
+            end
+        end
+        self.performed=(self.performed or 0)+1
+    end
+    function Base:beginAddingActions() self._isAddingActions=true; self._numAddedActions=0 end
+    function Base:endAddingActions() self._isAddingActions=nil; self._numAddedActions=nil end
+    local queueApi={queues={}}
+    local function getQueue(chr)
+        if not queueApi.queues[chr] then queueApi.queues[chr]={queue={}} end
+        return queueApi.queues[chr]
+    end
+    function queueApi.add(action)
+        local q=getQueue(action.character); action.queue=q
+        if checks.dropContinuationAt and action.phase=="chain-"..checks.dropContinuationAt then
+            return q
+        end
+        local current=q.queue[1]
+        if current and current._isAddingActions then
+            table.insert(q.queue,2+current._numAddedActions,action)
+            current._numAddedActions=current._numAddedActions+1
+        else q.queue[#q.queue+1]=action end
+        return q
+    end
+    function queueApi.hasAction(action)
+        for _, entry in ipairs(getQueue(action.character).queue) do if entry==action then return true end end
+        return false
+    end
+    local function newContext()
+        local value={options={}}
+        function value:addOption(text,targetPlayer,callback,...)
+            local a={...}; local o={name=text,target=targetPlayer,onSelect=callback,param1=a[1]}
+            self.options[#self.options+1]=o; return o
+        end
+        function value:addSubMenu(option,sub) option.submenu=sub end
+        return value
+    end
+    local context=newContext()
+    local handlers
+    local mechanics={chr=player,vehicle=vehicle,doPartContextMenu=function(self,p)
+        self.context=context
+        local option=context:addOption("Uninstall",player,handlers.onUninstallPart,p)
+        option.notAvailable=true
+        return "vanilla"
+    end}
+    mechanics.playerNum=0
+    local function queueAction(action) queueApi.add(action) end
+    local function queueMarker(kind,actor,transferItem)
+        queueAction({Type=kind,character=actor,perform=function(self)
+            checks.queueEvents[#checks.queueEvents+1]=kind
+            if kind=="transfer" and transferItem and transferItem:getContainer()~=root then
+                local source=transferItem:getContainer()
+                for i=#(source.contents or {}),1,-1 do
+                    if source.contents[i]==transferItem then table.remove(source.contents,i); break end
+                end
+                root.contents[#root.contents+1]=transferItem
+                transferItem.container=root
+            end
+            Base.perform(self)
+        end})
+    end
+    local function nativeSequence(kind, actor, p, chosen)
+        checks.handlers[#checks.handlers+1]={kind,p,chosen}
+        if checks.partialAt==#checks.handlers then
+            queueMarker("partial-native-sequence",actor)
+            error("native mechanics handler failed after partial insertion")
+        end
+        queueMarker("transfer",actor,kind=="install" and chosen or nil)
+        local path={Type="ISPathFindAction",character=actor,goal={"VehicleArea",vehicle,"Wheel"}}
+        function path:setOnComplete(callback,...) self.onCompleteFunc=callback; self.onCompleteArgs={...} end
+        function path:perform()
+            checks.queueEvents[#checks.queueEvents+1]="path"
+            if checks.skipPathAt~=#checks.handlers and self.onCompleteFunc then
+                checks.pathCallbacks=checks.pathCallbacks+1
+                self.onCompleteFunc(unpack(self.onCompleteArgs or {}))
+            end
+            Base.perform(self)
+        end
+        local work={Type=kind=="remove" and "ISUninstallVehiclePart" or "ISInstallVehiclePart",
+            character=actor,vehicle=vehicle,part=p,item=chosen}
+        function work:perform()
+            checks.queueEvents[#checks.queueEvents+1]="work-perform"
+            if kind=="install" and checks.changeNativeItemAt==#checks.handlers then
+                self.item=checks.replacementNativeItem or {}
+            end
+            Base.perform(self)
+        end
+        function work:complete()
+            checks.queueEvents[#checks.queueEvents+1]="work-complete"
+            checks.completed[#checks.completed+1]=kind..":"..p.id
+            if kind=="install" then
+                local owned=chosen:getContainer()==root
+                for _,entry in ipairs(root.contents) do
+                    if entry==chosen then checks.installCommitOwnership[#checks.installCommitOwnership+1]=owned end
+                end
+            end
+            if checks.failNativeAt~=#checks.handlers then
+                checks.nativeMutations=checks.nativeMutations+1
+                if kind=="remove" then
+                    p.item=nil
+                    if p==tire then
+                        if checks.dropOriginalTire then
+                            checks.tireDroppedToFloor=true
+                            tireItem.container=nil
+                        else
+                            root.contents[#root.contents+1]=tireItem
+                            tireItem.container=root
+                        end
+                    elseif p==target then
+                        root.contents[#root.contents+1]=old
+                        old.container=root
+                    end
+                else
+                    p.item=checks.wrongInstallAt==#checks.handlers and checks.wrongInstalledItem or chosen
+                    if p.item==chosen then
+                        for i=#root.contents,1,-1 do
+                            if root.contents[i]==chosen then table.remove(root.contents,i); break end
+                        end
+                        chosen.container=nil
+                    end
+                end
+            end
+            return true
+        end
+        queueAction(path)
+        queueMarker("equip",actor)
+        queueAction(work)
+        queueMarker("cleanup",actor)
+    end
+    handlers={
+        onUninstallPart=function(actor,p) nativeSequence("remove",actor,p,nil) end,
+        onInstallPart=function(actor,p,chosen) nativeSequence("install",actor,p,chosen) end,
+    }
+    local env=UnitEnvironment.new({
+        Vehicles={InstallTest={Default=defaultPredicate},UninstallTest={Default=defaultPredicate}},
+        VehicleUtils={getItems=function() return items end}, ISVehicleMechanics=mechanics,
+        ISVehiclePartMenu=handlers, ISBaseTimedAction=Base, ISTimedActionQueue=queueApi,
+        ISContextMenu={get=function() return context end,getNew=function() return newContext() end},
+        getPlayerContextMenu=function() return context end,getSpecificPlayer=function() return player end,
+        UIManager={getSpeedControls=function() return {getCurrentGameSpeed=function() return 1 end} end},
+        getText=function(key,value) return key..(value and value or "") end,
+        HaloTextHelper={addBadText=function() checks.warnings=checks.warnings+1 end},
+    },{
+        ["modelus-core/Inventory"]={
+            root=function() return root end,
+            isLocalSinglePlayer=function(p) return p==player end,
+            containsDirect=function(container,candidate)
+                if container~=root or candidate:getContainer()~=root then return false end
+                for _,entry in ipairs(root.contents) do if entry==candidate then return true end end
+                return false
+            end,
+        },
+        ["modelus-core/Lists"]={values=function(source)
+            local out={}
+            if source then for i=0,source:size()-1 do out[#out+1]=source:get(i) end end
+            return out
+        end},
+        ["modelus-core/Varargs"]={pack=function(...) return {n=select("#",...),...} end,
+            unpack=function(v) return unpack(v,1,v.n) end},
+        ["modelus-core/Diagnostics"]={debug=function(...) checks.diagnostics[#checks.diagnostics+1]={...} end},
+    })
+    local replacement=UnitEnvironment.loadFile(
+        "mods/modelus/common/media/lua/client/modelus-core/VehiclePartReplacement.lua",env)
+    return {replacement=replacement,player=player,vehicle=vehicle,target=target,tire=tire,
+        companion=companion,companionItem=companionItem,otherWheel=otherWheel,otherWheelItem=otherWheelItem,
+        old=old,spare=spare,spare2=spare2,tireItem=tireItem,
+        lookalikeTire=lookalikeTire,root=root,
+        queue=function() return getQueue(player).queue end,context=context,mechanics=mechanics,
+        checks=checks,parts=parts,items=items,queueApi=queueApi,
+        moveSpareOutsideRoot=function()
+            for i=#root.contents,1,-1 do
+                if root.contents[i]==spare2 then table.remove(root.contents,i); break end
+            end
+            outsideBag.contents[#outsideBag.contents+1]=spare2
+            spare2.container=outsideBag
+        end,
+        outsideBag=outsideBag,
+        bindSharedActorQueue=function(actor,queues)
+            player=actor
+            queueApi.queues=queues
+        end,
+        setNativeAllowed=function(value) nativeAllowed=value end}
 end
 
 local f=fixture()
@@ -658,5 +960,428 @@ rootReplaced.setRoot({})
 rootReplaced.getQueue().queue[1]:perform()
 expect(#rootReplaced.getQueue().queue==0 and rootReplaced.part.item==rootReplaced.old,
     "root-inventory replacement invalidates the captured request before mutation")
+
+for _, kind in ipairs({"Brake","Suspension"}) do
+    for _, corner in ipairs({"FrontLeft","FrontRight","RearLeft","RearRight"}) do
+        local wheel=wheelFixture(kind,corner,false)
+        local candidates=wheel.replacement.getCandidates(wheel.player,wheel.vehicle,wheel.target)
+        expect(#candidates==2 and candidates[1]==wheel.spare and candidates[2]==wheel.spare2,
+            "wheel relation admits exact native spares for "..kind..corner
+            .." count="..#candidates.." predicates="..tostring(wheel.checks.predicates))
+        expect(wheel.target.item==wheel.old and wheel.tire.item==wheel.tireItem
+            and wheel.checks.predicates>=3,
+            "wheel eligibility projects native checks without mutating live items for "..kind..corner)
+    end
+end
+
+local trailer=wheelFixture("Suspension","FrontLeft",true)
+local trailerCandidates=trailer.replacement.getCandidates(trailer.player,trailer.vehicle,trailer.target)
+expect(#trailerCandidates==2 and trailer.parts.BrakeFrontLeft==nil,
+    "suspension-only trailer corner admits candidates only with brake slot absent")
+
+local function runWheelQueue(wheel)
+    local queue=wheel.queue()
+    local tail={Type="unrelated-tail",character=wheel.player}
+    wheel.queueApi.add(tail)
+    for _=1,40 do
+        local action=queue[1]
+        if not action or action==tail then break end
+        if action.Type=="ISPathFindAction" then
+            action:perform()
+        elseif action.Type=="ISUninstallVehiclePart" or action.Type=="ISInstallVehiclePart" then
+            action:perform()
+            action:complete()
+        else
+            action:perform()
+        end
+    end
+    return queue,tail
+end
+
+local completeChain=wheelFixture("Brake","RearRight",false)
+expect(completeChain.replacement.enqueue(completeChain.player,completeChain.vehicle,
+    completeChain.target,completeChain.old,completeChain.spare),
+    "public enqueue accepts an explicitly selected wheel-chain spare")
+local completeRequest=completeChain.queue()[1].modelusVehiclePartReplacement
+local chainQueue,chainTail=runWheelQueue(completeChain)
+expect(#completeChain.checks.handlers==4
+    and completeChain.checks.handlers[1][2]==completeChain.tire
+    and completeChain.checks.handlers[2][2]==completeChain.target
+    and completeChain.checks.handlers[3][2]==completeChain.target
+    and completeChain.checks.handlers[3][3]==completeChain.spare
+    and completeChain.checks.handlers[4][2]==completeChain.tire
+    and completeChain.checks.handlers[4][3]==completeChain.tireItem,
+    "wheel chain calls four native handlers in tire/target/target/tire order count="
+    ..#completeChain.checks.handlers.." warnings="..completeChain.checks.warnings
+    .." callbacks="..completeChain.checks.pathCallbacks.." completed="
+    ..table.concat(completeChain.checks.completed,",").." queue="..#chainQueue
+    .." success="..tostring(completeRequest.success).." failed="..tostring(completeRequest.failed)
+    .." successIndex="..tostring(completeRequest.successIndex)
+    .." diagnostics="..tostring(completeChain.checks.diagnostics[1]
+        and completeChain.checks.diagnostics[1][2]))
+local nativeEventPattern={"transfer","path","equip","work-perform","work-complete","cleanup"}
+local orderedNativeEvents=#completeChain.checks.queueEvents==24
+for phase=0,3 do
+    for offset,event in ipairs(nativeEventPattern) do
+        if completeChain.checks.queueEvents[phase*#nativeEventPattern+offset]~=event then
+            orderedNativeEvents=false
+        end
+    end
+end
+expect(completeChain.checks.pathCallbacks==4 and completeChain.checks.nativeMutations==4
+    and completeChain.checks.capacityChecks>0 and orderedNativeEvents,
+    "native path callbacks and transfer/path/equip/work/cleanup order occur exactly once per step")
+expect(completeChain.target.item==completeChain.spare
+    and completeChain.tire.item==completeChain.tireItem
+    and completeChain.lookalikeTire:getContainer()==completeChain.root
+    and completeChain.lookalikeTire.condition==61
+    and completeChain.otherWheel.item==completeChain.otherWheelItem
+    and completeChain.tireItem.condition==77 and completeChain.spare.condition==80
+    and completeChain.companion.item==completeChain.companionItem
+    and completeChain.checks.warnings==0
+    and chainQueue[#chainQueue]==chainTail,
+    "successful native chain preserves exact spare, original tire, lookalike tire, companion, and queue tail")
+
+for _, scenario in ipairs({
+    {kind="Suspension",corner="FrontRight",trailer=false},
+    {kind="Suspension",corner="RearLeft",trailer=true},
+}) do
+    local wheel=wheelFixture(scenario.kind,scenario.corner,scenario.trailer)
+    expect(wheel.replacement.enqueue(wheel.player,wheel.vehicle,wheel.target,wheel.old,wheel.spare),
+        "public enqueue admits complete "..(scenario.trailer and "trailer" or "car")
+            .." suspension chain "..scenario.corner)
+    local queue,tail=runWheelQueue(wheel)
+    expect(#wheel.checks.handlers==4 and wheel.target.item==wheel.spare
+        and wheel.tire.item==wheel.tireItem and queue[#queue]==tail,
+        "native "..(scenario.trailer and "trailer" or "car")
+            .." suspension chain completes all four steps at "..scenario.corner)
+end
+
+for failedStep=1,4 do
+    local failed=wheelFixture("Brake","FrontLeft",false)
+    failed.checks.failNativeAt=failedStep
+    expect(failed.replacement.enqueue(failed.player,failed.vehicle,failed.target,
+        failed.old,failed.spare), "native-failure fixture enqueues step "..failedStep)
+    local failedQueue,failedTail=runWheelQueue(failed)
+    expect(#failed.checks.handlers==failedStep and failedQueue[#failedQueue]==failedTail
+        and failed.checks.warnings==1,
+        "native true-without-transition at phase "..failedStep.." stops chain, preserves tail, warns once")
+end
+
+local partialChain=wheelFixture("Brake","FrontLeft",false)
+partialChain.checks.partialAt=1
+expect(partialChain.replacement.enqueue(partialChain.player,partialChain.vehicle,
+    partialChain.target,partialChain.old,partialChain.spare),"partial handler fixture enqueues")
+local partialTail={Type="unrelated-tail",character=partialChain.player}
+partialChain.queueApi.add(partialTail)
+partialChain.queue()[1]:perform()
+expect(#partialChain.queue()==1 and partialChain.queue()[1]==partialTail
+    and partialChain.checks.nativeMutations==0
+    and partialChain.target.item==partialChain.old and partialChain.tire.item==partialChain.tireItem,
+    "partial native handler staging removes only its own actions and preserves unrelated tail")
+
+local missingContinuation=wheelFixture("Suspension","FrontLeft",true)
+missingContinuation.checks.dropContinuationAt=2
+expect(missingContinuation.replacement.enqueue(missingContinuation.player,
+    missingContinuation.vehicle,missingContinuation.target,missingContinuation.old,
+    missingContinuation.spare),"missing continuation fixture enqueues")
+local missingContinuationTail={Type="unrelated-tail",character=missingContinuation.player}
+missingContinuation.queueApi.add(missingContinuationTail)
+missingContinuation.queue()[1]:perform()
+expect(#missingContinuation.queue()==1 and missingContinuation.queue()[1]==missingContinuationTail
+    and missingContinuation.checks.nativeMutations==0
+    and missingContinuation.tire.item==missingContinuation.tireItem,
+    "missing continuation gate removes staged actions but retains unrelated queue work")
+
+local function completeFirstWheelOperation(wheel)
+    local queue=wheel.queue()
+    queue[1]:perform()
+    while queue[1] and queue[1].Type~="ISUninstallVehiclePart" do
+        queue[1]:perform()
+    end
+    local native=queue[1]
+    if native then native:perform(); native:complete() end
+    while queue[1] and queue[1].phase~="chain-2" do queue[1]:perform() end
+    return queue
+end
+
+local missingTool=wheelFixture("Brake","FrontLeft",false)
+expect(missingTool.replacement.enqueue(missingTool.player,missingTool.vehicle,
+    missingTool.target,missingTool.old,missingTool.spare),"mid-chain native requirement fixture enqueues")
+local missingToolQueue=completeFirstWheelOperation(missingTool)
+missingTool.setNativeAllowed(false)
+missingToolQueue[1]:perform()
+expect(#missingTool.checks.handlers==1 and missingTool.target.item==missingTool.old
+    and missingTool.tire.item==nil and missingTool.checks.warnings==1,
+    "native tool/recipe denial after dismount stops without attempting target removal handlers="
+    ..#missingTool.checks.handlers.." target="..tostring(missingTool.target.item==missingTool.old)
+    .." tire="..tostring(missingTool.tire.item==nil).." warning="..missingTool.checks.warnings)
+
+local floorDrop=wheelFixture("Suspension","FrontLeft",true)
+floorDrop.checks.dropOriginalTire=true
+expect(floorDrop.replacement.enqueue(floorDrop.player,floorDrop.vehicle,
+    floorDrop.target,floorDrop.old,floorDrop.spare),"floor-drop fixture enqueues")
+local floorQueue=completeFirstWheelOperation(floorDrop)
+floorQueue[1]:perform()
+expect(floorDrop.checks.tireDroppedToFloor and #floorDrop.checks.handlers==1
+    and floorDrop.target.item==floorDrop.old and floorDrop.tire.item==nil
+    and floorDrop.checks.warnings==1,
+    "unexpected native tire floor drop stops without target removal or an inventory assumption")
+
+local staleAfterDismount=wheelFixture("Brake","RearLeft",false)
+expect(staleAfterDismount.replacement.enqueue(staleAfterDismount.player,staleAfterDismount.vehicle,
+    staleAfterDismount.target,staleAfterDismount.old,staleAfterDismount.spare),
+    "stale tire fixture enqueues")
+local staleAfterQueue=completeFirstWheelOperation(staleAfterDismount)
+local replacementWheel={item=nil}
+function replacementWheel:getVehicle() return staleAfterDismount.vehicle end
+function replacementWheel:getId() return "TireRearLeft" end
+staleAfterDismount.parts.TireRearLeft=replacementWheel
+staleAfterQueue[1]:perform()
+expect(#staleAfterDismount.checks.handlers==1 and staleAfterDismount.target.item==staleAfterDismount.old
+    and staleAfterDismount.tire.item==nil and staleAfterDismount.checks.warnings==1,
+    "replaced tire slot after dismount prevents remaining chain operations")
+
+local staleSpareAfterDismount=wheelFixture("Brake","FrontRight",false)
+expect(staleSpareAfterDismount.replacement.enqueue(staleSpareAfterDismount.player,
+    staleSpareAfterDismount.vehicle,staleSpareAfterDismount.target,staleSpareAfterDismount.old,
+    staleSpareAfterDismount.spare),"stale spare mid-chain fixture enqueues")
+local staleSpareQueue=completeFirstWheelOperation(staleSpareAfterDismount)
+staleSpareAfterDismount.items["Base.spare"]={}
+staleSpareQueue[1]:perform()
+expect(#staleSpareAfterDismount.checks.handlers==1
+    and staleSpareAfterDismount.target.item==staleSpareAfterDismount.old
+    and staleSpareAfterDismount.tire.item==nil,
+    "stale selected spare after dismount prevents target removal")
+
+local wrongInstalledIdentity=wheelFixture("Suspension","FrontRight",true)
+wrongInstalledIdentity.checks.wrongInstallAt=3
+wrongInstalledIdentity.checks.wrongInstalledItem={condition=45}
+expect(wrongInstalledIdentity.replacement.enqueue(wrongInstalledIdentity.player,
+    wrongInstalledIdentity.vehicle,wrongInstalledIdentity.target,wrongInstalledIdentity.old,
+    wrongInstalledIdentity.spare),"wrong native install identity fixture enqueues")
+local wrongIdentityQueue,wrongIdentityTail=runWheelQueue(wrongInstalledIdentity)
+expect(#wrongInstalledIdentity.checks.handlers==3
+    and wrongInstalledIdentity.target.item==wrongInstalledIdentity.checks.wrongInstalledItem
+    and wrongInstalledIdentity.tire.item==nil and wrongIdentityQueue[#wrongIdentityQueue]==wrongIdentityTail
+    and wrongInstalledIdentity.checks.warnings==1,
+    "unexpected installed identity is observed and prevents tire reinstall")
+
+local changedNativeItem=wheelFixture("Brake","RearRight",false)
+changedNativeItem.checks.changeNativeItemAt=3
+changedNativeItem.checks.replacementNativeItem={condition=32}
+expect(changedNativeItem.replacement.enqueue(changedNativeItem.player,changedNativeItem.vehicle,
+    changedNativeItem.target,changedNativeItem.old,changedNativeItem.spare),
+    "native action item-replacement fixture enqueues")
+local changedItemQueue,changedItemTail=runWheelQueue(changedNativeItem)
+expect(#changedNativeItem.checks.handlers==3 and changedNativeItem.target.item==nil
+    and changedNativeItem.tire.item==nil and changedItemQueue[#changedItemQueue]==changedItemTail
+    and changedNativeItem.checks.warnings==1,
+    "native install instance changed after start is rejected before committing or reinstalling tire")
+
+local cancelBefore=wheelFixture("Brake","FrontLeft",false)
+expect(cancelBefore.replacement.enqueue(cancelBefore.player,cancelBefore.vehicle,
+    cancelBefore.target,cancelBefore.old,cancelBefore.spare),"pre-start cancellation fixture enqueues")
+cancelBefore.queue()[1]=nil
+expect(#cancelBefore.checks.handlers==0 and cancelBefore.target.item==cancelBefore.old
+    and cancelBefore.tire.item==cancelBefore.tireItem,
+    "queue cancellation before the initial gate causes no native operation")
+
+local cancelMidComplete=wheelFixture("Brake","FrontRight",false)
+expect(cancelMidComplete.replacement.enqueue(cancelMidComplete.player,cancelMidComplete.vehicle,
+    cancelMidComplete.target,cancelMidComplete.old,cancelMidComplete.spare),
+    "perform-complete cancellation fixture enqueues")
+local midQueue=cancelMidComplete.queue()
+midQueue[1]:perform()
+while midQueue[1] and midQueue[1].Type~="ISUninstallVehiclePart" do midQueue[1]:perform() end
+local canceledNative=midQueue[1]
+canceledNative:perform()
+midQueue={}
+cancelMidComplete.queueApi.queues[cancelMidComplete.player].queue=midQueue
+local canceledComplete=canceledNative:complete()
+expect(canceledComplete==false and cancelMidComplete.checks.nativeMutations==0
+    and cancelMidComplete.tire.item==cancelMidComplete.tireItem
+    and cancelMidComplete.target.item==cancelMidComplete.old
+    and #cancelMidComplete.checks.handlers==1 and cancelMidComplete.checks.warnings==0,
+    "queue reset between native perform and complete blocks mutation without creating continuation")
+
+local cancelAfterRemoval=wheelFixture("Suspension","RearLeft",true)
+expect(cancelAfterRemoval.replacement.enqueue(cancelAfterRemoval.player,cancelAfterRemoval.vehicle,
+    cancelAfterRemoval.target,cancelAfterRemoval.old,cancelAfterRemoval.spare),
+    "post-dismount cancellation fixture enqueues")
+local afterRemovalQueue=completeFirstWheelOperation(cancelAfterRemoval)
+afterRemovalQueue[1]=nil
+expect(#cancelAfterRemoval.checks.handlers==1 and cancelAfterRemoval.tire.item==nil
+    and cancelAfterRemoval.target.item==cancelAfterRemoval.old
+    and cancelAfterRemoval.tireItem:getContainer()==cancelAfterRemoval.root
+    and cancelAfterRemoval.checks.warnings==0,
+    "queue cancellation after tire removal leaves native state detached without rollback or continuation")
+
+local skippedPath=wheelFixture("Suspension","RearRight",true)
+skippedPath.checks.skipPathAt=1
+expect(skippedPath.replacement.enqueue(skippedPath.player,skippedPath.vehicle,
+    skippedPath.target,skippedPath.old,skippedPath.spare), "skipped-path fixture enqueues")
+local skippedQueue,skippedTail=runWheelQueue(skippedPath)
+expect(#skippedPath.checks.handlers==1 and skippedPath.tire.item==skippedPath.tireItem
+    and skippedQueue[#skippedQueue]==skippedTail and skippedPath.checks.warnings==1,
+    "skipped path completion prevents native tire removal and preserves unrelated tail")
+
+local noTire=wheelFixture("Brake","FrontLeft",false)
+noTire.tire.item=nil
+expect(#noTire.replacement.getCandidates(noTire.player,noTire.vehicle,noTire.target)==0,
+    "wheel-blocked replacement is suppressed when mounted tire is absent")
+
+local zeroWheel=wheelFixture("Brake","FrontLeft",false)
+zeroWheel.tireItem.condition=0
+expect(#zeroWheel.replacement.getCandidates(zeroWheel.player,zeroWheel.vehicle,zeroWheel.target)==0,
+    "wheel-blocked replacement refuses zero-condition original tire")
+
+local noRoom=wheelFixture("Brake","FrontLeft",false)
+noRoom.root.hasRoomFor=function() return false end
+expect(#noRoom.replacement.getCandidates(noRoom.player,noRoom.vehicle,noRoom.target)==0,
+    "wheel-blocked replacement requires root capacity for the original tire")
+
+local wrongCallback=wheelFixture("Brake","RearRight",false)
+wrongCallback.tire.install.complete="Other.TireCallback"
+expect(#wrongCallback.replacement.getCandidates(wrongCallback.player,wrongCallback.vehicle,
+    wrongCallback.target)==0, "wheel-blocked replacement refuses unsupported tire callback")
+
+local wrongCorner=wheelFixture("Brake","FrontLeft",false)
+wrongCorner.target.uninstall.requireUninstalled="TireFrontRight"
+expect(#wrongCorner.replacement.getCandidates(wrongCorner.player,wrongCorner.vehicle,
+    wrongCorner.target)==0, "wheel chain refuses an uninstall blocker from another corner")
+
+local compositeTarget=wheelFixture("Brake","FrontLeft",false)
+compositeTarget.target.uninstall.requireUninstalled="TireFrontLeft;DoorFrontLeft"
+expect(#compositeTarget.replacement.getCandidates(compositeTarget.player,compositeTarget.vehicle,
+    compositeTarget.target)==0, "wheel-blocked replacement refuses composite target blocker declaration")
+
+local requiredEmptyDenied=wheelFixture("Brake","FrontLeft",false)
+requiredEmptyDenied.target.install.requireEmpty="SuspensionFrontLeft"
+expect(#requiredEmptyDenied.replacement.getCandidates(requiredEmptyDenied.player,
+    requiredEmptyDenied.vehicle,requiredEmptyDenied.target)==0,
+    "native Default requireEmpty refusal vetoes projected target installation")
+
+local noSpare=wheelFixture("Brake","FrontLeft",false)
+noSpare.items["Base.spare"]={}
+noSpare.items["Base.spare2"]={}
+expect(#noSpare.replacement.getCandidates(noSpare.player,noSpare.vehicle,noSpare.target)==0,
+    "wheel chain is suppressed when the native candidate buckets contain no compatible spare")
+
+local missingCompanion=wheelFixture("Brake","FrontRight",false)
+missingCompanion.parts.SuspensionFrontRight=nil
+expect(#missingCompanion.replacement.getCandidates(missingCompanion.player,missingCompanion.vehicle,
+    missingCompanion.target)==0, "brake chain requires its matching installed suspension")
+
+local nativeDenied=wheelFixture("Brake","RearLeft",false)
+nativeDenied.setNativeAllowed(false)
+expect(#nativeDenied.replacement.getCandidates(nativeDenied.player,nativeDenied.vehicle,
+    nativeDenied.target)==0, "native Default tool/recipe/key refusal vetoes future projected operation")
+
+local noInstallCallback=wheelFixture("Brake","FrontLeft",false)
+noInstallCallback.tire.uninstall.complete=nil
+expect(#noInstallCallback.replacement.getCandidates(noInstallCallback.player,noInstallCallback.vehicle,
+    noInstallCallback.target)==0, "chain refuses a tire missing its native uninstall callback")
+
+local incompatibleMountedTire=wheelFixture("Brake","FrontRight",false)
+incompatibleMountedTire.tireItem.getFullType=function() return "Base.unrelated" end
+expect(#incompatibleMountedTire.replacement.getCandidates(incompatibleMountedTire.player,
+    incompatibleMountedTire.vehicle,incompatibleMountedTire.target)==0,
+    "chain refuses mounted tire whose exact full type is not accepted by the live tire slot")
+
+local doorDependency=wheelFixture("Suspension","FrontLeft",true)
+doorDependency.tire.install.requireInstalled="SuspensionFrontLeft;DoorFrontLeft"
+expect(#doorDependency.replacement.getCandidates(doorDependency.player,doorDependency.vehicle,
+    doorDependency.target)==0, "chain refuses unsupported door dependency projection")
+
+local rearGlassTarget=wheelFixture("Brake","RearRight",false)
+rearGlassTarget.target.id="RearWindow"
+rearGlassTarget.parts.RearWindow=rearGlassTarget.target
+rearGlassTarget.parts.BrakeRearRight=nil
+expect(#rearGlassTarget.replacement.getCandidates(rearGlassTarget.player,rearGlassTarget.vehicle,
+    rearGlassTarget.target)==0, "chain refuses rear-glass target instead of projecting arbitrary dependencies")
+
+local trailerWithBrake=wheelFixture("Suspension","RearLeft",true)
+trailerWithBrake.parts.BrakeRearLeft=wheelFixture("Brake","RearLeft",false).target
+expect(#trailerWithBrake.replacement.getCandidates(trailerWithBrake.player,trailerWithBrake.vehicle,
+    trailerWithBrake.target)==0, "suspension-only tire requirement refuses an existing brake slot")
+
+local staleSpare=wheelFixture("Brake","FrontRight",false)
+local candidatesBeforeStale=staleSpare.replacement.getCandidates(staleSpare.player,
+    staleSpare.vehicle,staleSpare.target)
+expect(#candidatesBeforeStale==2, "stale-spare scenario begins eligible")
+staleSpare.items["Base.spare"]={}
+expect(not staleSpare.replacement.canEnqueue(staleSpare.player,staleSpare.vehicle,
+    staleSpare.target,staleSpare.old,staleSpare.spare),
+    "public admission revalidates a spare removed from current native candidates")
+
+local staleWheel=wheelFixture("Brake","RearRight",false)
+staleWheel.parts.TireRearRight=nil
+expect(not staleWheel.replacement.canEnqueue(staleWheel.player,staleWheel.vehicle,
+    staleWheel.target,staleWheel.old,staleWheel.spare),
+    "public admission refuses a stale or replaced tire slot")
+
+local noSkillGate=wheelFixture("Suspension","FrontLeft",true)
+noSkillGate.player.getPerkLevel=function() return 0 end
+expect(#noSkillGate.replacement.getCandidates(noSkillGate.player,noSkillGate.vehicle,
+    noSkillGate.target)==2,
+    "recommended mechanic skill is not converted into a hard minimum when native Default allows work")
+
+local pending=wheelFixture("Brake","FrontLeft",false)
+expect(pending.replacement.enqueue(pending.player,pending.vehicle,pending.target,pending.old,pending.spare),
+    "public enqueue accepts exactly the selected eligible indirect spare")
+expect(not pending.replacement.enqueue(pending.player,pending.vehicle,pending.target,
+    pending.old,pending.spare2), "same wheel slot cannot accept an overlapping queued request")
+
+local otherRequest=wheelFixture("Suspension","RearRight",false)
+otherRequest.bindSharedActorQueue(pending.player,pending.queueApi.queues)
+otherRequest.items["Base.spare"]={pending.spare}
+expect(not otherRequest.replacement.canEnqueue(pending.player,otherRequest.vehicle,
+    otherRequest.target,otherRequest.old,pending.spare),
+    "shared exact spare identity is reserved across requests even on different slots")
+otherRequest.items["Base.spare"]={otherRequest.spare}
+expect(otherRequest.replacement.enqueue(pending.player,otherRequest.vehicle,
+    otherRequest.target,otherRequest.old,otherRequest.spare)
+    and #pending.queue()==2,
+    "nonoverlapping request remains queueable beside an unrelated marked request")
+
+local menuWheel=wheelFixture("Brake","FrontLeft",false)
+menuWheel.replacement.installMenu()
+menuWheel.mechanics:doPartContextMenu(menuWheel.target)
+local replacementRows
+for _, option in ipairs(menuWheel.context.options) do
+    if option.submenu then replacementRows=option.submenu.options end
+end
+expect(menuWheel.context.options[1].notAvailable==true,
+    "wheel replacement leaves the native blocked uninstall option disabled")
+expect(replacementRows and #replacementRows==2,
+    "wheel-blocked menu presents both native-compatible spares as explicit choices")
+expect(#menuWheel.queue()==0, "opening replacement menu alone does not enqueue mechanics work")
+replacementRows[2].onSelect()
+local menuQueue,menuTail=runWheelQueue(menuWheel)
+expect(menuWheel.checks.handlers[3] and menuWheel.checks.handlers[3][3]==menuWheel.spare2
+    and menuWheel.target.item==menuWheel.spare2 and menuWheel.tire.item==menuWheel.tireItem
+    and menuQueue[#menuQueue]==menuTail,
+    "selected submenu spare is the exact part installed and the original tire is reinstalled")
+
+local transferredSpare=wheelFixture("Brake","FrontLeft",false)
+transferredSpare.moveSpareOutsideRoot()
+expect(transferredSpare.replacement.enqueue(transferredSpare.player,transferredSpare.vehicle,
+    transferredSpare.target,transferredSpare.old,transferredSpare.spare2),
+    "native-compatible spare outside root can be selected")
+local transferredQueue,transferredTail=runWheelQueue(transferredSpare)
+expect(#transferredSpare.checks.handlers==4
+    and transferredSpare.target.item==transferredSpare.spare2
+    and transferredSpare.tire.item==transferredSpare.tireItem
+    and #transferredSpare.checks.installCommitOwnership==2
+    and transferredSpare.checks.installCommitOwnership[1]==true
+    and transferredSpare.checks.installCommitOwnership[2]==true
+    and transferredSpare.spare2:getContainer()==nil
+    and transferredQueue[#transferredQueue]==transferredTail,
+    "selected outside-root spare is in root at install commit and leaves root when natively attached"
+    .." handlers="..#transferredSpare.checks.handlers
+    .." target="..tostring(transferredSpare.target.item==transferredSpare.spare2)
+    .." tire="..tostring(transferredSpare.tire.item==transferredSpare.tireItem)
+    .." ownedAtCommit="..tostring(transferredSpare.checks.installCommitOwnership[1]))
 
 return checks
