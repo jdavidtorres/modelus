@@ -2,7 +2,7 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $deploySource = Join-Path $repoRoot "deploy.ps1"
 $translationsPath = Join-Path $repoRoot "mods/modelus/common/media/lua/shared/Translate/EN/ContextMenu.json"
-$tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("modelus-deploy-test-" + [guid]::NewGuid().ToString("N"))
+$tempRoot = Join-Path $repoRoot (".modelus-deploy-test-" + [guid]::NewGuid().ToString("N"))
 $scriptPath = Join-Path $tempRoot "deploy.ps1"
 $pwshPath = (Get-Command pwsh -ErrorAction Stop).Source
 $modRoot = Join-Path $tempRoot "mods/modelus"
@@ -11,7 +11,7 @@ $luaRoot = Join-Path $modRoot "common/media/lua/client"
 function Write-TestPayload([string]$Version = "0.9.1") {
     New-Item -ItemType Directory -Path $luaRoot -Force | Out-Null
     Set-Content -LiteralPath (Join-Path $modRoot "common/mod.info") -Value "modversion=$Version"
-    Set-Content -LiteralPath (Join-Path $luaRoot "ModelusMainScreen.lua") -Value ('local versionText = "Modelus v{0}"' -f $Version)
+    Set-Content -LiteralPath (Join-Path $luaRoot "ModelusMainScreen.lua") -Value ('local versionText = "{0}"' -f $Version)
     Set-Content -LiteralPath (Join-Path $luaRoot "AutoLoot.lua") -Value "print('Lua runtime')"
 }
 
@@ -28,6 +28,13 @@ try {
     if (Test-Path -LiteralPath (Join-Path $tempRoot "Zomboid")) {
         throw "ValidateOnly created a deployment target directory."
     }
+
+    Set-Content -LiteralPath (Join-Path $luaRoot "ModelusMainScreen.lua") -Value ('local versionText = "Modelus v{0}"' -f "0.9.1")
+    if ((Invoke-Validation) -eq 0) { throw "Prefixed versionText literal was accepted." }
+    Write-TestPayload
+    Add-Content -LiteralPath (Join-Path $luaRoot "ModelusMainScreen.lua") -Value 'local versionText = "0.9.1"'
+    if ((Invoke-Validation) -eq 0) { throw "Multiple versionText declarations were accepted." }
+    Write-TestPayload
 
     New-Item -ItemType Directory -Path (Join-Path $modRoot "common/media/java") | Out-Null
     Set-Content -LiteralPath (Join-Path $modRoot "common/media/java/test.jar") -Value "placeholder"

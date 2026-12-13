@@ -1,4 +1,5 @@
 local CoreDiagnostics = require "modelus-core/Diagnostics"
+local FirearmReloading = require "modelus-core/FirearmReloading"
 -- AmmoConverter.lua
 -- Trigger: idle player polling
 -- Mantiene munición mínima para el arma equipada convirtiendo munición compatible
@@ -61,23 +62,11 @@ end
 -- ---------------------------------------------------------------------------
 
 local function getWeaponAmmoType(player)
-    local weapon = player:getPrimaryHandItem()
+    local weapon = FirearmReloading.getPrimaryRanged(player)
     if not weapon then return nil end
-    if not instanceof(weapon, "HandWeapon") then return nil end
-    if not weapon:isRanged() then return nil end
-
-    local ammoType = weapon:getAmmoType()
-    if ammoType then
-        return normalizeAmmoType(ammoType)
-    end
-
-    -- Fallback: magazines (B42)
-    local magazine = weapon:getMagazine()
-    if magazine then
-        return normalizeAmmoType(magazine:getFullType())
-    end
-
-    return nil
+    local ok, ammoType = pcall(function() return weapon:getAmmoType() end)
+    if not ok then return nil end
+    return normalizeAmmoType(ammoType)
 end
 
 -- ---------------------------------------------------------------------------

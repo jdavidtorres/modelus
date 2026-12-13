@@ -31,7 +31,6 @@ local expectedLines = {
     "[Modelus] auto-drink:       active (drinks soda/juice/water when thirsty)",
     "[Modelus] auto-eat:         active (eats prepared meals when hungry)",
     "[Modelus] free-hotwiring:   active",
-    "[Modelus] casual-reloading: active",
     "[Modelus] equipped-container-coupling: active (hotbar couples items inside equipped containers)",
     "[Modelus] strength-carry-bonus: configured (+5 kg per Strength level; single-player)",
     "[Modelus] ammo-hud-counter:     active (shows ammo near cursor while aiming)",
@@ -44,7 +43,7 @@ local expectedLines = {
     "[Modelus] improvised-suppressor: right-click a choke with an empty soda bottle and duct tape to make a suppressor",
     "[Modelus] Bootstrap complete (Lua-only runtime)",
 }
-expect(#bootLines == 24, "bootstrap emits all 24 messages")
+expect(#bootLines == 23, "bootstrap emits all 23 messages")
 for index, line in ipairs(expectedLines) do
     expect(bootLines[index] == line, "bootstrap line " .. tostring(index) .. " remains byte-identical and ordered")
 end
@@ -58,7 +57,7 @@ local throwingBootChunk = assert(loadfile("mods/modelus/common/media/lua/shared/
 setfenv(throwingBootChunk, throwingBootEnv)
 throwingBootChunk()
 local bootOk = pcall(bootCallback)
-expect(bootOk and throwingBootAttempts == 24,
+expect(bootOk and throwingBootAttempts == 23,
     "throwing bootstrap output sink does not interrupt the full boot callback")
 
 local metadata = assert(io.open("mods/modelus/common/mod.info", "r"))

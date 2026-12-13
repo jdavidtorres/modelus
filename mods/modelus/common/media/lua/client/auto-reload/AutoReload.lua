@@ -7,6 +7,7 @@
 local CoreDiagnostics = require "modelus-core/Diagnostics"
 local TimedActionQueue = require "modelus-core/TimedActionQueue"
 local FirearmActionSafety = require "modelus-core/FirearmActionSafety"
+local FirearmReloading = require "modelus-core/FirearmReloading"
 
 local function logDebug(msg)
     return CoreDiagnostics.debug("AutoReload", msg)
@@ -88,9 +89,7 @@ local function isEquippedFirearm(player, weapon)
     return player ~= nil
         and not player:isDead()
         and weapon ~= nil
-        and instanceof(weapon, "HandWeapon")
-        and weapon:isRanged()
-        and player:getPrimaryHandItem() == weapon
+        and FirearmReloading.getPrimaryRanged(player) == weapon
         and weapon:isInPlayerInventory()
 end
 
@@ -118,6 +117,7 @@ function ModelusAutoUnjamAction:rackBullet()
 end
 
 local pendingAction = nil
+local pendingGroup = nil
 local trackedPlayer = nil
 local trackedWeapon = nil
 local localUpdates = 0
@@ -168,6 +168,7 @@ end
 
 local function clearPending()
     pendingAction = nil
+    pendingGroup = nil
     AutoReload.reloading = false
 end
 
@@ -216,6 +217,13 @@ local function onPlayerUpdate(player)
         return
     end
     if nativeEnqueueFailed then return end
+    if pendingGroup then
+        for _, action in ipairs(pendingGroup) do
+            if ISTimedActionQueue.hasAction(action) then AutoReload.reloading = true; return end
+        end
+        clearPending()
+        retryAt = localUpdates + RETRY_UPDATES
+    end
     if pendingAction then
         if ISTimedActionQueue.hasAction(pendingAction) then
             AutoReload.reloading = true
@@ -234,8 +242,30 @@ local function onPlayerUpdate(player)
         return
     end
 
+    if weapon:getCurrentAmmoCount() > 0 or player:isStrafing() then return end
+    local readable, magazine = FirearmReloading.magazineType(weapon)
+    if not readable then return end
+    if magazine then
+        local ok, chambered = pcall(function() return weapon:isRoundChambered() end)
+        if not ok or chambered ~= false or not FirearmReloading.hasLoadedSpare(player, weapon) then return end
+        if not preflight(player, weapon, "reload") then return end
+        local dispatched, err = FirearmReloading.beginNativeReload(player, weapon)
+        local queue = ISTimedActionQueue.getTimedActionQueue(player).queue
+        local group = {}
+        for _, action in ipairs(queue) do group[#group + 1] = action end
+        if not dispatched then
+            nativeEnqueueFailed = true
+            if #group == 1 and group[1].started then pcall(recoverFailedEnqueue, group[1], "reload") end
+            report("ERROR", "reason=native-enqueue-failed action=reload " .. describe(err))
+            return
+        end
+        if #group == 0 then retryAt = localUpdates + RETRY_UPDATES; return end
+        pendingGroup = group
+        AutoReload.reloading = true
+        return
+    end
     local ammoType = weapon:getAmmoType()
-    if not ammoType or weapon:getCurrentAmmoCount() > 0 or player:isStrafing() then return end
+    if not ammoType then return end
     if not getAmmoItem(player, ammoType) then return end
     if not preflight(player, weapon, "reload") then return end
     queueAction(ISReloadWeaponAction:new(player, weapon), "reload")

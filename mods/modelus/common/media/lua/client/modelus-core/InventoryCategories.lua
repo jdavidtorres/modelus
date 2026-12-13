@@ -74,8 +74,14 @@ function Categories.addCheckedSubmenu(context, labelKey, entries, selected, onTo
         context:addSubMenu(parent, submenu)
         for _, entry in ipairs(entries) do
             local key = entry.key
-            local option = submenu:addOption(entry.label, nil, function() onToggle(key) end)
+            local label = entry.label
+            if entry.labelKey and entry.label == nil then
+                local okLabel, localized = pcall(getText, entry.labelKey)
+                if okLabel and type(localized) == "string" and localized ~= "" then label = localized end
+            end
+            local option = submenu:addOption(label, nil, function() onToggle(key) end)
             submenu:setOptionChecked(option, type(selected) == "table" and selected[key] == true)
+            if entry.disabled == true then option.isDisabled = true end
         end
         return true
     end)

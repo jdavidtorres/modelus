@@ -27,6 +27,12 @@ local worn = { size = function() return 0 end, getItemByIndex = function() end, 
 local runtimeInventory = { contains = function(_, candidate) return candidate and candidate.available == true end }
 local player = {
     getPlayerNum = function() return 0 end, isDead = function() return false end, isAsleep = function() return false end,
+    isGhostMode = function() return false end, isPlayerMoving = function() return false end,
+    isDraggingCorpse = function() return false end, pressedMovement = function() return false end,
+    getVariableBoolean = function(_, name) return name == "SitOnFurnitureStarted" end,
+    getCurrentActionContextStateName = function() return "sitonfurniture" end,
+    isSitOnGround = function() return false end, isSittingOnFurniture = function() return true end,
+    getVehicle = function() return nil end,
     getPrimaryHandItem = function() return equipped.primary end,
     getSecondaryHandItem = function() return equipped.secondary end,
     getWornItems = function() return worn end,
@@ -66,6 +72,9 @@ local originsStub = {
     end,
 }
 local environment = {
+    isClient = function() return false end,
+    isServer = function() return false end,
+    getSpecificPlayer = function() return player end,
     ISTimedActionQueue = queueApi,
     ISInventoryPaneContextMenu = { getContainers = function() return {} end },
     ISBaseTimedAction = { perform = function(self) self.didBasePerform = true end },

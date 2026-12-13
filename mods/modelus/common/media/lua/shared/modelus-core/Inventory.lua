@@ -214,6 +214,62 @@ end
 function Inventory.actualWeight(item) return weight(item, "getActualWeight") end
 function Inventory.unequippedWeight(item) return weight(item, "getUnequippedWeight") end
 
+function Inventory.readDrainableActualWeight(item, expectedScriptWeight, expectedEmptyWeight)
+    if not item or not Numbers.isFinite(expectedScriptWeight) or not Numbers.isFinite(expectedEmptyWeight) then return nil end
+    local ok, result = pcall(function()
+        local scriptItem = item:getScriptItem()
+        if not scriptItem or not Numbers.isFinite(scriptItem:getActualWeight()) then error("script weight unavailable") end
+        if math.abs(scriptItem:getActualWeight() - expectedScriptWeight) > 0.00001 then error("unexpected script weight") end
+        local emptyWeight = item:getWeightEmpty()
+        if not Numbers.isFinite(emptyWeight) or math.abs(emptyWeight - expectedEmptyWeight) > 0.00001 then error("unexpected empty weight") end
+        if item:getReplaceOnDeplete() ~= nil then error("replace-on-deplete drainable") end
+        local uses = item:getCurrentUsesFloat()
+        if not Numbers.isFinite(uses) or uses < -0.00001 or uses > 1.00001 then error("invalid use fraction") end
+        if uses < 0 and uses >= -0.00001 then uses = 0 end
+        if uses > 1 and uses <= 1.00001 then uses = 1 end
+        local actual = item:getActualWeight()
+        if not Numbers.isFinite(actual) or actual < 0 then error("invalid actual weight") end
+        local custom = item:isCustomWeight()
+        if type(custom) ~= "boolean" then error("invalid custom flag") end
+        local vanilla = expectedEmptyWeight + expectedEmptyWeight * uses
+        return { actual=actual, vanilla=vanilla, custom=custom }
+    end)
+    if ok then return result end
+end
+
+function Inventory.writeDrainableActualWeight(item, actual, custom)
+    if not item or not Numbers.isFinite(actual) or actual < 0 or type(custom) ~= "boolean" then return false end
+    local ok = pcall(function()
+        local currentActual = item:getActualWeight()
+        local currentCustom = item:isCustomWeight()
+        if type(currentCustom) ~= "boolean" or not Numbers.isFinite(currentActual) then error("invalid native weight state") end
+        if custom == false then
+            if currentCustom ~= false then
+                item:setCustomWeight(false)
+                if item:isCustomWeight() ~= false then error("custom flag did not clear") end
+            end
+            if math.abs(currentActual - actual) > 0.00001 then
+                item:setActualWeight(actual)
+                if math.abs(item:getActualWeight() - actual) > 0.00001 then error("actual weight readback failed") end
+            end
+        else
+            if math.abs(currentActual - actual) > 0.00001 then
+                item:setActualWeight(actual)
+                if math.abs(item:getActualWeight() - actual) > 0.00001 then error("actual weight readback failed") end
+            end
+            if currentCustom ~= true then
+                item:setCustomWeight(true)
+                if item:isCustomWeight() ~= true then error("custom flag did not set") end
+            end
+        end
+    end)
+    if not ok then return false end
+    local readActual = item:getActualWeight()
+    local readCustom = item:isCustomWeight()
+    return Numbers.isFinite(readActual) and math.abs(readActual - actual) <= 0.00001
+        and type(readCustom) == "boolean" and readCustom == custom
+end
+
 function Inventory.isLocalSinglePlayer(player)
     local ok, result = pcall(function()
         return player ~= nil and isClient() == false and isServer() == false

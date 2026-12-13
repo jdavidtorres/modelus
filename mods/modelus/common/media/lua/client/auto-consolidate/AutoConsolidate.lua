@@ -1,3 +1,4 @@
+local RestWork = require "modelus-core/RestWork"
 require "TimedActions/ISConsolidateDrainable"
 require "TimedActions/ISTimedActionQueue"
 require "ISUI/ISInventoryPaneContextMenu"
@@ -160,7 +161,7 @@ end
 function Auto.queuePair(player, donor, target)
     if Auto.pending or hasTidyTransaction(player) then return false end
     local runtime = enabledTidyRuntime(player)
-    if runtime then
+    if runtime and RestWork.isSeated(player) then
         return runtime.withOperation(player, "consolidation", target, nil,
             queueManagedPair, player, donor, target, runtime) == true
     end

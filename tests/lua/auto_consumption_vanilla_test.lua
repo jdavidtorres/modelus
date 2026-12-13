@@ -87,6 +87,13 @@ end
 local player = {
     getInventory = function() return root end,
     getMoodles = function() return { getMoodleLevel = function() return 0 end } end,
+    getPlayerNum = function() return 0 end, isDead = function() return false end,
+    isAsleep = function() return false end, isGhostMode = function() return false end,
+    isPlayerMoving = function() return false end, isDraggingCorpse = function() return false end,
+    getVehicle = function() return nil end, pressedMovement = function() return false end,
+    getVariableBoolean = function(_, name) return name == "SitOnFurnitureStarted" end,
+    getCurrentActionContextStateName = function() return "sitonfurniture" end,
+    isSitOnGround = function() return false end, isSittingOnFurniture = function() return true end,
 }
 
 local nestedFood = inventoryItem(nested, 101)
@@ -346,6 +353,11 @@ local function runIntegratedTidyCase(kind, enabled, rootItem, outcome, hands, tr
     local player = {
         getPlayerNum = function() return 0 end, isDead = function() return false end,
         isAsleep = function() return false end, isFarming = function() return false end,
+        isGhostMode = function() return false end, isPlayerMoving = function() return false end,
+        isDraggingCorpse = function() return false end, pressedMovement = function() return false end,
+        getVariableBoolean = function(_, name) return name == "SitOnFurnitureStarted" end,
+        getCurrentActionContextStateName = function() return "sitonfurniture" end,
+        isSitOnGround = function() return false end, isSittingOnFurniture = function() return true end,
         getVehicle = function() return nil end, isTimedActionInstant = function() return false end,
         getPrimaryHandItem = function() return equipped.primary end,
         getSecondaryHandItem = function() return equipped.secondary end,
@@ -485,6 +497,8 @@ local function runIntegratedTidyCase(kind, enabled, rootItem, outcome, hands, tr
             end,
             ReturnItemToContainer = function() end,
         },
+        isClient = function() return false end,
+        isServer = function() return false end,
         getSpecificPlayer = function(index) return index == 0 and player or nil end,
         MoodleType = { FOOD_EATEN = "food-eaten" },
         Events = { OnPlayerUpdate = { Add = function() end } },
@@ -533,6 +547,8 @@ local function runIntegratedTidyCase(kind, enabled, rootItem, outcome, hands, tr
     local runtime = runtimeChunk()
     environment.ModelusAutoTidyRuntime = runtime
     expect(runtime.install(), "actual Auto Tidy runtime installs its hooks over the installed timed-action queue")
+    expect(environment.require("modelus-core/RestWork").isSeated(player),
+        "native consumption fixture models the 0.19.2 seated idle state")
 
     local function actualReturn(character, selected)
         if selected.home ~= inventory then addNativeTransfer(character, selected, selected.home) end

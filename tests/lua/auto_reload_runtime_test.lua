@@ -144,6 +144,8 @@ local function newScenario(options)
         function gun:setJobDelta(value) self.jobDelta = value end
         function gun:getCurrentAmmoCount() return state.ammo end
         function gun:haveChamber() return state.chamber end
+        function gun:isRoundChambered() return state.chamber end
+        function gun:getBestMagazine() return self.loadedMagazine end
         return setmetatable(gun, {
             __index = function(_, key) return state[key] end,
             __newindex = function(self, key, value)
@@ -210,6 +212,12 @@ local function newScenario(options)
         end
         return player
     end
+    local function giveLoadedSpare(weapon)
+        weapon.loadedMagazine = {
+            getFullType = function() return weapon.magazine end,
+            getCurrentAmmoCount = function() return 5 end,
+        }
+    end
 
     local function queueAdd(...)
         expect(select("#", ...) == 1, "ISTimedActionQueue.add receives exactly one action")
@@ -249,6 +257,9 @@ local function newScenario(options)
             error(options.errorObject or "after insertion")
         end
         if action.start and not deferStart then action:start() end
+    end
+    function reload.BeginAutomaticReload(player, weapon)
+        return queueAdd(reload:new(player, weapon))
     end
 
     environment = {
@@ -323,6 +334,7 @@ local function newScenario(options)
         follower = function() return follower end,
         makeGun = makeGun,
         makePlayer = makePlayer,
+        giveLoadedSpare = giveLoadedSpare,
         contains = contains,
         rejectAdd = function(value) rejectAdd = value end,
         deferStart = function(value) deferStart = value end,
@@ -605,6 +617,10 @@ expect(#s.queue.queue == 1 and s.native.start == 2,
 
 s = newScenario(); gun = s.makeGun(); player = s.makePlayer(gun); s.ammoLookup.Bullets9mm = {}
 gun.magazine = "Base.9mmClip"; player.equipped.bullets = true
+gun.loadedMagazine = {
+    getFullType = function() return "Base.9mmClip" end,
+    getCurrentAmmoCount = function() return 5 end,
+}
 s.tick(player)
 expect(s.reload.made == 1 and s.addCount() == 1 and s.queue.queue[1].gun == gun
     and s.queue.queue[1].character == player and s.auto.reloading,
@@ -613,8 +629,8 @@ expect(s.reload.made == 1 and s.addCount() == 1 and s.queue.queue[1].gun == gun
 s = newScenario(); gun = s.makeGun(); player = s.makePlayer(gun); s.ammoLookup.Bullets9mm = {}
 gun.failMagazine = true; s.tick(player)
 expect(s.reload.made == 0 and s.addCount() == 0 and #s.queue.queue == 0
-    and #s.diagnosticLines == 1 and s.diagnosticLines[1]:find("reason=reload-preflight-unavailable", 1, true),
-    "throwing magazine type read fails closed")
+    and #s.diagnosticLines == 0,
+    "throwing magazine type read fails closed without invoking native reload")
 
 for _, tagRead in ipairs({"badEquipped", "badWorn"}) do
     s = newScenario(); gun = s.makeGun(); player = s.makePlayer(gun); s.ammoLookup.Bullets9mm = {}
@@ -648,14 +664,22 @@ for _, tag in ipairs({"shells", "bullets", "magazines", "worn-magazines"}) do
     for _, safety in ipairs({"magazine", "strap"}) do
         s = newScenario(); gun = s.makeGun(); player = s.makePlayer(gun); s.ammoLookup.Bullets9mm = {}
         if tag == "worn-magazines" then player.worn.magazines = true else player.equipped[tag] = true end
-        if safety == "magazine" then gun.magazine = "Base.Magazine" else player.strap = {} end
+        if safety == "magazine" then
+            gun.magazine = "Base.Magazine"
+            s.giveLoadedSpare(gun)
+        else player.strap = {} end
         s.tick(player)
-        expect(s.reload.made == 1 and s.addCount() == 1 and s.auto.reloading, "safe " .. safety .. " with " .. tag)
+        expect(s.reload.made == 1 and s.addCount() == 1 and s.auto.reloading,
+            "safe " .. safety .. " with " .. tag .. "; reloads=" .. s.reload.made
+                .. " adds=" .. s.addCount() .. " diagnostics=" .. table.concat(s.diagnosticLines, "|"))
     end
 end
 for _, safe in ipairs({ "magazine", "strap", "no-tags" }) do
     s = newScenario(); gun = s.makeGun(); player = s.makePlayer(gun); s.ammoLookup.Bullets9mm = {}
-    if safe == "magazine" then gun.magazine = "Base.Magazine"; player.equipped.shells = true
+    if safe == "magazine" then
+        gun.magazine = "Base.Magazine"
+        s.giveLoadedSpare(gun)
+        player.equipped.shells = true
     elseif safe == "strap" then player.strap = {}; player.worn.magazines = true end
     s.tick(player)
     expect(s.reload.made == 1 and s.addCount() == 1 and s.queue.queue[1].gun == gun
@@ -687,8 +711,14 @@ for _, failure in ipairs({ "slot", "magazine", "equipped", "worn", "enum" }) do
     elseif failure == "worn" then player.failWorn = true
     else s.environment.ItemTag.RELOAD_FAST_SHELLS = nil end
     s.tick(player, 121)
-    expect(s.reload.made == 0 and s.addCount() == 0 and #s.diagnosticLines == 1
-        and s.diagnosticLines[1]:find("reason=reload-preflight-unavailable", 1, true), "failed preflight " .. failure)
+    if failure == "magazine" then
+        expect(s.reload.made == 0 and s.addCount() == 0 and #s.diagnosticLines == 0,
+            "unreadable magazine type fails closed before reload preflight")
+    else
+        expect(s.reload.made == 0 and s.addCount() == 0 and #s.diagnosticLines == 1
+            and s.diagnosticLines[1]:find("reason=reload-preflight-unavailable", 1, true),
+            "failed preflight " .. failure)
+    end
 end
 s = newScenario(); gun = s.makeGun({jammed=true}); player = s.makePlayer(gun); player.worn.magazines = true
 s.tick(player, 121)

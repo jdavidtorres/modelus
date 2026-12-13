@@ -1,5 +1,6 @@
 local Diagnostics = require "modelus-core/Diagnostics"
 local Varargs = require "modelus-core/Varargs"
+local Inventory = require "modelus-core/Inventory"
 
 WeightReducer = {}
 WeightReducer.MULTIPLIER = 0.01
@@ -92,6 +93,32 @@ end
 local function eligibility(item)
     local okType, fullType = safeCall(item, "getFullType")
     if not okType or not fullType or not WeightReducer._lookup[fullType] then return false end
+    if fullType == "Base.PropaneTank" then
+        local checked, drainable = isInstance(item, "DrainableComboItem")
+        if not checked or not drainable then
+            exclusion(item, fullType, "DrainableComboItem")
+            return false
+        end
+        local okFluid, fluidContainer = safeCall(item, "getFluidContainer")
+        if not okFluid or fluidContainer then
+            exclusion(item, fullType, "unexpected fluid component")
+            return false
+        end
+        local state = Inventory.readDrainableActualWeight(item, 10, 5)
+        if not state then
+            exclusion(item, fullType, "unrecognized propane native weight")
+            return false
+        end
+        if not WeightReducer._tracked[item] then
+            local tolerated = math.abs(state.actual - state.vanilla) <= 0.00001
+                or (not state.custom and math.abs(state.actual - state.vanilla * 0.01) <= 0.00001)
+            if not tolerated then
+                exclusion(item, fullType, "preexisting customWeight")
+                return false
+            end
+        end
+        return true
+    end
     local classes = {
         {"HandWeapon", "HandWeapon"},
         {"Food", "Food"},
@@ -123,7 +150,11 @@ local function eligibility(item)
             exclusion(item, fullType, "fluid amount check unavailable")
             return false
         end
-        if amount > 0 then
+        if amount ~= amount or amount < 0 then
+            exclusion(item, fullType, "invalid fluid amount")
+            return false
+        end
+        if amount > 0 and fullType ~= "Base.PetrolCan" and fullType ~= "Base.JerryCan" then
             exclusion(item, fullType, "contains fluid")
             return false
         end
@@ -133,6 +164,77 @@ end
 
 function WeightReducer.applyItem(item)
     if not item or not eligibility(item) then return false end
+    local okType, fullType = safeCall(item, "getFullType")
+    fullType = okType and fullType or itemFullType(item)
+    if fullType == "Base.PropaneTank" then
+        local state = Inventory.readDrainableActualWeight(item, 10, 5)
+        if not state then return false end
+        local snapshot = WeightReducer._tracked[item]
+        if snapshot and snapshot.kind == "propane" then
+            local reduced = state.vanilla * WeightReducer.MULTIPLIER
+            local isReduced = not state.custom and math.abs(state.actual - snapshot.lastReduced) <= 0.00001
+            local isNative = math.abs(state.actual - state.vanilla) <= 0.00001
+            if not isReduced and not isNative then
+                report("ERROR", "Propane weight state changed outside owned reduction; relinquishing " .. fullType)
+                WeightReducer._tracked[item] = nil
+                return false
+            end
+            if isReduced then
+                snapshot.verified = true
+                if math.abs(state.actual - reduced) <= 0.00001 then
+                    snapshot.lastReduced = reduced
+                    return true
+                end
+                snapshot.lastReduced = reduced
+                if Inventory.writeDrainableActualWeight(item, reduced, false) then
+                    WeightReducer._changedCount = WeightReducer._changedCount + 1
+                    markDirty(snapshot.container)
+                    if snapshot.outerContainer ~= snapshot.container then markDirty(snapshot.outerContainer) end
+                    return true
+                end
+                if Inventory.writeDrainableActualWeight(item, state.vanilla, snapshot.nativeCustom) then
+                    snapshot.verified = true
+                end
+                return false
+            end
+            snapshot.nativeCustom = state.custom
+            snapshot.lastReduced = reduced
+            if Inventory.writeDrainableActualWeight(item, reduced, false) then
+                snapshot.verified = true
+                WeightReducer._changedCount = WeightReducer._changedCount + 1
+                markDirty(snapshot.container)
+                if snapshot.outerContainer ~= snapshot.container then markDirty(snapshot.outerContainer) end
+                return true
+            end
+            if Inventory.writeDrainableActualWeight(item, state.vanilla, snapshot.nativeCustom) then
+                snapshot.verified = true
+            end
+            return false
+        end
+        if not (math.abs(state.actual - state.vanilla) <= 0.00001
+                or (not state.custom and math.abs(state.actual - state.vanilla * WeightReducer.MULTIPLIER) <= 0.00001)) then
+            return false
+        end
+        local snapshot = { kind="propane", actual=state.actual, nativeCustom=state.custom,
+            lastReduced=state.vanilla * WeightReducer.MULTIPLIER, container=nil, outerContainer=nil, verified=false }
+        local okContainer, container = safeCall(item, "getContainer")
+        if okContainer then snapshot.container = container end
+        local okOuter, outer = safeCall(item, "getOutermostContainer")
+        if okOuter then snapshot.outerContainer = outer end
+        WeightReducer._tracked[item] = snapshot
+        local reduced = state.vanilla * WeightReducer.MULTIPLIER
+        if Inventory.writeDrainableActualWeight(item, reduced, false) then
+            snapshot.verified = true
+            WeightReducer._changedCount = WeightReducer._changedCount + 1
+            markDirty(snapshot.container)
+            if snapshot.outerContainer ~= snapshot.container then markDirty(snapshot.outerContainer) end
+            return true
+        end
+        if not Inventory.writeDrainableActualWeight(item, state.vanilla, state.custom) then
+            report("ERROR", "Propane apply and rollback failed for " .. fullType)
+        end
+        return false
+    end
     if WeightReducer._tracked[item] then return WeightReducer._tracked[item].verified == true end
     local fullType = itemFullType(item)
     if WeightReducer.FUEL_DEPENDENT_TYPES and WeightReducer.FUEL_DEPENDENT_TYPES[fullType]
@@ -167,6 +269,32 @@ end
 function WeightReducer.restoreItem(item)
     local snapshot = WeightReducer._tracked[item]
     if not snapshot then return true end
+    local okType, fullType = safeCall(item, "getFullType")
+    if okType and fullType == "Base.PropaneTank" and snapshot.kind == "propane" then
+        local state = Inventory.readDrainableActualWeight(item, 10, 5)
+        if not state then
+            report("ERROR", "Could not read propane native state for " .. fullType .. "; snapshot retained")
+            return false
+        end
+        if not Inventory.writeDrainableActualWeight(item, state.vanilla, snapshot.nativeCustom) then
+            local partial = math.abs(state.actual - state.vanilla) <= 0.00001
+                and not snapshot.nativeCustom
+            if partial then
+                report("ERROR", "Propane restore custom flag still needs retry for " .. fullType)
+            else
+                report("ERROR", "Could not restore propane " .. fullType .. "; snapshot retained")
+            end
+            return false
+        end
+        markDirty(snapshot.container)
+        local okContainer, container = safeCall(item, "getContainer")
+        if okContainer and container ~= snapshot.container then markDirty(container) end
+        markDirty(snapshot.outerContainer)
+        local okOuter, outer = safeCall(item, "getOutermostContainer")
+        if okOuter and outer ~= snapshot.outerContainer then markDirty(outer) end
+        WeightReducer._tracked[item] = nil
+        return true
+    end
     local okContainer, container = safeCall(item, "getContainer")
     local okOuter, outer = safeCall(item, "getOutermostContainer")
     if not writeWeights(item, snapshot.actual, snapshot.weight) then

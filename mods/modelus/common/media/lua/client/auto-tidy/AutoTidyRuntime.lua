@@ -7,6 +7,7 @@ local Actions = require "auto-tidy/AutoTidyActions"
 local Policy = require "auto-tidy/AutoTidyPolicy"
 local Lists = require "modelus-core/Lists"
 local Inventory = require "modelus-core/Inventory"
+local RestWork = require "modelus-core/RestWork"
 local Transfers = require "modelus-core/InventoryTransfers"
 local traceOk, Trace = pcall(require, "auto-tidy/AutoTidyDiagnostics")
 local traceMethods = { "emit", "id", "item", "action", "begin", "associate", "finish" }
@@ -94,6 +95,10 @@ local function makeTransaction(player, kind, subject, openingRecipe)
         cancelled = false, superseded = false,
         enabledCheck = function() return ModelusAutoTidy and ModelusAutoTidy.isEnabled(player) end,
     }
+    transaction.canRestoreWhileSeated = function()
+        if not RestWork.isSeated(player) then transaction.restorationSuppressed = true end
+        return not transaction.restorationSuppressed
+    end
     Trace.begin(transaction)
     Trace.associate(transaction, player)
     Trace.associate(transaction, subject)
@@ -481,6 +486,7 @@ function Runtime.withOperation(player, kind, subject, openingRecipe, callback, .
     if not ModelusAutoTidy or not ModelusAutoTidy.isEnabled(player) then reason = "disabled"
     elseif player:isDead() then reason = "dead"
     elseif player:isAsleep() then reason = "asleep"
+    elseif not RestWork.isSeated(player) then reason = "not-seated"
     elseif Runtime.transactions[player] then reason = "existing-transaction"
     end
     local queueLength, engineEmpty
@@ -527,6 +533,7 @@ end
 function Runtime.update(player)
     local transaction = Runtime.transactions[player]
     if not transaction then return end
+    transaction.canRestoreWhileSeated()
     if not ModelusAutoTidy.isEnabled(player) or player:isDead() then
         Runtime.abort(player, "disabled-or-dead")
         Trace.finish(transaction, transaction.abortReason)
@@ -593,7 +600,7 @@ function Runtime.update(player)
             Runtime.transactions[player] = nil
             return
         end
-        local actions = Actions.buildRestoration(player, transaction)
+        local actions = transaction.canRestoreWhileSeated() and Actions.buildRestoration(player, transaction) or {}
         Trace.emit("restore.build", { transaction=transaction, count=#actions })
         if #actions == 0 then
             transaction.state = "finished"

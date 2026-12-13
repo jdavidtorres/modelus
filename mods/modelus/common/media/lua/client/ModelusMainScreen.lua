@@ -15,7 +15,7 @@ MainScreen.render = function(self)
     local font = UIFont.Medium
 
     -- The text we want to draw
-    local versionText = "0.19.1"
+    local versionText = "0.19.3"
 
     -- Get dimensions
     local textHeight = textManager:getFontFromEnum(font):getLineHeight()

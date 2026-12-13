@@ -7,6 +7,11 @@ WeightReducerCatalog_Generated = {}
 WeightReducerCatalog_Generated.MULTIPLIER = 0.01
 
 WeightReducerCatalog_Generated.ITEMS_BY_FAMILY = {
+    FUEL_CONTAINERS = {
+        "Base.PropaneTank",
+        "Base.PetrolCan",
+        "Base.JerryCan",
+    },
     WOOD = {
         "Base.Log",
         "Base.LogStacks2",

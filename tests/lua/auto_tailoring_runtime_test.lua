@@ -221,6 +221,13 @@ local player = {}
 function player:getPlayerNum() return 0 end
 function player:isDead() return false end
 function player:isAsleep() return false end
+function player:isGhostMode() return false end
+function player:isPlayerMoving() return false end
+function player:pressedMovement() return false end
+function player:getVariableBoolean(name) return name == "SitOnFurnitureStarted" end
+function player:getCurrentActionContextStateName() return "sitonfurniture" end
+function player:isSitOnGround() return false end
+function player:isSittingOnFurniture() return true end
 function player:isMoving() return false end
 function player:isAttacking() return false end
 function player:isStrafing() return false end
@@ -232,6 +239,10 @@ function player:getPrimaryHandItem() return self.primary end
 function player:getSecondaryHandItem() return self.secondary end
 function player:getWornItems() return list(self.worn or {}) end
 function player:getPerkLevel() return self.tailoring or 0 end
+function player:getCharacterActions()
+    return { isEmpty=function() return #queue.queue == 0 end,
+        size=function() return #queue.queue end, get=function(_, index) return queue.queue[index + 1] end }
+end
 
 local function getTimedQueue() return queue end
 local function addAction(action)
@@ -261,10 +272,14 @@ end
 local addAfterCalls = 0
 local environment
 environment = {
+    isClient = function() return false end,
+    isServer = function() return false end,
+    getSpecificPlayer = function() return player end,
     Events = events,
     ISRemovePatch = ISRemovePatch,
     ISRepairClothing = ISRepairClothing,
     ISTimedActionQueue = {
+        queues = { [player] = queue },
         add = addAction,
         addAfter = function(previous, action)
             addAfterCalls = addAfterCalls + 1
@@ -331,7 +346,7 @@ environment = {
             return environment.ModelusAutoTidyDiagnostics
         end
         if name == "auto-tailoring/TailoringPolicy" then
-            local policyEnvironment = { math = math, type = type }
+            local policyEnvironment = { math = math, type = type, ModelusTailoringPolicy = {} }
             setmetatable(policyEnvironment, { __index = _G })
             local policyChunk = assert(loadfile("mods/modelus/common/media/lua/shared/auto-tailoring/TailoringPolicy.lua"))
             setfenv(policyChunk, policyEnvironment)
@@ -448,13 +463,28 @@ bagInventory:addItem(leather)
 bagInventory:addItem(sewingThread)
 bagInventory:addItem(needle)
 local targets = auto.collectTargets(player)
+local restWork = environment.require("modelus-core/RestWork")
+expect(restWork.canStart(player), "tailoring fixture models a seated, idle local player")
 expect(#targets == 2 and targets[1].clothing == worn and targets[2].clothing == outerLayer,
     "all worn layers are targeted while root, nested, and hand-held reserves are excluded")
 local resources = auto.collectResources(player)
 local candidates = auto.buildCandidates(player, targets, resources)
 expect(#candidates == 2 and candidates[1].fabric == leather, "clean carried material becomes candidates for worn layers")
+expect(environment.ModelusTailoringPolicy.chooseNext(candidates) ~= nil,
+    "tailoring policy selects a candidate from the eligible fixture")
+for _, item in ipairs({ leather, sewingThread, needle }) do
+    bagInventory:Remove(item)
+    inventory:addItem(item)
+end
+local selectedDuringPoll
+local chooseNext = environment.ModelusTailoringPolicy.chooseNext
+environment.ModelusTailoringPolicy.chooseNext = function(values)
+    selectedDuringPoll = chooseNext(values)
+    return selectedDuringPoll
+end
 auto.ticks = auto.POLL_INTERVAL - 1
 auto.onPlayerUpdate(player)
+expect(selectedDuringPoll ~= nil, "automatic polling invokes the loaded tailoring policy")
 expect(auto.pending ~= nil, "eligible worn hole queues a job")
 retainedRepairAction = auto.pending.repairAction
 runQueue()
@@ -466,8 +496,8 @@ expect(nestedReserve.hole and primaryHeld.hole and secondaryHeld.hole
 expect(sewingThread.uses == 1 and leather.container == nil, "one patch consumes one strip and one thread use")
 expect(auto.pending == nil and not auto.suspended, "completed repair clears pending state")
 player.worn = { reserve }
-bagInventory:addItem(fabric("Base.LeatherStrips", "Leather", 20, 10))
-bagInventory:addItem(thread(1))
+inventory:addItem(fabric("Base.LeatherStrips", "Leather", 20, 10))
+inventory:addItem(thread(1))
 auto.ticks = auto.POLL_INTERVAL - 1
 auto.onPlayerUpdate(player)
 runQueue()
@@ -502,10 +532,10 @@ expect(staleTarget.hole and staleTarget.patch == nil and staleFabric.container =
 local function queueOneAutomaticJob(clothing, materialType)
     player.worn = { clothing }
     inventory:addItem(clothing)
-    bagInventory:addItem(fabric("Base.RippedSheets", materialType or "Cotton", 5, 0))
-    bagInventory:addItem(fabric("Base.RippedSheets", materialType or "Cotton", 5, 0))
-    bagInventory:addItem(thread(3))
-    bagInventory:addItem(makeItem("Base.Needle_Bone", "Needle_Bone", { tags = { needle = true } }))
+    inventory:addItem(fabric("Base.RippedSheets", materialType or "Cotton", 5, 0))
+    inventory:addItem(fabric("Base.RippedSheets", materialType or "Cotton", 5, 0))
+    inventory:addItem(thread(3))
+    inventory:addItem(makeItem("Base.Needle_Bone", "Needle_Bone", { tags = { needle = true } }))
     auto.ticks = auto.POLL_INTERVAL - 1
     auto.onPlayerUpdate(player)
     local pending = auto.pending
@@ -612,7 +642,7 @@ local primaryThread = thread(2)
 local secondThread = thread(2)
 local fallbackNeedle = makeItem("Base.Needle_Bone", "Needle_Bone", { tags = { needle = true } })
 for _, item in ipairs({ primaryFabric, secondFabric, primaryThread, secondThread, fallbackNeedle }) do
-    bagInventory:addItem(item)
+    inventory:addItem(item)
 end
 auto.ticks = auto.POLL_INTERVAL - 1
 auto.onPlayerUpdate(player)
@@ -640,11 +670,11 @@ local weakPatch, weakPart = makeClothing({ hole = false, patch = {
 }, tailoring = 0 })
 player.worn = { weakPatch }
 inventory:addItem(weakPatch)
-bagInventory:addItem(fabric("Base.LeatherStrips", "Leather", 20, 10))
+inventory:addItem(fabric("Base.LeatherStrips", "Leather", 20, 10))
 local weakThread = thread(2)
 local weakNeedle = makeItem("Base.Needle", "Needle")
-bagInventory:addItem(weakThread)
-bagInventory:addItem(weakNeedle)
+inventory:addItem(weakThread)
+inventory:addItem(weakNeedle)
 auto.ticks = auto.POLL_INTERVAL - 1
 auto.onPlayerUpdate(player)
 while queue.queue[1] and not queue.queue[1].modelusJob do
@@ -694,14 +724,15 @@ local cottonOne = fabric("Base.RippedSheets", "Cotton", 5, 2)
 local cottonTwo = fabric("Base.RippedSheets", "Cotton", 5, 2)
 local upgradeThread = thread(2)
 local upgradeNeedle = makeItem("Base.Needle", "Needle")
-bagInventory:addItem(cottonOne)
-bagInventory:addItem(cottonTwo)
-bagInventory:addItem(upgradeThread)
-bagInventory:addItem(upgradeNeedle)
+inventory:addItem(cottonOne)
+inventory:addItem(cottonTwo)
+inventory:addItem(upgradeThread)
+inventory:addItem(upgradeNeedle)
 targets = auto.collectTargets(player)
 resources = auto.collectResources(player)
 candidates = auto.buildCandidates(player, targets, resources)
-expect(#candidates == 1 and candidates[1].secondFabric == cottonTwo,
+expect(#candidates == 1 and candidates[1].secondFabric ~= nil
+        and candidates[1].secondFabric ~= candidates[1].fabric,
     "matching-material patch upgrade reserves two distinct strips")
 auto.ticks = auto.POLL_INTERVAL - 1
 auto.onPlayerUpdate(player)
@@ -740,9 +771,9 @@ local standaloneWorn = makeClothing({ hole = true })
 player.worn = { standaloneWorn }
 inventory:addItem(standaloneUnworn)
 inventory:addItem(standaloneWorn)
-bagInventory:addItem(standaloneFabric)
-bagInventory:addItem(standaloneThread)
-bagInventory:addItem(standaloneNeedle)
+inventory:addItem(standaloneFabric)
+inventory:addItem(standaloneThread)
+inventory:addItem(standaloneNeedle)
 standaloneAuto.pending, standaloneAuto.suspended = nil, false
 standaloneAuto.ticks = standaloneAuto.POLL_INTERVAL - 1
 standaloneAuto.onPlayerUpdate(player)
@@ -760,9 +791,9 @@ local nearBroken, brokenPart = makeClothing({ patch = {
 }, condition = 10, conditionLossPerHole = 10 })
 player.worn = { nearBroken }
 inventory:addItem(nearBroken)
-bagInventory:addItem(fabric("Base.LeatherStrips", "Leather", 20, 10))
-bagInventory:addItem(thread(2))
-bagInventory:addItem(makeItem("Base.Needle", "Needle"))
+inventory:addItem(fabric("Base.LeatherStrips", "Leather", 20, 10))
+inventory:addItem(thread(2))
+inventory:addItem(makeItem("Base.Needle", "Needle"))
 targets = auto.collectTargets(player)
 resources = auto.collectResources(player)
 expect(#auto.buildCandidates(player, targets, resources) == 0,
@@ -775,9 +806,9 @@ reset()
 local guardedClothing = makeClothing({ hole = true })
 player.worn = { guardedClothing }
 inventory:addItem(guardedClothing)
-bagInventory:addItem(fabric("Base.LeatherStrips", "Leather", 20, 10))
-bagInventory:addItem(thread(2))
-bagInventory:addItem(makeItem("Base.Needle", "Needle"))
+inventory:addItem(fabric("Base.LeatherStrips", "Leather", 20, 10))
+inventory:addItem(thread(2))
+inventory:addItem(makeItem("Base.Needle", "Needle"))
 environment.tidyRuntime.installed = true
 environment.tidyRuntime.transactions[player] = { state = "restoring" }
 auto.ticks = auto.POLL_INTERVAL - 1
@@ -812,9 +843,9 @@ local holedPadding, paddingPart = makeClothing({ hole = true, patch = {
 player.worn = { holedPadding }
 inventory:addItem(holedPadding)
 local patchFabric = fabric("Base.LeatherStrips", "Leather", 20, 10)
-bagInventory:addItem(patchFabric)
-bagInventory:addItem(thread(1))
-bagInventory:addItem(makeItem("Base.Needle", "Needle"))
+inventory:addItem(patchFabric)
+inventory:addItem(thread(1))
+inventory:addItem(makeItem("Base.Needle", "Needle"))
 targets = auto.collectTargets(player)
 resources = auto.collectResources(player)
 candidates = auto.buildCandidates(player, targets, resources)
@@ -830,12 +861,13 @@ reset()
 local cancelClothing = makeClothing({ hole = true })
 player.worn = { cancelClothing }
 inventory:addItem(cancelClothing)
-bagInventory:addItem(fabric("Base.LeatherStrips", "Leather", 20, 10))
-bagInventory:addItem(thread(1))
-bagInventory:addItem(makeItem("Base.Needle", "Needle"))
+inventory:addItem(fabric("Base.LeatherStrips", "Leather", 20, 10))
+inventory:addItem(thread(1))
+inventory:addItem(makeItem("Base.Needle", "Needle"))
 auto.ticks = auto.POLL_INTERVAL - 1
 auto.onPlayerUpdate(player)
-expect(auto.pending ~= nil and #queue.queue > 0, "transfer and repair actions are queued together")
+expect(auto.pending ~= nil and #queue.queue == 1 and queue.queue[1] == auto.pending.repairAction,
+    "repair action queues for cancellation")
 for index = #queue.queue, 1, -1 do
     local action = queue.queue[index]
     if action.forceCancel then action:forceCancel() end
@@ -936,10 +968,10 @@ for _, entry in ipairs({
     { "Base.LeatherStrips", "Leather" }, { "Base.LeatherStrips", "Leather" },
     { "Base.LeatherStrips", "Leather" },
 }) do
-    bagInventory:addItem(fabric(entry[1], entry[2], 5, 1))
+    inventory:addItem(fabric(entry[1], entry[2], 5, 1))
 end
-bagInventory:addItem(thread(10))
-bagInventory:addItem(makeItem("Base.Needle", "Needle"))
+inventory:addItem(thread(10))
+inventory:addItem(makeItem("Base.Needle", "Needle"))
 auto.ticks = auto.POLL_INTERVAL - 1
 auto.onPlayerUpdate(player)
 local pollLine, selectedLine, queuedLine

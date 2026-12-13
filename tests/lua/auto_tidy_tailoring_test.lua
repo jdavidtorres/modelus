@@ -19,6 +19,8 @@ local files = {
 }
 local environment, modules = {}, {}
 setmetatable(environment, { __index = _G })
+environment.isClient = function() return false end
+environment.isServer = function() return false end
 local traceLines = {}
 environment.print = function(line) traceLines[#traceLines + 1] = line end
 local diagnosticsChunk = assert(loadfile("mods/modelus/common/media/lua/shared/modelus-core/Diagnostics.lua"))
@@ -113,7 +115,15 @@ local function reset()
         getPlayerNum = function() return 0 end,
         isDead = function() return false end,
         isAsleep = function() return false end,
+        isGhostMode = function() return false end,
+        isPlayerMoving = function() return false end,
         isMoving = function() return false end,
+        isDraggingCorpse = function() return false end,
+        pressedMovement = function() return false end,
+        getVariableBoolean = function(_, name) return name == "SitOnFurnitureStarted" end,
+        getCurrentActionContextStateName = function() return "sitonfurniture" end,
+        isSitOnGround = function() return false end,
+        isSittingOnFurniture = function() return true end,
         isAttacking = function() return false end,
         isStrafing = function() return false end,
         getVehicle = function() return nil end,
@@ -128,6 +138,7 @@ local function reset()
         isTimedActionInstant = function() return false end,
         hasTraitTag = function() return false end,
     }
+    environment.getSpecificPlayer = function() return player end
     queue = { queue = {}, executing = {}, character = player }
     local queueApi = {
         queues = { [player] = queue },
@@ -1076,6 +1087,8 @@ expect(runtime.transactions[player] == nil and repairNeedle:getContainer() == ne
     "alternate ordering retires cleanly after exact needle restoration")
 
 consolidation.ticks = 0
+expect(environment.require("modelus-core/RestWork").canStart(player),
+    "Auto Consolidate fixture is seated and idle before its polling tick")
 consolidation.onPlayerUpdate(player)
 local consolidationTransaction = runtime.transactions[player]
 expect(consolidationTransaction and consolidationTransaction.kind == "consolidation"

@@ -222,6 +222,12 @@ local function fixture()
         getPlayerNum=function() return 0 end, isDead=function() return false end,
         isAsleep=function() return false end, getCharacterActions=function() return nil end,
         getInventory=function() return {} end,
+        isGhostMode=function() return false end, isPlayerMoving=function() return false end,
+        isDraggingCorpse=function() return false end, pressedMovement=function() return false end,
+        getVariableBoolean=function(_, name) return name == "SitOnFurnitureStarted" end,
+        getCurrentActionContextStateName=function() return "sitonfurniture" end,
+        isSitOnGround=function() return false end, isSittingOnFurniture=function() return true end,
+        getVehicle=function() return nil end,
     }
     local queue = { character=player, queue={} }
     local calls = { clearQueue=0, resetQueue=0, add=0, addAfter=0 }
@@ -242,6 +248,8 @@ local function fixture()
         ISInventoryPaneContextMenu={ getContainers=function() return {} end },
         ISBaseTimedAction={ perform=function() end },
         ModelusAutoTidy={ isEnabled=function() return true end },
+        isClient=function() return false end, isServer=function() return false end,
+        getSpecificPlayer=function() return player end,
         require=function(name)
             if name == "TimedActions/ISTimedActionQueue" then return end
             if name == "auto-tidy/AutoTidyDiagnostics" then return t end

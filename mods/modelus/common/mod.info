@@ -1,8 +1,8 @@
 name=Modelus
 id=modelus
-description=Quality of life tweaks. Partially reduces eligible catalog-listed carried items to 1% of vanilla weight; excluded categories and weapons are not supported. Reduced instances restore their original weight when they leave the player's inventory.
+description=Quality of life tweaks. Reduces eligible catalog-listed carried items to 1% of vanilla weight, including propane tanks and gasoline-can tare while preserving gasoline mass. Reduced instances restore their weight when they leave the player's inventory.
 poster=poster.png
 icon=icon.png
 author=modelus
-modversion=0.19.1
+modversion=0.19.3
 versionMin=42.0.0

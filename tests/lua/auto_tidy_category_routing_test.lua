@@ -30,6 +30,11 @@ function player:isGhostMode() return false end
 function player:isPlayerMoving() return false end
 function player:isDraggingCorpse() return false end
 function player:getVehicle() return nil end
+function player:pressedMovement() return false end
+function player:getVariableBoolean(name) return name == "SitOnFurnitureStarted" end
+function player:getCurrentActionContextStateName() return "sitonfurniture" end
+function player:isSitOnGround() return false end
+function player:isSittingOnFurniture() return true end
 function player:isEquipped(...)
     observe("isEquipped", 1, ...)
     local value = ...
@@ -246,8 +251,26 @@ local context = {}
 function context:addOption(label) return {label=label} end
 function context:addSubMenu(_, submenu) self.submenu = submenu end
 expect(routing.addContextMenu(player, context, {bag}), "single equipped bag opens menu")
-expect(#context.submenu.options == 84, "all script keys, live key and saved key appear")
-expect(context.submenu.options[84] ~= nil, "last category reaches the native submenu")
+expect(#context.submenu.options == 85, "All plus all script keys, live key and saved key appear")
+expect(context.submenu.options[85] ~= nil, "last category reaches the native submenu")
+expect(context.submenu.options[1].label == "ContextMenu_ModelusAutoTidyCategoriesAll",
+    "All is the first and translated category row")
+context.submenu.options[1].callback()
+expect(bag.data.modelusAutoTidyAllCategories == true, "All uses a separate bag-only modData field")
+expect(routing.categorySelected(bag, "FutureCategory"), "All matches categories not present when enabled")
+local allContext = {}
+function allContext:addOption(label) return {label=label} end
+function allContext:addSubMenu(_, submenu) self.submenu = submenu end
+expect(routing.addContextMenu(player, allContext, {bag}), "All bag reopens its category menu")
+expect(allContext.submenu.options[1].checked, "All remains checked across reopening")
+for index = 2, #allContext.submenu.options do
+    expect(allContext.submenu.options[index].checked and allContext.submenu.options[index].isDisabled,
+        "All mode checks and disables individual categories")
+end
+expect(routing.toggleAll(player, bag), "All can be disabled through its bag rule")
+expect(bag.data.modelusAutoTidyAllCategories == nil, "turning All off removes only the All field")
+expect(routing.categorySelected(bag, "FutureCategory") == false,
+    "turning All off restores the preserved manual selection")
 local saved, selected = false, false
 for _, option in ipairs(context.submenu.options) do
     if option.label == "IGUI_ItemCat_SavedOnly" then saved = true; selected = option.checked end
@@ -790,5 +813,236 @@ do
         trace.enabled = true
     end
 end
+categories.clearCache()
+
+local function clearAllCase()
+    queue.queue, queue.current, engine = {}, nil, {}
+    player.isPlayerMoving = function() return false end
+    player.isAsleep = function() return false end
+    player.isSittingOnFurniture = function() return true end
+    player.getCurrentActionContextStateName = function() return "sitonfurniture" end
+    routing.reset(player)
+    root.items = {}
+end
+local function makeAllBag(id, rules)
+    local value = item("Container", true)
+    value.equipped, value.id, value.inner = true, id, container()
+    value.data.modelusAutoTidyCategories = rules
+    function value.inner:getContainingItem() return value end
+    root.items[#root.items + 1] = value
+    return value
+end
+local function makeAllMenu(value, selection)
+    local result = {}
+    function result:addOption(label) return {label=label} end
+    function result:addSubMenu(_, submenu) self.submenu = submenu end
+    expect(routing.addContextMenu(player, result, selection or {value}), "eligible bag menu builds")
+    return result
+end
+local function runAllTicks(enabledCheck, contextCheck, ticks)
+    for _ = 1, ticks or 30 do routing.update(player, enabledCheck or enabled, contextCheck or clear) end
+end
+
+do
+    clearAllCase()
+    local allBag = makeAllBag(1, {Food=true})
+    allBag.data.unrelated = "preserve"
+    local realAllCategory = item("All", false)
+    root.items[#root.items + 1] = realAllCategory
+    local secondBag = makeAllBag(2, {Tools=true})
+    local menu = makeAllMenu(allBag)
+    local allRow, collisionRow
+    for _, option in ipairs(menu.submenu.options) do
+        if option.label == "ContextMenu_ModelusAutoTidyCategoriesAll" then allRow = option end
+        if option.label == "IGUI_ItemCat_All" then collisionRow = option end
+    end
+    expect(menu.submenu.options[1] == allRow and collisionRow and collisionRow ~= allRow,
+        "special All token cannot collide with a real All category row")
+    allRow.callback()
+    expect(allBag.data.modelusAutoTidyAllCategories == true
+        and allBag.data.modelusAutoTidyCategories.Food == true
+        and allBag.data.unrelated == "preserve"
+        and secondBag.data.modelusAutoTidyAllCategories == nil
+        and routing.categorySelected(secondBag, "Tools"),
+        "All is per bag and preserves manual and unrelated item data")
+    expect(not routing.toggleCategory(player, allBag, "All")
+        and not routing.toggleCategory(player, allBag, "Food"),
+        "stale individual category callbacks cannot mutate rules while All is active")
+    local activeMenu = makeAllMenu(allBag)
+    for _, option in ipairs(activeMenu.submenu.options) do
+        if option ~= activeMenu.submenu.options[1] then
+            expect(option.checked and option.isDisabled, "all visible categories are checked and disabled")
+        end
+    end
+    expect(routing.toggleAll(player, allBag), "All off toggle accepted")
+    expect(allBag.data.modelusAutoTidyAllCategories == nil
+        and allBag.data.modelusAutoTidyCategories.Food == true
+        and not routing.categorySelected(allBag, "Tools"),
+        "turning All off restores only the explicit manual map")
+    expect(routing.toggleAll(player, allBag) and routing.categorySelected(allBag, "NewCategory"),
+        "All can be enabled again for future categories")
+    local rehydrated = makeAllBag(3, {Food=true})
+    rehydrated.data.modelusAutoTidyAllCategories = true
+    routing.reset(player)
+    expect(routing.categorySelected(rehydrated, "RehydratedFuture"),
+        "rehydrated item modData survives runtime reset")
+    local reopened = makeAllMenu(rehydrated)
+    expect(reopened.submenu.options[1].checked, "All remains checked after rehydration and menu reopen")
+    reopened.submenu.options[1].callback()
+    expect(rehydrated.data.modelusAutoTidyAllCategories == nil
+        and rehydrated.data.modelusAutoTidyCategories.Food == true,
+        "rehydrated All can be disabled without losing old selections")
+
+    local ring = item("Container", true)
+    ring.ring, ring.inner, ring.owner = true, container(), root
+    function ring.inner:getContainingItem() return ring end
+    root.items[#root.items + 1] = ring
+    local ringMenu = {}
+    function ringMenu:addOption(label) return {label=label} end
+    function ringMenu:addSubMenu(_, submenu) self.submenu = submenu end
+    expect(routing.addContextMenu(player, ringMenu, {ring})
+        and ringMenu.submenu.options[1].label ~= "ContextMenu_ModelusAutoTidyCategoriesAll"
+        and not routing.toggleAll(player, ring),
+        "key ring keeps Security policy and rejects All")
+    local plain = item("Food", false)
+    expect(not routing.addContextMenu(player, {}, {plain}) and not routing.toggleAll(player, plain),
+        "plain inventory item cannot expose or enable All")
+    local unequipped = makeAllBag(4, nil)
+    unequipped.equipped = false
+    expect(not routing.addContextMenu(player, {}, {unequipped})
+        and not routing.toggleAll(player, unequipped),
+        "unequipped bag cannot expose or enable All")
+    expect(not routing.addContextMenu(player, {}, {allBag, realAllCategory}),
+        "multi-selection cannot expose the All submenu")
+    allBag.equipped = false
+    expect(not routing.toggleAll(player, allBag), "stale All callback rejects a bag no longer equipped")
+end
+
+do
+    clearAllCase()
+    local allBag = makeAllBag(1, {})
+    expect(routing.toggleAll(player, allBag), "All-only bag enables without a category map")
+    local first = item("Tools", false)
+    root.items[#root.items + 1] = first
+    local later = item("FirstSeenLater", false)
+    root.items[#root.items + 1] = later
+    runAllTicks()
+    local action = queue.queue[1]
+    expect(action and transfers.batchItems(action)[1] == first,
+        "All-only routing admits the first distinct root category")
+    action:perform()
+    queue.queue, queue.current = {}, nil
+    routing.reset(player)
+    runAllTicks()
+    action = queue.queue[1]
+    expect(action and action.item == later,
+        "All-only routing admits a second type whose category first appeared after opt-in")
+    action:perform()
+    expect(first.owner == allBag.inner and later.owner == allBag.inner,
+        "All-only routing transfers both valid categories")
+
+    local function staysRoot(specimen, label, rejectDestination)
+        clearAllCase()
+        local destinationBag = makeAllBag(1, {})
+        routing.toggleAll(player, destinationBag)
+        specimen.owner = root
+        root.items[#root.items + 1] = specimen
+        if rejectDestination == "veto" then destinationBag.inner.isItemAllowed = function() return false end end
+        if rejectDestination == "full" then destinationBag.inner.hasRoomFor = function() return false end end
+        runAllTicks()
+        local pending = queue.queue[1]
+        if pending then pending:perform() end
+        expect(specimen.owner == root, label .. " remains untouched by All routing")
+    end
+    local unreadable = item("Unreadable", false)
+    unreadable.getDisplayCategory = function() error("unreadable category") end
+    unreadable.getCategory = function() error("unreadable category") end
+    staysRoot(unreadable, "unreadable category")
+    local missingCategory = item(nil, false)
+    missingCategory.getDisplayCategory = function() return nil end
+    missingCategory.getCategory = function() return nil end
+    staysRoot(missingCategory, "missing category")
+    local favoriteItem = item("Favorite", false); favoriteItem.favorite = true
+    staysRoot(favoriteItem, "favorite item")
+    local attached = item("Attached", false); attached.slot = 0
+    staysRoot(attached, "attached protected item")
+    clearAllCase()
+    local nestedDestination = makeAllBag(1, {})
+    routing.toggleAll(player, nestedDestination)
+    local nestedBag = item("Container", true)
+    nestedBag.owner, nestedBag.inner = root, container()
+    function nestedBag.inner:getContainingItem() return nestedBag end
+    local nestedItem = item("Nested", false)
+    nestedItem.owner, nestedBag.inner.items = nestedBag.inner, {nestedItem}
+    root.items[#root.items + 1] = nestedBag
+    runAllTicks()
+    expect(nestedItem.owner == nestedBag.inner, "nested-source item remains untouched by All routing")
+    local capacityItem = item("NoRoom", false)
+    staysRoot(capacityItem, "native-rejected destination item", "veto")
+    local fullItem = item("FullDestination", false)
+    staysRoot(fullItem, "full destination item", "full")
+
+    clearAllCase()
+    local allChoice = makeAllBag(1, {})
+    local explicitChoice = makeAllBag(2, {Priority=true})
+    routing.toggleAll(player, allChoice)
+    allChoice.inner.free, explicitChoice.inner.free = 20, 20
+    local prioritized = item("Priority", false)
+    root.items[#root.items + 1] = prioritized
+    runAllTicks()
+    expect(queue.queue[1] and queue.queue[1].destContainer == allChoice.inner
+        and queue.queue[1].item == prioritized,
+        "All candidate has tier 1 and follows existing deterministic tie-break")
+end
+
+do
+    clearAllCase()
+    local allBag = makeAllBag(1, {})
+    routing.toggleAll(player, allBag)
+    local candidate = item("PendingAll", false)
+    root.items[#root.items + 1] = candidate
+    runAllTicks()
+    local pending = queue.queue[1]
+    expect(pending ~= nil, "All transfer enters pending state")
+    routing.toggleAll(player, allBag)
+    pending:perform()
+    expect(candidate.owner == root, "unchecking All invalidates an unconfigured pending item")
+
+    clearAllCase()
+    allBag = makeAllBag(1, {})
+    routing.toggleAll(player, allBag)
+    candidate = item("PendingStanding", false)
+    root.items[#root.items + 1] = candidate
+    runAllTicks()
+    pending = queue.queue[1]
+    player.isPlayerMoving = function() return true end
+    pending:perform()
+    player.isPlayerMoving = function() return false end
+    expect(candidate.owner == root, "standing invalidates pending All transfer")
+
+    local function gated(label, enabledCheck, contextCheck, playerSetup)
+        clearAllCase()
+        local destination = makeAllBag(1, {})
+        routing.toggleAll(player, destination)
+        root.items[#root.items + 1] = item("GateItem", false)
+        if playerSetup then playerSetup() end
+        local beforeCalls = queueApi.calls
+        runAllTicks(enabledCheck, contextCheck)
+        local blocked = queueApi.calls == beforeCalls
+        player.isPlayerMoving = function() return false end
+        player.isAsleep = function() return false end
+        expect(blocked, label .. " blocks All admission")
+    end
+    gated("disabled feature", function() return false end, clear)
+    gated("active context", enabled, function() return false end)
+    gated("busy queue", enabled, clear, function() queue.queue = {{sentinel=true}} end)
+    gated("standing player", enabled, clear, function() player.isPlayerMoving = function() return true end end)
+    gated("non-idle sleeping player", enabled, clear, function() player.isAsleep = function() return true end end)
+    gated("not seated per RestWork gate", enabled, clear, function()
+        player.isSittingOnFurniture = function() return false end
+        player.getCurrentActionContextStateName = function() return "standing" end
+    end)
+end
+
 categories.clearCache()
 return assertions

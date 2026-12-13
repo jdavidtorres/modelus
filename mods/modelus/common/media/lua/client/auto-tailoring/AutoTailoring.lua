@@ -8,6 +8,8 @@ require "Definitions/ClothingRecipesDefinitions"
 ModelusAutoTailoring = ModelusAutoTailoring or {}
 local Auto = ModelusAutoTailoring
 local Inventory = require "modelus-core/Inventory"
+local Transfers = require "modelus-core/InventoryTransfers"
+local RestWork = require "modelus-core/RestWork"
 local Policy = require "auto-tailoring/TailoringPolicy"
 local Diagnostics = require "modelus-core/Diagnostics"
 local tidyOk, TidyRuntime = pcall(require, "auto-tidy/AutoTidyRuntime")
@@ -401,7 +403,16 @@ end
 local ModelusRemovePatch
 local ModelusRepairClothing
 
+local function eligibleInitial(job)
+    local pending = Auto.pending
+    if not pending or pending.job ~= job or pending.revoked then return false end
+    if pending.removalCompleted then return true end
+    if not RestWork.isSeated(job.player) then pending.revoked = true; return false end
+    return true
+end
+
 local function validBeforeRemoval(job)
+    if not eligibleInitial(job) then return false end
     local target = job.target
     if not jobStillWorn(job) or not samePatch(target.clothing, target.part, target.patch)
             or not resourcesAvailable(job.player, job, job.restoreFallback)
@@ -432,6 +443,7 @@ local function validBeforeRemoval(job)
 end
 
 local function validRepair(job, isFallback, fabric, thread)
+    if not eligibleInitial(job) then return false end
     local target = job.target
     local clothing = target.clothing
     if not jobStillWorn(job) or clothing:getPatchType(target.part) ~= nil
@@ -543,6 +555,7 @@ local function submitContinuation(pending, action, validator, phase)
 end
 
 local function queueJob(player, job)
+    if not RestWork.canStart(player) then return false end
     if Auto.pending then
         Trace.emit("tailoring.gate", { reason="pending-job" })
         return false
@@ -565,23 +578,39 @@ local function queueJob(player, job)
         fullRestore=job.fullRestore, restoreFallback=job.restoreFallback,
         materialType=job.material and job.material.fabricType })
 
-    for index = 1, #job.reservationItems do
-        local item = job.reservationItems[index]
-        local alreadyQueuedForTransfer = false
-        for previousIndex = 1, index - 1 do
-            if sameItem(job.reservationItems[previousIndex], item) then
-                alreadyQueuedForTransfer = true
-                break
+    local preparations, seen = {}, {}
+    local root = Inventory.root(player)
+    local function mayContinue()
+        return Auto.pending == pending and not Auto.suspended and not pending.revoked
+            and eligibleInitial(job) and jobStillWorn(job) and Inventory.root(player) == root
+    end
+    local required = {}
+    for _, item in ipairs(job.reservationItems) do required[#required + 1] = item end
+    required[#required + 1] = job.target.clothing
+    for _, item in ipairs(required) do
+        if not seen[item] then
+            seen[item] = true
+            if luautils.haveToBeTransfered(player, item) then
+                local _, carried = Inventory.carriedItemOrigins(player)
+                local origin = carried[item]
+                if not origin or not root or origin.container == root then
+                    pending.revoked = true; cleanup(pending); return false
+                end
+                local source = origin.container
+                local action = Transfers.newGuardedBatch(player, {
+                    item=item, source=source, destination=root,
+                    eligible=function(value)
+                        local _, current = Inventory.carriedItemOrigins(player)
+                        return value == item and current[item] ~= nil and current[item].container == source
+                            and Inventory.containsDirect(source, item)
+                    end,
+                }, function() return nil end, mayContinue)
+                if not action then pending.revoked = true; cleanup(pending); return false end
+                preparations[#preparations + 1] = action
             end
         end
-        if not alreadyQueuedForTransfer and luautils.haveToBeTransfered(player, item) then
-            ISInventoryPaneContextMenu.transferIfNeeded(player, item, true)
-        end
     end
-    local clothing = job.target.clothing
-    if luautils.haveToBeTransfered(player, clothing) then
-        ISInventoryPaneContextMenu.transferIfNeeded(player, clothing, true)
-    end
+    pending.preparations = preparations
 
     if job.removePatch then
         pending.removeAction = createRemoveAction(player, job, pending)
@@ -591,6 +620,12 @@ local function queueJob(player, job)
         pending.actions[#pending.actions + 1] = pending.repairAction
     end
 
+    for _, action in ipairs(preparations) do
+        local ok, attempted, result = pcall(Transfers.enqueue, action, mayContinue)
+        if not ok or not attempted or (result == false or (result == nil and Transfers.isPending(player, action) ~= true)) then
+            pending.revoked = true; cleanup(pending); return false
+        end
+    end
     local ok, result = pcall(ISTimedActionQueue.add, pending.actions[1])
     local accepted = ok and result ~= false
     if accepted and type(ISTimedActionQueue.hasAction) == "function" then
@@ -630,6 +665,7 @@ function ModelusRemovePatch:complete()
         traceResource(self.modelusJob, pending.transaction, "after-remove", "fabric", self.modelusJob.fabric)
         if completed ~= false then
             pending.acceptedCompletion = true
+            pending.removalCompleted = true
             local repair = createRepairAction(self.character, self.modelusJob, pending, false)
             if not submitContinuation(pending, repair,
                     function() return validRepair(self.modelusJob, false, self.modelusJob.fabric, self.modelusJob.thread) end,
@@ -731,6 +767,9 @@ local function playerCanAct(player)
 end
 
 local function hasPendingAction(pending)
+    for _, action in ipairs(pending.preparations or {}) do
+        if Transfers.isPending(pending.player, action) ~= false then return true end
+    end
     for index = 1, #pending.actions do
         if ISTimedActionQueue.hasAction(pending.actions[index]) then return true end
     end
@@ -759,6 +798,10 @@ local function safeUpdate(player)
     end
     if Auto.pending then
         local pending = Auto.pending
+        if pending.player == player and not pending.removalCompleted and not RestWork.isSeated(player) then
+            pending.revoked = true
+            Auto.ticks = 0
+        end
         if pending.player == player and not hasPendingAction(pending)
                 and not ISTimedActionQueue.isPlayerDoingAction(player) then
             cleanup(pending)
@@ -773,6 +816,7 @@ local function safeUpdate(player)
         return
     end
 
+    if not RestWork.canStart(player) then Auto.ticks = 0; return end
     Auto.ticks = Auto.ticks + 1
     if Auto.ticks < Auto.POLL_INTERVAL then return end
     Auto.ticks = 0

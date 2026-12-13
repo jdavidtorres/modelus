@@ -65,6 +65,15 @@ local player = {
     getInventory = function() inventoryReads = inventoryReads + 1; return mainInventory end,
     getPlayerNum = function() return 0 end,
     isDead = function() return false end,
+    isAsleep = function() return false end,
+    isGhostMode = function() return false end,
+    isPlayerMoving = function() return false end,
+    isDraggingCorpse = function() return false end,
+    pressedMovement = function() return false end,
+    getVariableBoolean = function(_, name) return name == "SitOnFurnitureStarted" end,
+    getCurrentActionContextStateName = function() return "sitonfurniture" end,
+    isSitOnGround = function() return false end,
+    isSittingOnFurniture = function() return true end,
     isMoving = function() return false end,
     isAttacking = function() return false end,
     isStrafing = function() return false end,
@@ -75,6 +84,9 @@ local player = {
 
 local environment
 environment = {
+    isClient = function() return false end,
+    isServer = function() return false end,
+    getSpecificPlayer = function() return player end,
     Events = events,
     ISConsolidateDrainable = base,
     ISTimedActionQueue = {

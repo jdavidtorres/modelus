@@ -37,7 +37,9 @@ local function fixture(disabled)
         if fullType == "Base.Bag_Satchel" or fullType == "Base.Bag_SatchelPhoto"
                 or fullType == "Base.Bag_Satchel_Medical" or fullType == "Base.Bag_Satchel_Military"
                 or fullType == "Base.Bag_Satchel_Fishing" then inner.capacity = 12 end
-        if fullType == "Base.Bag_BigHikingBag" or fullType == "Base.Bag_BigHikingBag_Travel" then inner.capacity = 22, inner.reduction = 100 end
+        if fullType == "Base.Bag_BigHikingBag" or fullType == "Base.Bag_BigHikingBag_Travel" then
+            inner.capacity, inner.reduction = 22, 100
+        end
         local item = {container=true, reduction=value, writes=0}
         function item:getFullType() return fullType end
         function item:getInventory() return inner end

@@ -284,6 +284,7 @@ local function item(name, source, uses)
             nativeClass = "InventoryItem" }
     function value:getID() return self.id end
     function value:getContainer() return self.container end
+    function value:getOverlaySprite() return nil end
     function value:getFullType() return self.name end
     function value:getType() return self.name end
     function value:getActualWeight() return 0.2 end
@@ -325,11 +326,20 @@ local function setup()
         getPlayerNum = function() return 0 end, isDead = function() return false end,
         isAsleep = function() return false end, isFarming = function() return false end,
         isLocalPlayer = function() return true end, isDraggingCorpse = function() return false end,
+        isGhostMode = function() return false end, isPlayerMoving = function() return false end,
+        pressedMovement = function() return false end,
+        getVariableBoolean = function(_, name) return name == "SitOnFurnitureStarted" end,
+        getCurrentActionContextStateName = function() return "sitonfurniture" end,
+        isSitOnGround = function() return false end, isSittingOnFurniture = function() return true end,
         isMoving = function() return false end, isAttacking = function() return false end,
         isStrafing = function() return false end, isAiming = function() return false end,
         isTimedActionInstant = function() return false end, getPerkLevel = function() return 0 end,
         getInventory = function() return root end, getPrimaryHandItem = function() return nil end,
         getSecondaryHandItem = function() return nil end, getVehicle = function() return nil end,
+        getOverlaySprite = function() return nil end,
+        isEquipped = function(self, value)
+            return self.modelusFixtureEquipped and self.modelusFixtureEquipped[value] == true
+        end,
         hasTrait = function() return false end, isWearingAwkwardGloves = function() return false end,
         engineActions = {},
         getCharacterActions = function()
@@ -354,7 +364,8 @@ local function setup()
         end, resetModel = function() end,
         playSound = function() return nil end, stopOrTriggerSound = function() end,
     }
-    root.getParent = function() return nil end
+    player.modelusFixtureEquipped = {}
+    root.getParent = function() return player end
     root.isInCharacterInventory = function() return true end
     root.Remove = function(self, value) self.items[value] = nil; value.container = nil end
     root.containsID = function(self, id)
@@ -789,8 +800,15 @@ expect(runtime.transactions[player] == nil and needle:getContainer() == lastUseN
 
 setup()
 local autoBag, autoNeedleBag = container("automatic primary resources"), container("automatic reserved resources")
-bags[#bags + 1] = autoBag
-bags[#bags + 1] = autoNeedleBag
+for _, contents in ipairs({ autoBag, autoNeedleBag }) do
+    local bagItem = item("Base.TestBag", root)
+    bagItem.nativeClass = "InventoryContainer"
+    bagItem.getInventory = function() return contents end
+    contents.getContainingItem = function() return bagItem end
+    contents.getParent = function() return bagItem end
+    player.modelusFixtureEquipped[bagItem] = true
+    bags[#bags + 1] = contents
+end
 local autoClothing, autoPart = newClothing()
 autoPart.toString = function() return "Torso_Upper" end
 autoClothing.id = 74001
@@ -804,6 +822,13 @@ autoClothing.patch = originalPatch
 local autoFabric, autoThread = item("Base.RippedSheets", autoBag), item("Base.Thread", autoBag, 3)
 local secondFabric, secondThread = item("Base.RippedSheets", autoNeedleBag), item("Base.Thread", autoNeedleBag, 2)
 local autoNeedle = item("Base.Needle", autoNeedleBag)
+do
+    local _, automaticOrigins = tidyEnv.require("modelus-core/Inventory").carriedItemOrigins(player)
+    expect(automaticOrigins[autoFabric].container == autoBag and automaticOrigins[autoThread].container == autoBag
+            and automaticOrigins[secondFabric].container == autoNeedleBag
+            and automaticOrigins[autoNeedle].container == autoNeedleBag,
+        "native fixture exposes equipped-bag resources through the 0.19.2 carried-inventory traversal")
+end
 local wornClothing = autoClothing
 player.getWornItems = function()
     return { size = function() return 1 end, getItemByIndex = function(_, index)
@@ -913,6 +938,8 @@ autoTailoring.buildCandidates = function()
     scans = scans + 1
     return candidatesByScan[scans] or {}
 end
+expect(autoEnv.require("modelus-core/RestWork").canStart(player),
+    "native automatic tailoring fixture models the 0.19.2 seated idle state")
 autoTailoring.ticks = autoTailoring.POLL_INTERVAL - 1
 autoTailoring.onPlayerUpdate(player)
 local selectedTrace, queuedTrace
@@ -2039,8 +2066,8 @@ for index = gateStart + 1, #traceOutput do
         busyGates = busyGates + 1
     end
 end
-expect(unavailableGates == 2 and busyGates == 1,
-    "player-unavailable and busy-queue gate events deduplicate by reason/player signature")
+expect(unavailableGates == 1 and busyGates == 0,
+    "player-unavailable gate is emitted once; RestWork rejects a busy queue before the busy-queue trace gate")
 
 for _, event in ipairs({ "install", "tailoring.gate", "tailoring.job", "tailoring.poll",
         "transaction.begin", "transaction.close", "transaction.wait", "restore.submit" }) do

@@ -106,6 +106,7 @@ end
 
 local function eligible(player, transaction, item, record, operation)
     if not transaction or transaction.state == "aborted" or transaction.superseded then return false end
+    if transaction.canRestoreWhileSeated and not transaction.canRestoreWhileSeated() then return false end
     if transaction.enabledCheck and not transaction.enabledCheck() then return false end
     if player:isDead() or player:isAsleep() then return false end
     if operation == "equip" then
@@ -163,7 +164,8 @@ end
 function Actions.buildRestoration(player, transaction)
     local result = {}
     if not player or not transaction or transaction.state == "aborted" or transaction.superseded
-            or (transaction.enabledCheck and not transaction.enabledCheck()) then return result end
+            or (transaction.enabledCheck and not transaction.enabledCheck())
+            or (transaction.canRestoreWhileSeated and not transaction.canRestoreWhileSeated()) then return result end
     local snapshot = transaction.equipment
     local expected = transaction.expectedEquipment or snapshot
     if not snapshot then return result end

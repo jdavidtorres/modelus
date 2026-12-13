@@ -35,19 +35,24 @@ local function asSet(list)
     for value in list:gmatch("%S+") do result["Base." .. value] = true end
     return result
 end
-local families = { WOOD = 18, METAL = 41, TOOLS = 39, GARDENING = 16, WEAPONS = 29, AMMO = 27, FOOD = 56, KITCHEN = 31, MISC = 16 }
+local families = { FUEL_CONTAINERS = 3, WOOD = 18, METAL = 41, TOOLS = 39, GARDENING = 16, WEAPONS = 29, AMMO = 27, FOOD = 56, KITCHEN = 31, MISC = 16 }
 local additions, baseline = {}, {}
 for family, names in pairs(additionsByFamily) do additions[family] = asSet(names) end
 for family, names in pairs(baselineFamilies) do baseline[family] = asSet(names) end
 local expectedFuel = asSet(fuelTypes)
 local seen, total, familyCount, newMembers = {}, 0, 0, {}
+local fuelContainers = asSet("PropaneTank PetrolCan JerryCan")
 for family, expectedCount in pairs(families) do
     familyCount = familyCount + 1
     local entries = weight.ITEMS_BY_FAMILY[family]
     expect(type(entries) == "table" and #entries == expectedCount, "family count: " .. family)
     local expected = {}
-    for fullType in pairs(baseline[family] or {}) do expected[fullType] = true end
-    for fullType in pairs(additions[family] or {}) do expected[fullType] = true end
+    if family == "FUEL_CONTAINERS" then
+        expected = fuelContainers
+    else
+        for fullType in pairs(baseline[family] or {}) do expected[fullType] = true end
+        for fullType in pairs(additions[family] or {}) do expected[fullType] = true end
+    end
     local present = {}
     for _, fullType in ipairs(entries) do
         expect(expected[fullType] == true, "family membership is exact: " .. fullType)
@@ -66,8 +71,8 @@ local forbidden = { ["Base.Firewood"] = true, ["Base.FirewoodBundle"] = true,
 for fullType in pairs(forbidden) do expect(not seen[fullType], "burnable excluded: " .. fullType) end
 local actualFamilies = 0
 for _ in pairs(weight.ITEMS_BY_FAMILY) do actualFamilies = actualFamilies + 1 end
-expect(familyCount == 9 and actualFamilies == 9 and #weight.ITEMS == 273 and total == 273,
-    "weight catalog has nine families and 273 entries")
+expect(familyCount == 10 and actualFamilies == 10 and #weight.ITEMS == 276 and total == 276,
+    "weight catalog has ten families and 276 entries")
 local addedCount = 0
 for family, additionsForFamily in pairs(additions) do
     for fullType in pairs(additionsForFamily) do
@@ -76,6 +81,9 @@ for family, additionsForFamily in pairs(additions) do
     end
 end
 expect(addedCount == 66, "exactly 66 new full types")
+local catalogAdditionCount = 0
+for _ in pairs(newMembers) do catalogAdditionCount = catalogAdditionCount + 1 end
+expect(catalogAdditionCount == 69, "catalog contains 69 additions over the guard baseline including three fuel containers")
 for fullType in pairs(newMembers) do expect(expectedFuel[fullType] == nil or weight.FUEL_DEPENDENT_TYPES[fullType] == true,
     "fuel-gated additions are marked: " .. fullType) end
 local fuelCount = 0
@@ -90,13 +98,13 @@ for fullType in pairs(weight._lookup) do
     lookupCount = lookupCount + 1
     expect(seen[fullType] == true, "lookup contains catalog type")
 end
-expect(lookupCount == 273, "weight lookup has 273 keys")
+expect(lookupCount == 276, "weight lookup has 276 keys")
 local flattened = {}
 for _, fullType in ipairs(weight.ITEMS) do
     expect(seen[fullType] == true and not flattened[fullType], "flat catalog is a unique family projection")
     flattened[fullType] = true
 end
-expect(total == 273 and flattened["Base.Splint"] and weight._lookup["Base.Splint"]
+expect(total == 276 and flattened["Base.Splint"] and weight._lookup["Base.Splint"]
     and not flattened["Base.Coffee2"] and not weight._lookup["Base.Coffee2"],
     "flat catalog includes Splint exactly once and excludes Coffee2")
 

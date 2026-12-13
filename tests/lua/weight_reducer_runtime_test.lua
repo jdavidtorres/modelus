@@ -52,6 +52,14 @@ function scriptItem:getActualWeight() return self.weight end
 function scriptItem:DoParam() self.doParamCalls = self.doParamCalls + 1 end
 function scriptItem:setActualWeight(value) self.setterCalls = self.setterCalls + 1; self.weight = value end
 local environmentDiagnostics
+local coreModules = {}
+local function loadCoreModule(path, env)
+    if coreModules[path] then return coreModules[path] end
+    local chunk = assert(loadfile(path))
+    setfenv(chunk, env)
+    coreModules[path] = chunk()
+    return coreModules[path]
+end
 local environment
 environment = {
     WeightReducer = {}, WeightReducerCatalog_Generated = catalogEnv.WeightReducerCatalog_Generated,
@@ -60,6 +68,15 @@ environment = {
         if path == "modelus-core/Diagnostics" then
             if not environmentDiagnostics then environmentDiagnostics = loadDiagnostics(environment) end
             return environmentDiagnostics
+        end
+        if path == "modelus-core/Lists" then
+            return loadCoreModule("mods/modelus/common/media/lua/shared/modelus-core/Lists.lua", environment)
+        end
+        if path == "modelus-core/Numbers" then
+            return loadCoreModule("mods/modelus/common/media/lua/shared/modelus-core/Numbers.lua", environment)
+        end
+        if path == "modelus-core/Inventory" then
+            return loadCoreModule("mods/modelus/common/media/lua/shared/modelus-core/Inventory.lua", environment)
         end
         if path == "weight-reducer/WeightReducerFuel" then return true end
     end,
@@ -74,10 +91,10 @@ local chunk = assert(loadfile("mods/modelus/common/media/lua/shared/weight-reduc
 setfenv(chunk, environment)
 chunk()
 local reducer = environment.WeightReducer
-expect(reducer.MULTIPLIER == 0.01 and #reducer.ITEMS == 273, "expanded catalog and multiplier are loaded")
+expect(reducer.MULTIPLIER == 0.01 and #reducer.ITEMS == 276, "expanded catalog and multiplier are loaded")
 expect(reducer._lookup["Base.Log"] == true, "Base.Log is in catalog lookup")
 expect(registrations.OnGameStart == 1 and registrations.OnPlayerUpdate == 1 and registrations.OnPlayerDeath == 1, "startup, update and death events registered")
-expect(logs[1] == "[Modelus][WeightReducer] [INFO] Loaded catalog entries: 273",
+expect(logs[1] == "[Modelus][WeightReducer] [INFO] Loaded catalog entries: 276",
     "startup diagnostic uses shared exact format")
 expect(not registrations.OnContainerUpdate and not registrations.OnSave, "unsupported events are not registered")
 
@@ -121,7 +138,11 @@ local function makeItem(fullType, actual, weight, options)
         self.weight = value
     end
     function item:isCustomWeight() if self.customCheckError then error("custom weight unknown") end return self.custom end
-    function item:setCustomWeight() self.customWrites = self.customWrites + 1 end
+    function item:setCustomWeight(value) self.customWrites = self.customWrites + 1; self.custom = value end
+    function item:getScriptItem() return self.scriptItem end
+    function item:getWeightEmpty() return self.weightEmpty end
+    function item:getCurrentUsesFloat() return self.uses end
+    function item:getReplaceOnDeplete() return self.replaceOnDeplete end
     function item:getContainer() return self.container end
     function item:getOutermostContainer() if self.hasOuter then return self.outer end return self.container end
     function item:getFluidContainer() if self.fluidCheckError then error("fluid check unavailable") end return self.fluid end
@@ -559,4 +580,184 @@ expect(reducer.restoreItem(sinkTest) and sinkTest.actual == 5 and sinkTest.weigh
     and reducer._tracked[sinkTest] == nil and diagnosticAttempts == 1,
     "restoration succeeds after sink failure without another diagnostic")
 environment.print = originalPrint
+local function makeCan(fullType, tare, litres, custom)
+    local can = makeItem(fullType, tare, tare, {custom=custom == true})
+    can.fluidAmount, can.fluidWrites = litres, 0
+    can.fluid = {getAmount = function() return can.fluidAmount end,
+        setAmount = function(_, value) can.fluidWrites = can.fluidWrites + 1; can.fluidAmount = value end}
+    function can:getUnequippedWeight() return self.actual + self.fluidAmount end
+    return can
+end
+for _, spec in ipairs({{"Base.PetrolCan", 1.6, 10}, {"Base.JerryCan", 4, 20}}) do
+    for _, litres in ipairs({0, spec[3] / 2, spec[3]}) do
+        local can = makeCan(spec[1], spec[2], litres)
+        local inv = list({can}); can.container = inv
+        expect(reducer.applyItem(can) and math.abs(can.actual - spec[2] * 0.01) < 0.000001,
+            spec[1] .. " empty/half/full can tare reduced")
+        expect(math.abs(can:getUnequippedWeight() - can.actual - litres) < 0.000001
+            and can.fluidAmount == litres and can.fluidWrites == 0 and can.modDataCalls == 0
+            and can.customWrites == 0,
+            spec[1] .. " preserves fluid volume and does not write fluid/modData/custom state")
+        local actualCalls = can.actualSetterCalls
+        expect(reducer.applyItem(can) and can.actualSetterCalls == actualCalls,
+            spec[1] .. " repeated poll is idempotent")
+        can.fluidAmount = litres == 0 and spec[3] or 0
+        expect(reducer.applyItem(can) and can.actual == spec[2] * 0.01,
+            spec[1] .. " filling or emptying does not alter tare")
+        expect(reducer.restoreItem(can) and can.actual == spec[2]
+            and math.abs(can:getUnequippedWeight() - spec[2] - can.fluidAmount) < 0.000001,
+            spec[1] .. " restores vanilla tare with current fluid volume")
+    end
+end
+local foreignCan = makeCan("Base.PetrolCan", 1.6, 5, true)
+expect(not reducer.applyItem(foreignCan) and foreignCan.actual == 1.6 and foreignCan.custom
+    and foreignCan.actualSetterCalls == 0 and foreignCan.weightSetterCalls == 0
+    and foreignCan.fluidWrites == 0 and foreignCan.customWrites == 0 and foreignCan.modDataCalls == 0,
+    "preexisting custom-weight can is rejected without writes")
+
+local function makeTank(uses, options)
+    options = options or {}
+    local tank = makeItem("Base.PropaneTank", 5 + 5 * uses, 10, {classes={DrainableComboItem=true}})
+    tank.uses, tank.weightEmpty = uses, 5
+    tank.scriptItem = {actualWrites=0, paramWrites=0, getActualWeight=function() return 10 end,
+        setActualWeight=function(self) self.actualWrites = self.actualWrites + 1 end,
+        DoParam=function(self) self.paramWrites = self.paramWrites + 1 end}
+    tank.ammoWrites, tank.usesWrites = 0, 0
+    function tank:setAmmoType() self.ammoWrites = self.ammoWrites + 1 end
+    function tank:setCurrentUses() self.usesWrites = self.usesWrites + 1 end
+    tank.writeOrder, tank.failFlagWrites, tank.failActualWrites = {}, options.failFlagWrites or 0, options.failActualWrites or 0
+    function tank:getWeightEmpty() return self.weightEmpty end
+    function tank:getCurrentUsesFloat() return self.uses end
+    function tank:getReplaceOnDeplete() return nil end
+    function tank:getScriptItem() return self.scriptItem end
+    function tank:setActualWeight(value)
+        self.actualSetterCalls = self.actualSetterCalls + 1
+        self.writeOrder[#self.writeOrder + 1] = "actual:" .. tostring(value)
+        if self.failActualWrites > 0 then self.failActualWrites = self.failActualWrites - 1; self.actual = value + 1; return end
+        self.actual = value
+    end
+    function tank:setCustomWeight(value)
+        self.customWrites = self.customWrites + 1
+        self.writeOrder[#self.writeOrder + 1] = "custom:" .. tostring(value)
+        if self.failFlagWrites > 0 then self.failFlagWrites = self.failFlagWrites - 1; return end
+        self.custom = value
+    end
+    function tank:engineSetUses(value)
+        self.uses, self.actual, self.custom = value, 5 + 5 * value, true
+    end
+    function tank:saveOverride() return self.custom and self.actual or nil end
+    return tank
+end
+for _, uses in ipairs({0, 0.5, 1}) do
+    local tank = makeTank(uses)
+    local inv = list({tank}); tank.container = inv
+    expect(reducer.applyItem(tank) and math.abs(tank.actual - (5 + 5 * uses) * 0.01) < 0.000001
+        and tank.custom == false and tank.weight == 10,
+        "propane empty/half/full dynamic actual reduced without raw weight write")
+    expect(tank:saveOverride() == nil and tank.modDataCalls == 0 and tank.scriptItem.actualWrites == 0
+        and tank.scriptItem.paramWrites == 0 and tank.ammoWrites == 0 and tank.usesWrites == 0,
+        "reduced propane has no custom save, modData, script, ammo or uses writes")
+    local initialActualWrites = tank.actualSetterCalls
+    expect(reducer.applyItem(tank) and tank.actualSetterCalls == initialActualWrites,
+        "propane same-state poll does not invoke setters")
+    local fraction = uses == 0.5 and 0 or 0.5
+    tank:engineSetUses(fraction)
+    expect(reducer.applyItem(tank) and math.abs(tank.actual - (5 + 5 * fraction) * 0.01) < 0.000001
+        and tank.custom == false, "propane use changes refresh against current native weight")
+    expect(tank.writeOrder[#tank.writeOrder - 1] == "custom:false"
+        and tank.writeOrder[#tank.writeOrder] == "actual:" .. tostring((5 + 5 * fraction) * 0.01),
+        "propane reduction clears custom flag before writing reduced actual")
+    tank.writeOrder = {}
+    expect(reducer.restoreItem(tank) and math.abs(tank.actual - (5 + 5 * fraction)) < 0.000001
+        and tank.custom == true, "propane departure restores current native weight and flag")
+    expect(tank.writeOrder[1] == "actual:" .. tostring(5 + 5 * fraction)
+        and tank.writeOrder[2] == "custom:true",
+        "propane restore writes current vanilla actual before restoring native custom flag")
+end
+local reloadedTank = makeTank(0.5)
+expect(reducer.applyItem(reloadedTank), "propane applies before modeled save/reload")
+local persistedOverride = reloadedTank:saveOverride()
+local loadedTank = makeTank(reloadedTank.uses)
+if persistedOverride then loadedTank.actual, loadedTank.custom = persistedOverride, true end
+local loadedInv = list({loadedTank}); loadedTank.container = loadedInv
+expect(persistedOverride == nil and loadedTank.actual == 7.5 and reducer.applyItem(loadedTank)
+    and loadedTank.actual == 0.075,
+    "modeled reload restores native dynamic weight and reapplies without compounding")
+local failingTank = makeTank(0.5, {failActualWrites=1})
+expect(not reducer.applyItem(failingTank) and failingTank.actual == 7.5 and failingTank.custom == false
+    and reducer._tracked[failingTank] ~= nil,
+    "failed reduction rolls back actual weight and retains retry state")
+expect(reducer.restoreItem(failingTank) and failingTank.actual == 7.5 and failingTank.custom == false,
+    "restore retry accepts vanilla actual after flag clear")
+local flagFailureTank = makeTank(0.5)
+flagFailureTank:engineSetUses(0.5)
+flagFailureTank.failFlagWrites = 1
+expect(not reducer.applyItem(flagFailureTank) and flagFailureTank.actual == 7.5
+    and flagFailureTank.custom == true and reducer._tracked[flagFailureTank] ~= nil,
+    "failed native flag verification rolls back without leaving a reduced override")
+expect(reducer.restoreItem(flagFailureTank) and flagFailureTank.actual == 7.5
+    and flagFailureTank.custom == true and reducer._tracked[flagFailureTank] == nil,
+    "flag failure snapshot can be safely cleared and retried")
+local tankWithBadRead = makeTank(0.5)
+tankWithBadRead.scriptItem.getActualWeight = function() error("unreadable script definition") end
+expect(not reducer.applyItem(tankWithBadRead) and tankWithBadRead.actual == 7.5
+    and tankWithBadRead.customWrites == 0 and tankWithBadRead.actualSetterCalls == 0,
+    "unreadable native definition fails closed without writes")
+local foreignTank = makeTank(0.5)
+foreignTank.actual, foreignTank.custom = 6.25, true
+expect(not reducer.applyItem(foreignTank) and foreignTank.actual == 6.25 and foreignTank.custom
+    and foreignTank.actualSetterCalls == 0 and foreignTank.customWrites == 0,
+    "unsupported custom propane state remains untouched")
+local unrelatedFluid = makeItem("Base.Log", 3, 3)
+unrelatedFluid.fluid = {getAmount=function() return 1 end}
+expect(not reducer.applyItem(unrelatedFluid) and unrelatedFluid.actual == 3
+    and unrelatedFluid.actualSetterCalls == 0,
+    "unrelated nonempty fluid exclusion remains unchanged")
+local fuelRoot = list({})
+local carriedTank = makeTank(0.5)
+put(fuelRoot, carriedTank)
+local fuelPlayer = player(fuelRoot)
+reducer.reconcile(fuelPlayer)
+expect(math.abs(carriedTank.actual - 0.075) < 0.000001,
+    "preloaded carried propane tank reduces during reconciliation")
+local outsideFuel = list({})
+fuelRoot.values = {}
+carriedTank.outer, carriedTank.hasOuter = outsideFuel, true
+reducer.reconcile(fuelPlayer)
+expect(carriedTank.actual == 7.5 and carriedTank.custom == false
+    and reducer._tracked[carriedTank] == nil,
+    "fuel moved from carried root to external storage restores current native weight")
+local deathRoot = list({})
+local deathTank = makeTank(1)
+put(deathRoot, deathTank)
+reducer.reconcile(player(deathRoot))
+reducer.restoreAll()
+expect(deathTank.actual == 10 and deathTank.custom == false and reducer._tracked[deathTank] == nil,
+    "death cleanup restores full propane tank native actual")
+local groundRoot = list({})
+local groundCan = makeCan("Base.JerryCan", 4, 10)
+put(groundRoot, groundCan)
+local groundPlayer = player(groundRoot)
+reducer.reconcile(groundPlayer)
+expect(groundCan.actual == 0.04, "carried jerrycan is reduced before dropping")
+groundRoot.values = {}
+groundCan.container, groundCan.outer, groundCan.hasOuter = nil, nil, true
+reducer.reconcile(groundPlayer)
+expect(groundCan.actual == 4 and reducer._tracked[groundCan] == nil,
+    "root-to-ground jerrycan departure restores the tare")
+local retryFlagTank = makeTank(0.5)
+retryFlagTank:engineSetUses(0.5)
+local retryRoot = list({retryFlagTank}); retryFlagTank.container = retryRoot
+expect(reducer.applyItem(retryFlagTank) and retryFlagTank.custom == false,
+    "custom native tank becomes reduced before flag-restore retry case")
+retryFlagTank:engineSetUses(0.5)
+expect(reducer.applyItem(retryFlagTank) and retryFlagTank.custom == false,
+    "native use recomputation is reduced again before departure")
+retryFlagTank.failFlagWrites = 1
+expect(not reducer.restoreItem(retryFlagTank) and retryFlagTank.actual == 7.5
+    and retryFlagTank.custom == false and reducer._tracked[retryFlagTank] ~= nil,
+    "native custom-flag restore failure leaves tracked vanilla-actual partial state")
+expect(reducer.restoreItem(retryFlagTank) and retryFlagTank.actual == 7.5
+    and retryFlagTank.custom == true and reducer._tracked[retryFlagTank] == nil,
+    "retry restores the native custom flag after verified vanilla actual")
 return assertions

@@ -103,6 +103,11 @@ function player:isAsleep() return false end
 function player:isGhostMode() return false end
 function player:isPlayerMoving() return false end
 function player:isDraggingCorpse() return false end
+function player:pressedMovement() return false end
+function player:getVariableBoolean(name) return name == "SitOnFurnitureStarted" end
+function player:getCurrentActionContextStateName() return "sitonfurniture" end
+function player:isSitOnGround() return false end
+function player:isSittingOnFurniture() return true end
 function player:isAttacking() return false end
 function player:isStrafing() return false end
 function player:getVehicle() return nil end
@@ -294,6 +299,9 @@ dispatch(events.OnFillInventoryObjectContextMenu, 0, bagMenu, { bag })
 local categories = option(bagMenu, "ContextMenu_ModelusAutoTidyCategories")
 expect(categories and categories.submenu and not option(bagMenu, "ContextMenu_ModelusAutoLootAllowContainer"),
     "bag row has only the category control")
+expect(categories.submenu.options[1]
+    and categories.submenu.options[1].label == "ContextMenu_ModelusAutoTidyCategoriesAll",
+    "joint automation menu exposes All as the first row in the bag categories submenu")
 expect(option(bagMenu, "ContextMenu_ModelusAutoTidy") ~= nil, "legacy tidy toggle retained")
 local foodOption = assert(option(categories.submenu, "IGUI_ItemCat_Food"))
 foodOption.callback()

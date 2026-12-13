@@ -9,6 +9,8 @@ Auto.installed = Auto.installed or false
 local Runtime = require "auto-tidy/AutoTidyRuntime"
 local Adapters = require "auto-tidy/AutoTidyAdapters"
 local Routing
+local Packing
+local RestWork = require "modelus-core/RestWork"
 local function contextClear(player)
     return Runtime.transactions[player] == nil and Runtime.context == nil
 end
@@ -37,6 +39,7 @@ function Auto.setEnabled(player, enabled)
     if type(player.transmitModData) == "function" then player:transmitModData() end
     if not enabled then Runtime.abort(player, "disabled") end
     if changed and Routing then Routing.reset(player) end
+    if changed and Packing then Packing.reset(player) end
     return true
 end
 
@@ -79,12 +82,18 @@ function Auto.install()
     else
         pcall(CoreDiagnostics.writeLine, "[Modelus][AutoTidy] Category routing unavailable")
     end
+    local packOk, packing = pcall(require, "auto-tidy/AutoTidyMagazinePacking")
+    if packOk and type(packing) == "table" then Packing = packing end
     if Events and Events.OnPlayerUpdate then Events.OnPlayerUpdate.Add(function(player)
         Runtime.update(player)
         if Routing then Routing.update(player, Auto.isEnabled, contextClear) end
+        if Packing then Packing.update(player, function(value)
+            return Auto.isEnabled(value) and RestWork.isSeated(value)
+        end, contextClear, Runtime) end
     end) end
     if Events and Events.OnGameStart then Events.OnGameStart.Add(function()
         if Routing then Routing.reset(nil) end
+        if Packing then Packing.reset(nil) end
     end) end
     if Events and Events.OnPlayerDeath then
         Events.OnPlayerDeath.Add(function(player)
@@ -93,6 +102,7 @@ function Auto.install()
             if transaction then Trace.finish(transaction, "death") end
             Runtime.transactions[player] = nil
             if Routing and player == getSpecificPlayer(0) then Routing.reset(player) end
+            if Packing then Packing.reset(player) end
         end)
     end
     if Events and Events.OnFillInventoryObjectContextMenu then

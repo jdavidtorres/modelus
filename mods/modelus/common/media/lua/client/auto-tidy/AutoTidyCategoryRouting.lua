@@ -3,10 +3,38 @@ local Categories = require "modelus-core/InventoryCategories"
 local Selection = require "modelus-core/ItemSelection"
 local Transfers = require "modelus-core/InventoryTransfers"
 local Tables = require "modelus-core/Tables"
+local RestWork = require "modelus-core/RestWork"
 local traceOk, Trace = pcall(require, "auto-tidy/AutoTidyDiagnostics")
 local Routing = {}
 local states = {}
 local DATA_KEY = "modelusAutoTidyCategories"
+local ALL_CATEGORIES = {}
+local ALL_DATA_KEY = "modelusAutoTidyAllCategories"
+
+local function state(player)
+    if not states[player] then states[player] = { count=0, failed={} } end
+    return states[player]
+end
+
+local function allEnabled(bag)
+    if Inventory.isKeyRing(bag) then return false end
+    local data, readable = Inventory.readItemData(bag, ALL_DATA_KEY)
+    return readable and data == true
+end
+
+local function toggleAll(player, bag)
+    if not Inventory.isLocalSinglePlayer(player) or not Inventory.routingContainer(player, bag)
+            or Inventory.isKeyRing(bag) then return false end
+    local _, readable = Inventory.readItemData(bag, ALL_DATA_KEY)
+    if not readable then return false end
+    local value
+    if allEnabled(bag) then value = nil else value = true end
+    if not Inventory.writeItemData(bag, ALL_DATA_KEY, value) then return false end
+    state(player).failed = {}
+    return true
+end
+
+Routing.toggleAll = toggleAll
 
 local function rules(bag)
     local data, readable = Inventory.readItemData(bag, DATA_KEY)
@@ -38,12 +66,8 @@ local function candidateTier(bag, key, item)
         if not Inventory.isLooseKey(item) or data.Security == false then return nil end
         return data.Security == true and 1 or 2
     end
+    if allEnabled(bag) and type(key) == "string" and string.match(key, "%S") then return 1 end
     if data[key] == true then return 1 end
-end
-
-local function state(player)
-    if not states[player] then states[player] = { count=0, failed={} } end
-    return states[player]
 end
 
 function Routing.canInstall()
@@ -62,12 +86,14 @@ function Routing.canInstall()
 end
 
 function Routing.categorySelected(bag, key)
+    if allEnabled(bag) and type(key) == "string" and string.match(key, "%S") then return true end
     local data = selected(bag)
     return data ~= nil and data[key] == true
 end
 
 function Routing.toggleCategory(player, bag, key)
     if not Inventory.isLocalSinglePlayer(player) or not Inventory.routingContainer(player, bag) then return false end
+    if allEnabled(bag) then return false end
     local old = rules(bag)
     if not old then return false end
     local effective = selected(bag)
@@ -100,8 +126,29 @@ function Routing.addContextMenu(player, context, items)
     local effective = selected(bag)
     if not effective then return false end
     local entries = Categories.list(Inventory.root(player), effective)
-    return Categories.addCheckedSubmenu(context, "ContextMenu_ModelusAutoTidyCategories", entries, effective,
-        function(key) Routing.toggleCategory(player, bag, key) end)
+    if Inventory.isKeyRing(bag) then
+        return Categories.addCheckedSubmenu(context, "ContextMenu_ModelusAutoTidyCategories", entries, effective,
+            function(key) Routing.toggleCategory(player, bag, key) end)
+    end
+    local allActive = allEnabled(bag)
+    local menuEntries = {{ key=ALL_CATEGORIES, labelKey="ContextMenu_ModelusAutoTidyCategoriesAll",
+        label=nil, disabled=false }}
+    for _, entry in ipairs(entries) do
+        menuEntries[#menuEntries + 1] = { key=entry.key, label=entry.label,
+            disabled=allActive and true or nil }
+    end
+    local menuSelected = {}
+    if allActive then
+        for _, entry in ipairs(entries) do menuSelected[entry.key] = true end
+    else
+        for key, value in pairs(effective) do menuSelected[key] = value end
+    end
+    menuSelected[ALL_CATEGORIES] = allActive
+    return Categories.addCheckedSubmenu(context, "ContextMenu_ModelusAutoTidyCategories", menuEntries, menuSelected,
+        function(key)
+            if key == ALL_CATEGORIES then toggleAll(player, bag)
+            elseif not allActive then Routing.toggleCategory(player, bag, key) end
+        end)
 end
 
 function Routing.reset(player)
@@ -182,7 +229,7 @@ function Routing.update(player, enabledCheck, contextClear)
     if not Inventory.isLocalSinglePlayer(player) then return end
     local current = state(player)
     if not settle(player, current) then current.count = 0; return end
-    if not Inventory.canAutoMove(player) or not allowed(enabledCheck, player)
+    if not RestWork.canStart(player) or not allowed(enabledCheck, player)
             or not Transfers.isIdle(player) or not allowed(contextClear, player) then
         current.count = 0
         return
@@ -195,7 +242,9 @@ function Routing.update(player, enabledCheck, contextClear)
     local assigned = {}
     for _, destination in ipairs(destinations) do
         local effective = selected(destination.item)
-        if effective and Tables.hasEntries(effective) then assigned[#assigned + 1] = destination end
+        if allEnabled(destination.item) or (effective and Tables.hasEntries(effective)) then
+            assigned[#assigned + 1] = destination
+        end
     end
     for item, failure in pairs(current.failed) do
         if not Inventory.containsDirect(root, item) or Inventory.routingContainer(player, failure.bag) ~= failure.destination
@@ -204,7 +253,7 @@ function Routing.update(player, enabledCheck, contextClear)
     if #assigned == 0 then return end
     local items = Inventory.directItems(root)
     local function mayContinue()
-        return states[player] == current and Inventory.canAutoMove(player)
+        return states[player] == current and RestWork.isSeated(player)
             and allowed(enabledCheck, player) and allowed(contextClear, player) and Inventory.root(player) == root
     end
     local function record(item, candidate)
@@ -234,7 +283,7 @@ function Routing.update(player, enabledCheck, contextClear)
                 local pending = { action=action, records=records, source=root, destination=candidate.destination }
                 current.pending = pending
                 local attempted, result = Transfers.enqueue(action, function()
-                    return current.pending == pending and mayContinue() and Transfers.isIdle(player)
+                    return current.pending == pending and mayContinue() and RestWork.canStart(player)
                 end)
                 if not attempted then
                     current.pending = nil
