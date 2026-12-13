@@ -1,244 +1,279 @@
-param([switch]$ValidateOnly, [string]$BaselineManifest)
+param([switch]$ValidateOnly, [switch]$Preview, [string]$AdoptInstalledFingerprint)
 
-$ErrorActionPreference = "Stop"
-
-function Get-ModelusVersion([string]$ModRoot) {
-    $modInfoPath = Join-Path $ModRoot "common/mod.info"
-    $mainScreenPath = Join-Path $ModRoot "common/media/lua/client/ModelusMainScreen.lua"
-    if (-not (Test-Path -LiteralPath $modInfoPath -PathType Leaf) -or
-        -not (Test-Path -LiteralPath $mainScreenPath -PathType Leaf)) {
-        throw "El paquete debe contener common/mod.info y ModelusMainScreen.lua."
-    }
-    $versionLines = @(Select-String -Path $modInfoPath -Pattern '^modversion=(\d+\.\d+\.\d+)$')
-    if ($versionLines.Count -ne 1) {
-        throw "common/mod.info debe contener exactamente una declaración modversion válida."
-    }
-    $version = $versionLines[0].Matches[0].Groups[1].Value
-    $displayDeclarations = @(Select-String -LiteralPath $mainScreenPath -Pattern '^\s*local\s+versionText\b')
-    if ($displayDeclarations.Count -ne 1) {
-        throw "ModelusMainScreen.lua debe contener exactamente una declaración local versionText."
-    }
-    $displayMatch = [regex]::Match($displayDeclarations[0].Line,
-        '^\s*local\s+versionText\s*=\s*"(\d+\.\d+\.\d+)"\s*$')
-    if (-not $displayMatch.Success -or $displayMatch.Groups[1].Value -ne $version) {
-        throw "La versión visible no coincide con mod.info ($version)."
-    }
-    return $version
-}
-
-function Assert-LuaPayload([string]$ModRoot, [string]$ExpectedVersion) {
-    $version = Get-ModelusVersion $ModRoot
-    if ($ExpectedVersion -and $version -ne $ExpectedVersion) {
-        throw "La versión del paquete ($version) no coincide con $ExpectedVersion."
-    }
-    $luaRoot = Join-Path $ModRoot "common/media/lua"
-    if (-not (Test-Path -LiteralPath $luaRoot -PathType Container) -or
-        -not (Get-ChildItem -LiteralPath $luaRoot -Filter "*.lua" -File -Recurse | Select-Object -First 1)) {
-        throw "El paquete no contiene archivos Lua."
-    }
-    $artifacts = @(Get-ChildItem -LiteralPath $ModRoot -Recurse -File -Force |
-        Where-Object { $_.Extension -in '.jar', '.class' })
-    if ($artifacts.Count -gt 0) {
-        throw "Se encontraron artefactos compilados en el árbol del mod: $($artifacts.FullName -join ', ')"
-    }
-    $luaFiles = @(Get-ChildItem -LiteralPath $luaRoot -Filter "*.lua" -File -Recurse)
-    foreach ($file in $luaFiles) {
-        if (Select-String -LiteralPath $file.FullName -Pattern '(?i)luajava|bindClass|ModelusBridge|com\.modelus|gradlew|gradle' -Quiet) {
-            throw "El archivo Lua conserva una dependencia Java/Gradle: $($file.FullName)"
-        }
-    }
-    return $version
-}
+$ErrorActionPreference = 'Stop'
 
 function Get-BytesHash([byte[]]$Bytes) {
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        return ([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace("-", "").ToLowerInvariant()
-    } finally {
-        $sha.Dispose()
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace('-', '').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+
+function Assert-RelativePath([string]$Name) {
+    if (-not $Name -or $Name -match '[\\:\x00-\x1f<>|"?*]' -or $Name -match '(^|/)(\.{0,2})(/|$)' -or
+        $Name -match '(^|/)[^/]*[ .](/|$)' -or $Name -match '(?i)(^|/)(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|/|$)') {
+        throw "Unsafe relative path: $Name"
+    }
+}
+
+function Assert-RealDirectoryChain([string]$Path) {
+    $dir = [IO.Path]::GetFullPath($Path)
+    while ($dir) {
+        $entry = Get-Item -LiteralPath $dir -Force
+        if (-not $entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Not a real directory: $dir"
+        }
+        $parent = [IO.Directory]::GetParent($dir)
+        if ($null -eq $parent) { break }
+        $dir = $parent.FullName
     }
 }
 
 function Get-TreeSnapshot([string]$Root) {
-    $rootItem = Get-Item -LiteralPath $Root -Force
-    if (-not $rootItem.PSIsContainer -or ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw "El árbol debe ser un directorio real, no un enlace: $Root"
-    }
-    $base = $rootItem.FullName.TrimEnd([char[]]@('/', '\'))
+    Assert-RealDirectoryChain $Root
+    $base = [IO.Path]::GetFullPath($Root).TrimEnd([char[]]@('/', '\'))
     $files = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $pending = [Collections.Generic.Stack[string]]::new()
     $pending.Push($base)
-    while ($pending.Count -gt 0) {
-        $directory = $pending.Pop()
-        foreach ($entry in @(Get-ChildItem -LiteralPath $directory -Force)) {
-            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                throw "No se permiten enlaces en el árbol: $($entry.FullName)"
-            }
-            if ($entry.PSIsContainer) {
-                $pending.Push($entry.FullName)
-            } else {
-                $relative = $entry.FullName.Substring($base.Length + 1).Replace('\', '/')
-                if ($files.ContainsKey($relative)) { throw "Ruta duplicada: $relative" }
-                $bytes = [IO.File]::ReadAllBytes($entry.FullName)
-                $files.Add($relative, @{ Bytes = $bytes; Hash = (Get-BytesHash $bytes);
-                    Attributes = $entry.Attributes; LastWriteTimeUtc = $entry.LastWriteTimeUtc })
-            }
+    while ($pending.Count) {
+        foreach ($entry in @(Get-ChildItem -LiteralPath $pending.Pop() -Force)) {
+            $name = $entry.FullName.Substring($base.Length + 1).Replace('\', '/')
+            Assert-RelativePath $name
+            if (-not $names.Add($name)) { throw "Case-colliding path: $name" }
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked path: $name" }
+            if ($entry.PSIsContainer) { $pending.Push($entry.FullName); continue }
+            $bytes = [IO.File]::ReadAllBytes($entry.FullName)
+            $files.Add($name, @{ Bytes = $bytes; Hash = (Get-BytesHash $bytes); Attributes = $entry.Attributes; Time = $entry.LastWriteTimeUtc })
         }
     }
     return ,$files
 }
 
+function Get-ManifestBytes($Tree) {
+    $names = [string[]]@($Tree.Keys)
+    [Array]::Sort($names, [StringComparer]::Ordinal)
+    $text = [Text.StringBuilder]::new()
+    foreach ($name in $names) { [void]$text.Append($Tree[$name].Hash).Append('  ').Append($name).Append("`n") }
+    return ,([Text.UTF8Encoding]::new($false).GetBytes($text.ToString()))
+}
+
 function Read-BaselineManifest([string]$Path) {
-    if (-not $Path) { throw "Se requiere -BaselineManifest con el manifiesto verificado de 0.19.3." }
-    $manifest = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($line in [IO.File]::ReadAllLines((Resolve-Path -LiteralPath $Path).Path)) {
-        if ($line -notmatch '^([0-9a-fA-F]{64})  ([^\\]+)$') {
-            throw "Línea inválida en el manifiesto SHA-256: $line"
-        }
-        $relative = $Matches[2]
-        if ($relative.StartsWith('/') -or $relative -match '(^|/)(\.|\.\.|)(/|$)' -or
-            $relative.Contains(':') -or $manifest.ContainsKey($relative)) {
-            throw "Ruta inválida o duplicada en el manifiesto: $relative"
-        }
-        $manifest.Add($relative, $Matches[1].ToLowerInvariant())
+    $entry = Get-Item -LiteralPath $Path -Force
+    if ($entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Unsafe manifest: $Path" }
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes)
+    $result = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    if (-not $text -or -not $text.EndsWith("`n")) { throw "Malformed manifest: $Path" }
+    foreach ($line in $text.Substring(0, $text.Length - 1).Split("`n")) {
+        if ($line -cnotmatch '^([0-9a-f]{64})  (.+)$') { throw "Malformed manifest line: $line" }
+        $hash = $Matches[1]; $name = $Matches[2]
+        Assert-RelativePath $name
+        if ($result.ContainsKey($name)) { throw "Duplicate manifest path: $name" }
+        $result.Add($name, @{ Hash = $hash })
     }
-    if ($manifest.Count -eq 0) { throw "El manifiesto está vacío." }
-    return ,$manifest
+    if ((Get-BytesHash (Get-ManifestBytes $result)) -ne (Get-BytesHash $bytes)) { throw "Noncanonical manifest: $Path" }
+    return ,$result
 }
 
 function Assert-TreeMatches($Tree, $Expected) {
-    if ($Tree.Count -ne $Expected.Count) { throw "El conjunto de archivos no coincide con el manifiesto." }
+    $bad = [Collections.Generic.List[string]]::new()
     foreach ($name in $Expected.Keys) {
-        if (-not $Tree.ContainsKey($name) -or $Tree[$name].Hash -ne $Expected[$name]) {
-            throw "Archivo ausente o modificado: $name"
-        }
+        if (-not $Tree.ContainsKey($name) -or $Tree[$name].Hash -cne $Expected[$name].Hash -or
+            -not (@($Tree.Keys) -ccontains $name)) { $bad.Add($name) }
     }
+    foreach ($name in $Tree.Keys) { if (-not $Expected.ContainsKey($name)) { $bad.Add($name) } }
+    if ($bad.Count) { throw "Installed tree drift: $($bad -join ', ')" }
 }
 
-function Assert-RealDirectoryChain([string]$Path) {
-    $directory = [IO.Path]::GetFullPath($Path)
-    while ($directory) {
-        $entry = Get-Item -LiteralPath $directory -Force
-        if (-not $entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "Directorio de destino inválido o enlazado: $directory"
-        }
-        $parent = [IO.Directory]::GetParent($directory)
-        if ($null -eq $parent) { break }
-        $directory = $parent.FullName
+function Get-ModelusVersion($Tree) {
+    $info = 'common/mod.info'; $screen = 'common/media/lua/client/ModelusMainScreen.lua'
+    if (-not $Tree.ContainsKey($info) -or -not $Tree.ContainsKey($screen)) { throw 'Missing version files' }
+    $encoding = [Text.UTF8Encoding]::new($false, $true)
+    $infoText = $encoding.GetString($Tree[$info].Bytes)
+    $screenText = $encoding.GetString($Tree[$screen].Bytes)
+    $declarations = [regex]::Matches($infoText, '(?m)^modversion=.*\r?$')
+    if ($declarations.Count -ne 1 -or $declarations[0].Value.TrimEnd("`r") -cnotmatch '^modversion=(\d+\.\d+\.\d+)$') { throw 'Invalid modversion declaration' }
+    $version = $Matches[1]
+    $display = [regex]::Matches($screenText, '(?m)^\s*local\s+versionText\b[^\r\n]*')
+    if ($display.Count -ne 1 -or $display[0].Value.Trim() -cnotmatch '^local\s+versionText\s*=\s*"(\d+\.\d+\.\d+)"$' -or $Matches[1] -cne $version) {
+        throw 'versionText does not match modversion'
     }
+    return $version
 }
 
+function Assert-LuaPayload($Tree) {
+    $version = Get-ModelusVersion $Tree
+    $luaCount = 0
+    foreach ($name in $Tree.Keys) {
+        if ($name -match '(?i)\.(jar|class)$') { throw "Compiled artifact: $name" }
+        if ($name -match '(?i)^common/media/lua/.+\.lua$') {
+            $luaCount++
+            if ([Text.Encoding]::UTF8.GetString($Tree[$name].Bytes) -match '(?i)luajava|bindClass|ModelusBridge|com\.modelus|gradlew|gradle') {
+                throw "Java/Gradle integration in $name"
+            }
+        }
+    }
+    if (-not $luaCount) { throw 'No Lua content' }
+    return $version
+}
+
+function Write-DeploymentFile([string]$Path, [byte[]]$Bytes, $ExpectedHash, [scriptblock]$BeforeWrite) {
+    if ($null -eq $ExpectedHash) {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    } else {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    }
+    try {
+        if ($null -ne $ExpectedHash) {
+            $current = [byte[]]::new([int]$stream.Length)
+            $offset = 0
+            while ($offset -lt $current.Length) {
+                $n = $stream.Read($current, $offset, $current.Length - $offset)
+                if (-not $n) { throw "Cannot read $Path" }
+                $offset += $n
+            }
+            if ((Get-BytesHash $current) -cne $ExpectedHash) { throw "Changed during deployment: $Path" }
+        }
+        & $BeforeWrite
+        $stream.Position = 0
+        $stream.Write($Bytes, 0, $Bytes.Length)
+        $stream.SetLength($Bytes.Length)
+    } finally { $stream.Dispose() }
+}
+
+$adoptionProvided = $PSBoundParameters.ContainsKey('AdoptInstalledFingerprint')
+if ($args.Count -or ($ValidateOnly -and ($Preview -or $adoptionProvided)) -or ($Preview -and $adoptionProvided) -or
+    ($adoptionProvided -and $AdoptInstalledFingerprint -cnotmatch '^[0-9a-f]{64}$')) { throw 'Invalid or incompatible arguments' }
 $sourceDir = Join-Path $PSScriptRoot 'mods/modelus'
-$modVersion = Assert-LuaPayload $sourceDir $null
-if ($ValidateOnly) {
-    Write-Host "Validación completada sin desplegar. Versión $modVersion validada."
-    exit 0
-}
-
-$baseline = Read-BaselineManifest $BaselineManifest
-if ($modVersion -ne '0.19.4') { throw "Este procedimiento solo publica la versión 0.19.4." }
-$isWsl = Test-Path "/proc/sys/fs/binfmt_misc/WSLInterop"
-if (-not $isWsl -and (Test-Path "/proc/sys/kernel/osrelease")) {
-    $isWsl = (Get-Content "/proc/sys/kernel/osrelease" -Raw) -match "(?i)microsoft|wsl"
-}
-
-if ($isWsl) {
-    $windowsUserProfile = (& powershell.exe -NoProfile -NonInteractive -Command '[Console]::Write($env:USERPROFILE)' 2>$null).Trim()
-    if ($LASTEXITCODE -ne 0 -or -not $windowsUserProfile) {
-        throw "No se pudo resolver USERPROFILE desde Windows."
-    }
-    $targetUserProfile = (& wslpath -u $windowsUserProfile 2>$null).Trim()
-    if ($LASTEXITCODE -ne 0 -or -not $targetUserProfile) {
-        throw "No se pudo convertir USERPROFILE a una ruta WSL: $windowsUserProfile"
-    }
-} else {
-    $targetUserProfile = $env:USERPROFILE
-    if (-not $targetUserProfile) { throw "USERPROFILE no está definido." }
-}
-
-Write-Host "========================================="
-Write-Host "   Modelus - Deploy Local"
-Write-Host "========================================="
-$targetBaseDir = Join-Path $targetUserProfile "Zomboid/mods"
-$targetDir = Join-Path $targetBaseDir "modelus"
-Assert-RealDirectoryChain $targetDir
 $source = Get-TreeSnapshot $sourceDir
-$original = Get-TreeSnapshot $targetDir
-Assert-TreeMatches $original $baseline
-if ((Get-ModelusVersion $targetDir) -ne '0.19.3') { throw "La instalación no es 0.19.3." }
+$version = Assert-LuaPayload $source
+if ($ValidateOnly) { Write-Host "Validated modversion $version"; return }
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Preview and deployment require Windows-native PowerShell' }
+if (-not $env:USERPROFILE -or -not [IO.Path]::IsPathRooted($env:USERPROFILE)) { throw 'USERPROFILE must be rooted' }
+$base = Join-Path $env:USERPROFILE 'Zomboid/mods'
+Assert-RealDirectoryChain $base
+$target = Join-Path $base 'modelus'
+$state = Join-Path $base '.modelus-deploy-manifest'
+$targetExists = Test-Path -LiteralPath $target
+$stateExists = Test-Path -LiteralPath $state
+if ($stateExists -and -not $targetExists) { throw "Manifest exists without target: $state" }
+$empty = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+$original = if ($targetExists) { Get-TreeSnapshot $target } else { $empty }
+$stateBytes = $null
+if ($stateExists) {
+    $baseline = Read-BaselineManifest $state
+    $stateBytes = [IO.File]::ReadAllBytes($state)
+    Assert-TreeMatches $original $baseline
+    if ($AdoptInstalledFingerprint) { throw 'Adoption cannot override a managed installation' }
+} elseif ($targetExists) {
+    $fingerprint = Get-BytesHash (Get-ManifestBytes $original)
+    Write-Host "Unmanaged installed fingerprint: $fingerprint"
+    if (-not $Preview -and $AdoptInstalledFingerprint -cne $fingerprint) { throw 'Pass the approved installed fingerprint with -AdoptInstalledFingerprint' }
+} elseif ($AdoptInstalledFingerprint) { throw 'Adoption requires an unmanaged installation' }
+$adds = [Collections.Generic.List[string]]::new()
+$updates = [Collections.Generic.List[string]]::new()
+$deletes = [Collections.Generic.List[string]]::new()
+foreach ($name in $source.Keys) {
+    if (-not $original.ContainsKey($name)) { $adds.Add($name) }
+    elseif (-not (@($original.Keys) -ccontains $name)) { throw "Path casing differs: $name" }
+    elseif ($original[$name].Hash -cne $source[$name].Hash) { $updates.Add($name) }
+}
+foreach ($name in $original.Keys) { if (-not $source.ContainsKey($name)) { $deletes.Add($name) } }
+foreach ($list in @($adds, $updates, $deletes)) { $list.Sort([StringComparer]::Ordinal) }
+Write-Host "Source modversion: $version`nDestination: $target"
+foreach ($name in $adds) { Write-Host "ADD $name" }
+foreach ($name in $updates) { Write-Host "UPDATE $name" }
+foreach ($name in $deletes) { Write-Host "DELETE $name" }
+if ($Preview) { return }
+if ($stateExists -and -not ($adds.Count + $updates.Count + $deletes.Count)) { Write-Host 'No changes'; return }
+
+# Check all existing changed files and state before any mutation.
+foreach ($name in $adds) {
+    $path = Join-Path $target $name
+    if (Test-Path -LiteralPath $path) { throw "Addition conflicts with existing path: $name" }
+    $parent = Split-Path $path -Parent
+    while (-not (Test-Path -LiteralPath $parent)) { $parent = Split-Path $parent -Parent }
+    Assert-RealDirectoryChain $parent
+}
+foreach ($name in @($updates) + @($deletes)) {
+    $path = Join-Path $target $name
+    Assert-RealDirectoryChain (Split-Path $path -Parent)
+    $s = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    $s.Dispose()
+}
+if ($stateExists) {
+    $s = [IO.File]::Open($state, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    $s.Dispose()
+}
+if ((Test-Path -LiteralPath $target) -ne $targetExists -or (Test-Path -LiteralPath $state) -ne $stateExists) { throw 'Target or state changed during preflight' }
+if ($targetExists) { Assert-TreeMatches (Get-TreeSnapshot $target) $original }
+if ($stateExists -and (Get-BytesHash ([IO.File]::ReadAllBytes($state))) -cne (Get-BytesHash $stateBytes)) { throw 'State changed during preflight' }
+
 $changed = [Collections.Generic.List[string]]::new()
 $createdDirs = [Collections.Generic.List[string]]::new()
+$stateTouched = $false
 try {
-    foreach ($name in $source.Keys) {
-        if ($original.ContainsKey($name) -and $original[$name].Hash -eq $source[$name].Hash) { continue }
-        $path = Join-Path $targetDir $name
-        if ($original.ContainsKey($name)) {
-            if ((Get-BytesHash ([IO.File]::ReadAllBytes($path))) -ne $original[$name].Hash) {
-                throw "El destino cambió durante el despliegue: $name"
-            }
-        } elseif (Test-Path -LiteralPath $path) {
-            throw "Apareció un archivo no autorizado: $name"
-        }
+    foreach ($name in @($adds) + @($updates)) {
+        $path = Join-Path $target $name
         $parent = Split-Path $path -Parent
         $missing = [Collections.Generic.Stack[string]]::new()
-        while (-not (Test-Path -LiteralPath $parent)) {
-            $missing.Push($parent)
-            $parent = Split-Path $parent -Parent
-        }
-        while ($missing.Count -gt 0) {
+        while (-not (Test-Path -LiteralPath $parent)) { $missing.Push($parent); $parent = Split-Path $parent -Parent }
+        Assert-RealDirectoryChain $parent
+        while ($missing.Count) {
             $dir = $missing.Pop()
-            Assert-RealDirectoryChain (Split-Path $dir -Parent)
-            New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+            [IO.Directory]::CreateDirectory($dir) | Out-Null
             $createdDirs.Add($dir)
         }
         Assert-RealDirectoryChain (Split-Path $path -Parent)
+        $expected = if ($original.ContainsKey($name)) { $original[$name].Hash } else { $null }
+        Write-DeploymentFile $path $source[$name].Bytes $expected { $changed.Add($name) }
+    }
+    foreach ($name in $deletes) {
+        $path = Join-Path $target $name
+        Assert-RealDirectoryChain (Split-Path $path -Parent)
+        if ((Get-BytesHash ([IO.File]::ReadAllBytes($path))) -cne $original[$name].Hash) { throw "Changed during deployment: $name" }
         $changed.Add($name)
-        [IO.File]::WriteAllBytes($path, $source[$name].Bytes)
+        [IO.File]::Delete($path)
     }
-    foreach ($name in $original.Keys) {
-        if (-not $source.ContainsKey($name)) {
-            $path = Join-Path $targetDir $name
-            Assert-RealDirectoryChain (Split-Path $path -Parent)
-            if ((Get-BytesHash ([IO.File]::ReadAllBytes($path))) -ne $original[$name].Hash) {
-                throw "El archivo obsoleto cambió durante el despliegue: $name"
-            }
-            $changed.Add($name)
-            Remove-Item -LiteralPath $path -Force
-        }
-    }
-    $expected = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($name in $source.Keys) { $expected.Add($name, $source[$name].Hash) }
-    Assert-TreeMatches (Get-TreeSnapshot $targetDir) $expected
-    Assert-LuaPayload $targetDir $modVersion | Out-Null
+    $installed = Get-TreeSnapshot $target
+    Assert-TreeMatches $installed $source
+    if ((Assert-LuaPayload $installed) -cne $version) { throw 'Installed version mismatch' }
+    $newState = Get-ManifestBytes $source
+    $expectedState = if ($stateExists) { Get-BytesHash $stateBytes } else { $null }
+    Write-DeploymentFile $state $newState $expectedState { $script:stateTouched = $true }
+    $verified = Read-BaselineManifest $state
+    Assert-TreeMatches $installed $verified
 } catch {
     $failure = $_
-    $rollbackErrors = [Collections.Generic.List[string]]::new()
-    for ($index = $changed.Count - 1; $index -ge 0; $index--) {
-        $name = $changed[$index]
-        $path = Join-Path $targetDir $name
+    $errors = [Collections.Generic.List[string]]::new()
+    if ($stateTouched) {
+        try {
+            if ($stateExists) { [IO.File]::WriteAllBytes($state, $stateBytes) }
+            elseif (Test-Path -LiteralPath $state) { [IO.File]::Delete($state) }
+        } catch { $errors.Add("State: $_") }
+    }
+    for ($i = $changed.Count - 1; $i -ge 0; $i--) {
+        $name = $changed[$i]; $path = Join-Path $target $name
         try {
             Assert-RealDirectoryChain (Split-Path $path -Parent)
             if ($original.ContainsKey($name)) {
                 [IO.File]::WriteAllBytes($path, $original[$name].Bytes)
-                [IO.File]::SetLastWriteTimeUtc($path, $original[$name].LastWriteTimeUtc)
+                [IO.File]::SetLastWriteTimeUtc($path, $original[$name].Time)
                 [IO.File]::SetAttributes($path, $original[$name].Attributes)
-            } elseif (Test-Path -LiteralPath $path) {
-                Remove-Item -LiteralPath $path -Force
-            }
-        } catch { $rollbackErrors.Add("${name}: $_") }
+            } elseif (Test-Path -LiteralPath $path) { [IO.File]::Delete($path) }
+        } catch { $errors.Add("${name}: $_") }
     }
-    for ($index = $createdDirs.Count - 1; $index -ge 0; $index--) {
-        try { Remove-Item -LiteralPath $createdDirs[$index] -ErrorAction Stop }
-        catch { $rollbackErrors.Add("$($createdDirs[$index]): $_") }
+    for ($i = $createdDirs.Count - 1; $i -ge 0; $i--) {
+        try { [IO.Directory]::Delete($createdDirs[$i], $false) } catch { $errors.Add("$($createdDirs[$i]): $_") }
     }
-    try { Assert-TreeMatches (Get-TreeSnapshot $targetDir) $baseline }
-    catch { $rollbackErrors.Add("Verificación de reversión: $_") }
-    if ($rollbackErrors.Count -gt 0) { throw "Falló el despliegue: $failure. Falló la reversión: $($rollbackErrors -join '; ')" }
-    throw "Falló el despliegue; reversión en memoria completada: $failure"
+    try {
+        if ($targetExists) { Assert-TreeMatches (Get-TreeSnapshot $target) $original }
+        elseif (Test-Path -LiteralPath $target) { throw 'Created target still exists' }
+        if ($stateExists) {
+            if ((Get-BytesHash ([IO.File]::ReadAllBytes($state))) -cne (Get-BytesHash $stateBytes)) { throw 'State mismatch' }
+        } elseif (Test-Path -LiteralPath $state) { throw 'Created state still exists' }
+    } catch { $errors.Add("Reversal verification: $_") }
+    if ($errors.Count) { throw "Deployment failed: $failure. Reversal failed; inspect before use: $($errors -join '; ')" }
+    throw "Deployment failed; in-memory reversal verified: $failure"
 }
-
-Write-Host "  - Archivos Lua copiados correctamente."
-Write-Host "  - Versión $modVersion instalada en: $targetDir"
-Write-Host "========================================="
-Write-Host " ¡Deploy finalizado con éxito! "
-Write-Host "========================================="
+Write-Host "Installed modversion $version at $target; added $($adds.Count), updated $($updates.Count), deleted $($deletes.Count)."
