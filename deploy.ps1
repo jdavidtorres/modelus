@@ -89,7 +89,7 @@ function Get-TreeSnapshot([string]$Root) {
 }
 
 function Read-BaselineManifest([string]$Path) {
-    if (-not $Path) { throw "Se requiere -BaselineManifest con el manifiesto verificado de 0.19.2." }
+    if (-not $Path) { throw "Se requiere -BaselineManifest con el manifiesto verificado de 0.19.3." }
     $manifest = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($line in [IO.File]::ReadAllLines((Resolve-Path -LiteralPath $Path).Path)) {
         if ($line -notmatch '^([0-9a-fA-F]{64})  ([^\\]+)$') {
@@ -136,7 +136,7 @@ if ($ValidateOnly) {
 }
 
 $baseline = Read-BaselineManifest $BaselineManifest
-if ($modVersion -ne '0.19.3') { throw "Este procedimiento solo publica la versión 0.19.3." }
+if ($modVersion -ne '0.19.4') { throw "Este procedimiento solo publica la versión 0.19.4." }
 $isWsl = Test-Path "/proc/sys/fs/binfmt_misc/WSLInterop"
 if (-not $isWsl -and (Test-Path "/proc/sys/kernel/osrelease")) {
     $isWsl = (Get-Content "/proc/sys/kernel/osrelease" -Raw) -match "(?i)microsoft|wsl"
@@ -165,7 +165,7 @@ Assert-RealDirectoryChain $targetDir
 $source = Get-TreeSnapshot $sourceDir
 $original = Get-TreeSnapshot $targetDir
 Assert-TreeMatches $original $baseline
-if ((Get-ModelusVersion $targetDir) -ne '0.19.2') { throw "La instalación no es 0.19.2." }
+if ((Get-ModelusVersion $targetDir) -ne '0.19.3') { throw "La instalación no es 0.19.3." }
 $changed = [Collections.Generic.List[string]]::new()
 $createdDirs = [Collections.Generic.List[string]]::new()
 try {

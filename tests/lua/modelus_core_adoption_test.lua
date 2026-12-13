@@ -14,6 +14,8 @@ local function countOccurrences(text, needle)
 end
 
 local productionFiles = {
+    "mods/modelus/common/media/lua/client/modelus-core/RootInventoryCapacity.lua",
+    "mods/modelus/common/media/lua/client/player-real-capacity/PlayerRealCapacity.lua",
     "mods/modelus/common/media/lua/client/multi-satchel/MultiSatchel.lua",
     "mods/modelus/common/media/lua/client/modelus-core/SatchelWear.lua",
     "mods/modelus/common/media/lua/client/modelus-core/ContainerDefinitionTuning.lua",
@@ -137,6 +139,10 @@ end
 
 -- Exact native integration sites, retained behind their feature-triggered installers.
 local eventIntegrationExceptions = {
+    ["client/modelus-core/RootInventoryCapacity.lua"] = {
+        "local okCreate = pcall(function() Events.OnCreatePlayer.Add(onCreatePlayer) end)",
+        "local okStart = pcall(function() Events.OnGameStart.Add(onGameStart) end)",
+    },
     ["client/modelus-core/SatchelWear.lua"] = { "local events = Events" },
     ["client/modelus-core/FirearmActionSafety.lua"] = {
         'register(Events and Events.OnGameStart, "Events.OnGameStart.Add", onGameStart)',
@@ -300,6 +306,7 @@ for _, forbidden in ipairs({"Events", "instanceof", ":setWeightReduction", ":set
 end
 
 for _, path in ipairs({
+    "tests/lua/player_real_capacity_runtime_test.lua",
     "tests/lua/multi_satchel_vanilla_test.lua",
     "tests/lua/multi_satchel_policy_test.lua",
     "tests/lua/alice_gear_tuning_test.lua",

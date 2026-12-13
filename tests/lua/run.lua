@@ -18,6 +18,8 @@ local nativeSetfenv = setfenv
 local loaderChunk = assert(loadfile("tests/lua/support/modelus_core_loader.lua"))
 local CoreLoader = loaderChunk()
 local coreConsumers = {
+    ["client/modelus-core/RootInventoryCapacity.lua"] = true,
+    ["client/player-real-capacity/PlayerRealCapacity.lua"] = true,
     ["client/multi-satchel/MultiSatchel.lua"] = true,
     ["client/modelus-core/SatchelWear.lua"] = true,
     ["client/modelus-core/FirearmActionSafety.lua"] = true,
@@ -100,6 +102,9 @@ end
 
 local root = "."
 local syntaxFiles = {
+    "mods/modelus/common/media/lua/client/modelus-core/RootInventoryCapacity.lua",
+    "mods/modelus/common/media/lua/client/player-real-capacity/PlayerRealCapacity.lua",
+    "tests/lua/player_real_capacity_runtime_test.lua",
     "tests/lua/multi_satchel_vanilla_test.lua",
     "mods/modelus/common/media/lua/client/multi-satchel/MultiSatchel.lua",
     "tests/lua/multi_satchel_policy_test.lua",
@@ -265,6 +270,7 @@ for _, path in ipairs(syntaxFiles) do
 end
 
 local suites = {
+    "tests/lua/player_real_capacity_runtime_test.lua",
     "tests/lua/multi_satchel_vanilla_test.lua",
     "tests/lua/multi_satchel_policy_test.lua",
     "tests/lua/manual_firearm_init_fallback_test.lua",
